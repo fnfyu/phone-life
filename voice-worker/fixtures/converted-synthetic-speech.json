@@ -1,0 +1,17 @@
+{
+  "engine": "seed-vc",
+  "mode": "speech",
+  "localOnly": true,
+  "sampleRate": 22050,
+  "durationSeconds": 6.710566893424036,
+  "device": "cuda",
+  "elapsedSeconds": 33.234,
+  "peakVramBytes": 1521277952,
+  "diffusionSteps": 25,
+  "codeRevision": "51383efd921027683c89e5348211d93ff12ac2a8",
+  "modelRevision": "257283f9f41585055e8f858fba4fd044e5caed6e",
+  "sourceId": "c79773a7-b0e3-4f53-89fe-3ca2c9b050b4",
+  "referenceId": "77e9e890-5ae4-40ee-893a-dfab92dcc38f",
+  "syntheticFixture": true,
+  "notQualityAcceptance": true
+}

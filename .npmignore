@@ -1,0 +1,13 @@
+.research/
+node_modules/
+release/
+artifacts/
+**/__pycache__/
+**/*.pyc
+**/*.sqlite*
+.env*
+docs/session/
+scripts/stage-host-rpc-fix.py
+**/*.tsbuildinfo
+test-results/
+.venv-memory/

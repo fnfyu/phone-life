@@ -1,0 +1,13 @@
+{
+  "syntheticFixture": true,
+  "purpose": "44.1kHz F0-conditioned SVC technical execution only",
+  "notHumanSinging": true,
+  "notQualityAcceptance": true,
+  "originalNotesHz": [
+    220.0,
+    261.625565,
+    293.664768,
+    246.941651
+  ],
+  "source": "local mathematical formant oscillator; no downloads; not TTS speed change"
+}

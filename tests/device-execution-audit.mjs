@@ -1,0 +1,21 @@
+import {join,resolve} from 'node:path';
+import {homedir} from 'node:os';
+import assert from 'node:assert/strict';
+import {DatabaseSync} from 'node:sqlite';
+import {writeFileSync,readFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+const timings=[];
+async function rpc(method,payload={}){const start=performance.now();const response=await fetch('http://127.0.0.1:19878/api/'+method,{method:'POST',headers:{'Content-Type':'application/json','X-Phone-Life':'1'},body:JSON.stringify(payload)});const r=await response.json();timings.push({method,elapsedMs:performance.now()-start,ok:r.ok});assert.equal(r.ok,true,JSON.stringify(r.error));return r.value;}
+const started=new Date().toISOString(),state=await rpc('state');assert.equal(state.mode,'paused');
+const {observation:initial}=await rpc('screen-observe');assert.equal(initial.package,'com.dsh.phonelife.voice');assert.match(initial.screen.activity,/UiDiagnosticActivity$/);
+const count=initial.ui.find(n=>/^Counter: \d+$/.test(n.text));assert.ok(count);const old=Number(count.text.split(':')[1]);
+const prepared=await rpc('screen-resolve',{intent:{description:'Increment counter',text:'INCREMENT COUNTER',expected:{kind:'visible-text',value:'Counter: '+(old+1)}}});assert.equal(prepared.resolution.status,'resolved');
+const clicked=await rpc('screen-click',{confirmation:true,resolutionId:prepared.resolution.id,observationId:prepared.resolution.observationId});
+const after=await rpc('state');assert.equal(after.mode,'paused');
+const db=new DatabaseSync(join(process.env.PHONE_LIFE_HOME||join(homedir(),'.phone-life'),'phone-life.sqlite'),{readOnly:true});
+const rows=db.prepare("SELECT id,at,kind,data FROM events WHERE at>=? ORDER BY id").all(started).map(r=>({...r,data:JSON.parse(r.data)}));
+const traceId=prepared.observation.traceId;const events=rows.filter(r=>r.data.traceId===traceId);
+const report={started,finished:new Date().toISOString(),traceId,entry:'http://127.0.0.1:19878/api/screen-resolve -> /api/screen-click',actualBundle:resolve('lib/cli.js'),bundleSha256:createHash('sha256').update(readFileSync('lib/cli.js')).digest('hex'),modeBefore:state.mode,modeAfter:after.mode,timings,observation:{...prepared.observation,screenshot:undefined,ui:undefined,ocr:prepared.observation.ocr?{...prepared.observation.ocr,textTargets:undefined}:undefined},resolution:prepared.resolution,receipt:clicked.result,execution:clicked.execution,counterBefore:old,counterAfter:clicked.observation?.ui.find(n=>/^Counter: \d+$/.test(n.text))?.text,events,modelCalls:events.filter(e=>e.data.stage==='model-usage').length,modelCostCny:events.filter(e=>e.data.stage==='model-usage').some(e=>e.data.costCny==null)?null:events.filter(e=>e.data.stage==='model-usage').reduce((sum,e)=>sum+e.data.costCny,0),memoryTrialUpdated:events.some(e=>e.kind==='experience-trial'),procedureCreated:events.some(e=>e.kind==='experience-learned')};
+db.close();writeFileSync('test-results/execution-audit-device-trace.json',JSON.stringify(report,null,2));
+console.log(JSON.stringify({traceId,mode:after.mode,receipt:clicked.result,stage:clicked.execution?.stage,counterBefore:old,counterAfter:report.counterAfter,timings,memoryTrialUpdated:report.memoryTrialUpdated},null,2));
+assert.equal(clicked.execution?.stage,'VERIFIED');assert.equal(report.counterAfter,'Counter: '+(old+1));assert.ok(events.some(e=>e.data.stage==='observation'));assert.ok(report.memoryTrialUpdated);

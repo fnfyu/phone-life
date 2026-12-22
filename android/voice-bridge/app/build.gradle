@@ -1,0 +1,44 @@
+plugins {
+    id 'com.android.application'
+}
+
+dependencies {
+    implementation 'com.alphacephei:vosk-android:0.3.75@aar'
+    implementation 'net.java.dev.jna:jna:5.18.1@aar'
+}
+
+// Narrow verification can redirect generated output without changing the integrated APK build path.
+if (providers.gradleProperty('uiTestOutput').isPresent()) {
+    layout.buildDirectory.set(rootProject.file('../../test-results/android-ui-gradle'))
+    rootProject.layout.buildDirectory.set(rootProject.file('../../test-results/android-ui-gradle/root'))
+}
+
+['uiLedgerTest':'UiActionSessionTest', 'uiEvidenceScopeTest':'UiEvidenceScopeTest'].each { taskName, testMain ->
+    tasks.register(taskName, JavaExec) {
+        dependsOn 'compileDebugUnitTestJavaWithJavac'
+        mainClass.set('com.dsh.phonelife.voice.' + testMain)
+        doFirst {
+            classpath = files(tasks.named('compileDebugUnitTestJavaWithJavac').get().destinationDirectory,
+                              tasks.named('compileDebugJavaWithJavac').get().destinationDirectory)
+        }
+    }
+}
+tasks.named('uiLedgerTest') { finalizedBy 'uiEvidenceScopeTest' }
+
+android {
+    namespace 'com.dsh.phonelife.voice'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'com.dsh.phonelife.voice'
+        minSdk 26
+        targetSdk 34
+        versionCode 8
+        versionName '0.8.0'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+}

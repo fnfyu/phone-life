@@ -1,0 +1,5 @@
+# Optional isolated attachment-reader venv, derived from the bundled Python.
+# Existing python-docx, openpyxl, python-pptx and Pillow come from the bundled
+# Python via `python -m venv --system-site-packages .venv-reading`.
+# Never install this into the global DSH runtime. No OCR executable is required.
+PyMuPDF==1.27.2

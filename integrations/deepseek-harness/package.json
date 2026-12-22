@@ -1,0 +1,14 @@
+{
+  "name": "dsh-phone-life",
+  "version": "0.7.0",
+  "description": "A persistent private Android companion with one continuous decision brain for DeepSeek Harness",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": { ".": "./lib/index.js", "./client": "./lib/client.js", "./package.json": "./package.json", "./cordis.patch.yml": "./cordis.patch.yml" },
+  "files": ["src/**/*.ts", "src/**/*.tsx", "tests/*.ts", "android/voice-bridge/README.md", "android/voice-bridge/NOTICE-vosk.md", "android/voice-bridge/LICENSE-APACHE-2.0.txt", "android/voice-bridge/*.gradle", "android/voice-bridge/app/*.gradle", "android/voice-bridge/app/src/main/**/*.java", "android/voice-bridge/app/src/main/**/*.xml", "android/voice-bridge/app/src/main/assets/*", "android/voice-bridge/app/src/test/**/*.java", "lib/*.js", "controller/*.py", "controller/README.md", "controller/tests/*.py", "scripts/*.mjs", "scripts/*.ps1", "scripts/setup-asr.py", "scripts/setup-asr.ps1", "scripts/setup-reading.py", "scripts/setup-memory.py", "scripts/setup-reading.ps1", "scripts/setup-voice*.py", "scripts/setup-voice*.ps1", "scripts/check-release.py", "voice-worker/worker.py", "voice-worker/models.lock.json", "voice-worker/requirements.txt", "voice-worker/constraints.txt", "voice-worker/README.md", "voice-worker/vendor/seed-vc/LICENSE", "voice-worker/vendor/seed-vc/**/*.py", "voice-worker/vendor/seed-vc/**/*.yml", "voice-worker/vendor/seed-vc/**/*.yaml", "voice-worker/vendor/seed-vc/**/*.json", "controller/reading-requirements.txt", "requirements-asr.txt", "requirements-memory.txt", "CONTEXT.md", "requirements-asr.lock.txt", "docs/*.md", "docs/changes/phone-life/*.md", "README.md", "重点.md", "cordis.patch.yml", "config.example.json", "tsconfig.json", "pnpm-workspace.yaml", "assets/*.apk"],
+  "engines": { "node": ">=22.16" },
+  "scripts": { "build": "node scripts/build.mjs", "typecheck": "tsc --noEmit", "test": "tsx --test tests/*.test.ts", "test:wechat": "node --test integrations/wechat/tests/*.test.mjs", "test:controller": "python -m unittest discover -s controller/tests", "pack:release": "node scripts/pack.mjs" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" }, "client": { "platform": "web", "inject": ["@deepseek-ai/dsh-client-ui-slots", "@deepseek-ai/dsh-client-ui-layout", "@deepseek-ai/dsh-client-ui-sidebar", "@deepseek-ai/dsh-client-connection"] } },
+  "peerDependencies": { "@deepseek-ai/cordis": ">=4.0.4 <4.1.0", "@deepseek-ai/dsh-llm": ">=0.2.0-rc.2 || ^0.2.1-rc.3", "@deepseek-ai/dsh-tools": ">=0.2.0-rc.2 || ^0.2.1-rc.3", "@deepseek-ai/dsh-agent": ">=0.2.0-rc.2 || ^0.2.1-rc.3", "@deepseek-ai/dsh-session": ">=0.2.0-rc.2 || ^0.2.1-rc.3", "@deepseek-ai/dsh": ">=0.2.0-rc.2 || ^0.2.1-rc.3" },
+  "devDependencies": { "@types/node": "^22.0.0", "@types/react": "^18.3.0", "@types/react-dom": "^18.3.0", "esbuild": "^0.25.0", "tsx": "^4.20.0", "typescript": "^5.8.0", "react": "^18.3.1", "react-dom": "^18.3.1" }
+}

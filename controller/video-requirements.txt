@@ -1,0 +1,2 @@
+# Binary wheel includes the FFmpeg decoder; installed into the private bundled Python.
+av==19.0.2

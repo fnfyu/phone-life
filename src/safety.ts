@@ -1,0 +1,1168 @@
+import { randomUUID } from 'node:crypto';
+import {
+  FIXED_KEYS,
+  VOICE_BRIDGE_PACKAGE,
+  isAppAllowed,
+  type Action,
+  type Approval,
+  type Config,
+  type Observation,
+  type UiNode,
+} from './types.js';
+import type { Store } from './store.js';
+import { parseSemanticTarget } from './screen-target.js';
+import type { TargetResolution } from './screen-types.js';
+
+const money =
+  /支付|付款|转账|购买|下单|充值|订阅|红包|收款|金额|pay(?:ment)?|purchase|buy|checkout|transfer|recharge|amount/i;
+const credential =
+  /密码|验证码|恢复密钥|安全码|卡号|银行卡|credit.?card|debit.?card|card.?number|security.?code|verification.?code|\botp\b|password|credential|secret|\bpin\b|\bcvv\b|\bcvc\b/i;
+const install = /安装|更新|install|update/i;
+const destructive =
+  /删除|卸载|清空|清除|移除|垃圾桶|注销|恢复出厂|delete|trash|remove|uninstall|factory.?reset|erase/i;
+const send =
+  /发送|纸飞机|paper.?plane|\bsend\b|sendButton|send_(?:button|msg|message)|btn_send|send_btn/i;
+const privateEntry = (value: string) =>
+  credential.test(value) ||
+  /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i.test(value) ||
+  /(?:^|\D)\+?\d(?:[\d ().-]{6,}\d)/.test(value);
+export const isSystemPackage = (pkg: string) =>
+  /^(?:com\.(?:android|google\.android)|com\.(?:miui|xiaomi|coloros|oplus|oppo|vivo|huawei|hihonor|samsung\.android))\.(?:settings|permissioncontroller|systemui)$/i.test(
+    pkg,
+  );
+export const isInstallerPackage = (pkg: string) =>
+  /^(?:com\.(?:android|google\.android)|com\.(?:miui|xiaomi|coloros|oplus|oppo|vivo|huawei|hihonor|samsung\.android))\.(?:packageinstaller|permissioncontroller)$/i.test(
+    pkg,
+  );
+const systemPackage = isSystemPackage;
+const installerPackage = isInstallerPackage;
+const sensitivePattern =
+  /bank|wallet|payment|alipay|password|authenticator|keepass|bitwarden|1password/i;
+const label = (n: UiNode) => n.text + ' ' + n.description + ' ' + n.resourceId;
+const area = (n: UiNode) =>
+  Math.max(0, n.bounds[2] - n.bounds[0]) * Math.max(0, n.bounds[3] - n.bounds[1]);
+const validBounds = (b?: number[]): b is [number, number, number, number] =>
+  Array.isArray(b) && b.length === 4 && b.every(Number.isFinite) && b[2] > b[0] && b[3] > b[1];
+const nodeCenter = (n: UiNode, round: (v: number) => number) =>
+  validBounds(n.bounds)
+    ? { x: round((n.bounds[0] + n.bounds[2]) / 2), y: round((n.bounds[1] + n.bounds[3]) / 2) }
+    : undefined;
+export interface Verdict {
+  allowed: boolean;
+  reason: string;
+  approval?: Approval;
+  action?: Action;
+  requiresConfirmation?: boolean;
+}
+export class Safety {
+  constructor(private store: Store) {}
+  private explicitPackage(pkg: string, c: Config) {
+    return (
+      (c.allowSystemSettings && systemPackage(pkg)) ||
+      (c.allowAppInstalls && installerPackage(pkg)) ||
+      (c.allowPurchases && pkg === 'com.eg.android.AlipayGphone')
+    );
+  }
+  isSensitive(pkg: string, c: Config) {
+    if (this.explicitPackage(pkg, c)) return false;
+    return (
+      c.sensitiveApps.includes(pkg) ||
+      sensitivePattern.test(pkg) ||
+      systemPackage(pkg) ||
+      installerPackage(pkg)
+    );
+  }
+  isCredentialField(n: UiNode) {
+    return n.password || credential.test(label(n));
+  }
+  isCredentialControl(n: UiNode) {
+    return this.isCredentialField(n);
+  }
+  hasCredentialInput(o: Observation) {
+    return o.ui.some((n) => n.password || (n.editable && credential.test(label(n))));
+  }
+  canObserve(pkg: string, c: Config) {
+    if (c.freeRoam) return true;
+    if (c.denyApps.includes(pkg)) return false;
+    const inScope = isAppAllowed(pkg, c);
+    const paymentException = pkg === 'com.eg.android.AlipayGphone';
+    return (
+      (inScope ||
+        (!paymentException && this.explicitPackage(pkg, c)) ||
+        (pkg === VOICE_BRIDGE_PACKAGE && c.allowVoice)) &&
+      !this.isSensitive(pkg, c)
+    );
+  }
+  observedSensitivePackages(c: Config) {
+    if (c.freeRoam) return [];
+    return [
+      ...new Set([
+        ...c.denyApps,
+        ...c.sensitiveApps.filter((pkg) => !this.explicitPackage(pkg, c)),
+      ]),
+    ];
+  }
+  allowedSensitivePackages(c: Config) {
+    return [
+      ...new Set([
+        ...c.sensitiveApps,
+        'com.android.settings',
+        'com.android.systemui',
+        'com.eg.android.AlipayGphone',
+        'com.android.packageinstaller',
+        'com.google.android.packageinstaller',
+        'com.android.permissioncontroller',
+        'com.google.android.permissioncontroller',
+      ]),
+    ].filter(
+      (pkg) =>
+        this.explicitPackage(pkg, c) &&
+        !c.denyApps.includes(pkg) &&
+        (pkg !== 'com.eg.android.AlipayGphone' || isAppAllowed(pkg, c)),
+    );
+  }
+  exception(pkg: string, goalId: string | null) {
+    return (
+      this.store.get<{ package: string; goalId: string; expiresAt: string }[]>('sensitiveGrants') ??
+      []
+    ).some((g) => g.package === pkg && g.goalId === goalId && Date.parse(g.expiresAt) > Date.now());
+  }
+  grant(pkg: string, goalId: string) {
+    const grants = this.store.get<any[]>('sensitiveGrants') ?? [];
+    grants.push({ package: pkg, goalId, expiresAt: new Date(Date.now() + 3600000).toISOString() });
+    this.store.set('sensitiveGrants', grants.slice(-50));
+  }
+  private targetsAt(
+    a: Extract<Action, { kind: 'tap' | 'long_press' | 'voice_message' }>,
+    o: Observation,
+  ): UiNode[] {
+    if (a.nodeId) {
+      const found = o.ui.find((n) => n.id === a.nodeId);
+      return found ? [found] : [];
+    }
+    return o.ui
+      .filter(
+        (n) =>
+          (n.clickable ||
+            n.editable ||
+            n.password ||
+            n.text.trim() ||
+            n.description.trim() ||
+            credential.test(n.resourceId) ||
+            money.test(n.resourceId) ||
+            destructive.test(n.resourceId) ||
+            install.test(n.resourceId)) &&
+          a.x! >= n.bounds[0] &&
+          a.x! <= n.bounds[2] &&
+          a.y! >= n.bounds[1] &&
+          a.y! <= n.bounds[3],
+      )
+      .sort((a, b) => area(a) - area(b));
+  }
+  private target(
+    a: Extract<Action, { kind: 'tap' | 'long_press' | 'voice_message' }>,
+    o: Observation,
+  ) {
+    return this.targetsAt(a, o)[0];
+  }
+  check(
+    a: Action,
+    o: Observation,
+    c: Config,
+    goalId: string | null,
+    allowApproval = true,
+    resolution?: TargetResolution,
+  ): Verdict {
+    if (!o.connected || o.serial !== c.serial)
+      return { allowed: false, reason: '手机连接或序列号不符' };
+    if (!c.freeRoam && a.kind === 'tap' && a.target && resolution) {
+      const s = o.screen,
+        t = resolution.candidate;
+      if (
+        !c.dataConsent ||
+        !s?.current ||
+        resolution.status !== 'resolved' ||
+        !t ||
+        resolution.observationId !== s.observationId ||
+        resolution.deviceId !== c.serial ||
+        resolution.appId !== o.package ||
+        resolution.windowFingerprint !== s.windowFingerprint ||
+        t.windowId !== s.windowId ||
+        Date.parse(resolution.expiresAt) <= Date.now() ||
+        s.protection.secureWindow ||
+        JSON.stringify(resolution.intent) !== JSON.stringify(a.target)
+      )
+        return { allowed: false, reason: '语义目标证据已过期、歧义或不属于当前窗口；未派发' };
+      if (t.pointPx.x !== a.x || t.pointPx.y !== a.y)
+        return { allowed: false, reason: '实际点击点与已定位目标不符；未派发' };
+    }
+    // Owner-authorized free-roam: the human takes full responsibility for this
+    // dedicated device, so application policy gates (scope, capability switches,
+    // sensitive surfaces, credentials, approvals) step aside. Device identity,
+    // coordinate conversion and Android's own consent layers still apply.
+    if (c.freeRoam) {
+      const point = (x?: number, y?: number) =>
+        typeof x === 'number' && Number.isFinite(x) && typeof y === 'number' && Number.isFinite(y);
+      const needsScreen =
+        a.kind === 'tap' ||
+        a.kind === 'long_press' ||
+        a.kind === 'voice_message' ||
+        a.kind === 'swipe' ||
+        a.kind === 'gesture' ||
+        ((a.kind === 'compose_text' || a.kind === 'send_chat') && Boolean(a.focus));
+      if (
+        needsScreen &&
+        (!Number.isInteger(o.width) || !Number.isInteger(o.height) || o.width <= 0 || o.height <= 0)
+      )
+        return { allowed: false, reason: '屏幕尺寸无效' };
+      // Free policy still needs mechanical node -> pixel translation whenever coordinates are missing.
+      if (
+        (a.kind === 'tap' || a.kind === 'long_press' || a.kind === 'voice_message') &&
+        !point(a.x, a.y)
+      ) {
+        const resolvedPoint = resolution?.candidate?.pointPx;
+        if (resolvedPoint && point(resolvedPoint.x, resolvedPoint.y))
+          a = { ...a, x: resolvedPoint.x, y: resolvedPoint.y };
+        else if (a.nodeId) {
+          const hit = this.target(a, o);
+          const center = hit ? nodeCenter(hit, Math.floor) : undefined;
+          if (!center) return { allowed: false, reason: '当前控件没有可用位置，请按截图选择坐标' };
+          a = { ...a, x: center.x, y: center.y };
+        }
+      }
+      const bad =
+        ((a.kind === 'tap' || a.kind === 'long_press' || a.kind === 'voice_message') &&
+          !point(a.x, a.y)) ||
+        (a.kind === 'swipe' && !(point(a.x1, a.y1) && point(a.x2, a.y2))) ||
+        (a.kind === 'gesture' && a.points.some((p) => !point(p.x, p.y))) ||
+        ((a.kind === 'compose_text' || a.kind === 'send_chat') &&
+          a.focus &&
+          !point(a.focus.x, a.focus.y));
+      if (bad) return { allowed: false, reason: '坐标缺失或不是有效数字' };
+      const conversions: Array<{
+        requested: { x: number; y: number };
+        point: { x: number; y: number };
+      }> = [];
+      const constrain = (x: number, y: number) => {
+        const p = {
+          x: Math.max(0, Math.min(o.width - 1, Math.floor(x))),
+          y: Math.max(0, Math.min(o.height - 1, Math.floor(y))),
+        };
+        if (p.x !== x || p.y !== y) conversions.push({ requested: { x, y }, point: p });
+        return p;
+      };
+      if (a.kind === 'tap' || a.kind === 'long_press' || a.kind === 'voice_message')
+        a = { ...a, ...constrain(a.x!, a.y!) };
+      else if (a.kind === 'swipe') {
+        const from = constrain(a.x1, a.y1),
+          to = constrain(a.x2, a.y2);
+        a = { ...a, x1: from.x, y1: from.y, x2: to.x, y2: to.y };
+      } else if (a.kind === 'gesture')
+        a = { ...a, points: a.points.map((p) => constrain(p.x, p.y)) };
+      else if ((a.kind === 'compose_text' || a.kind === 'send_chat') && a.focus)
+        a = { ...a, focus: constrain(a.focus.x, a.focus.y) };
+      if (conversions.length)
+        this.store.event(
+          'action-coordinate-constrained',
+          {
+            actionKind: a.kind,
+            conversions,
+            deviceSize: { width: o.width, height: o.height },
+            policy: 'free-mode-nearest-device-point; dispatch-not-verification',
+          },
+          goalId,
+          o.package,
+        );
+      return { allowed: true, reason: '自由生活模式：主人已全权授权这台设备', action: a };
+    }
+    if (a.kind === 'restore_accessibility')
+      return c.dataConsent && c.dedicatedDeviceConfirmed
+        ? { allowed: true, reason: '恢复已授权设备的两项无障碍服务', action: a }
+        : { allowed: false, reason: '需要专用设备与数据使用授权' };
+    if (a.kind === 'key' && ['home', 'back'].includes(a.key))
+      return { allowed: true, reason: '返回或主页', action: a };
+    if (a.kind === 'speak')
+      return c.allowVoice || (c.allowCharacterVoice && c.dataConsent)
+        ? { allowed: true, reason: '已开启语音朗读', action: a }
+        : { allowed: false, reason: '请在设置中开启手机语音或云端角色声音' };
+    if (a.kind === 'listen')
+      return c.allowVoice
+        ? { allowed: true, reason: '已开启手机听写', action: a }
+        : { allowed: false, reason: '请在设置中开启语音并安装组件' };
+    const pkg = a.kind === 'launch' ? a.package : o.package;
+    if (c.denyApps.includes(pkg)) return { allowed: false, reason: '此应用在禁止列表中' };
+    if (o.sensitive || this.hasCredentialInput(o))
+      return { allowed: false, reason: '当前凭证界面请主人处理' };
+    if (this.isSensitive(pkg, c))
+      return { allowed: false, reason: '该界面能力尚未在原生设置中开启' };
+    const outOfScope = !this.canObserve(pkg, c);
+    const verdict = this.checkAction(a, o, c, pkg, goalId, allowApproval, resolution);
+    if (!verdict.allowed) return verdict;
+    if (outOfScope)
+      return this.request(
+        verdict.action ?? a,
+        o,
+        goalId,
+        '应用不在当前范围',
+        '应用准入',
+        allowApproval,
+        resolution,
+      );
+    return verdict;
+  }
+  private checkAction(
+    a: Action,
+    o: Observation,
+    c: Config,
+    pkg: string,
+    goalId: string | null,
+    allowApproval: boolean,
+    resolution?: TargetResolution,
+  ): Verdict {
+    if (a.kind === 'listen_media')
+      return c.allowInternalAudio && c.dataConsent
+        ? { allowed: true, reason: '已授权单次内部音轨观察', action: a }
+        : { allowed: false, reason: '请先开启内部音轨并在手机上授权采集' };
+    if (a.kind === 'asset_share') {
+      const target = a.target === 'qq' ? 'com.tencent.mobileqq' : 'com.tencent.mm';
+      return c.allowMediaSharing &&
+        c.allowAutoMessages &&
+        c.dataConsent &&
+        this.canObserve(target, c)
+        ? { allowed: true, reason: '已授权个人素材分享，仍需核对实际收件人和发送结果', action: a }
+        : { allowed: false, reason: '请先开启媒体分享与自主消息能力' };
+    }
+    if (a.kind === 'asset_scan' || a.kind === 'asset_create' || a.kind === 'asset_import')
+      return c.everydayActions && c.dataConsent
+        ? { allowed: true, reason: '自主收藏或创作自己的素材', action: a }
+        : { allowed: false, reason: '日常活动或数据使用未开启' };
+    if (a.kind === 'asset_synthesize')
+      return (c.allowCharacterVoice || c.allowVoice) && c.dataConsent
+        ? {
+            allowed: true,
+            reason: c.allowCharacterVoice
+              ? '合成角色音色语音并缓存，不等于已发送语音条'
+              : '离线合成自己的语音文件，非语音气泡',
+            action: a,
+          }
+        : { allowed: false, reason: '角色声音或语音能力未开启' };
+    if (a.kind === 'asset_sing')
+      return c.allowCharacterVoice && c.dataConsent
+        ? { allowed: true, reason: '生成带人声的歌曲并缓存，不等于已发送语音条', action: a }
+        : { allowed: false, reason: '云端角色声音或数据使用未开启' };
+    if (a.kind === 'recall')
+      return { allowed: true, reason: '本地只读翻查历史记忆原文，不触碰手机界面', action: a };
+    if (a.kind === 'inspect')
+      return c.everydayActions && !o.sensitive && !this.hasCredentialInput(o)
+        ? { allowed: true, reason: '凑近看清当前画面的文字位置', action: a }
+        : { allowed: false, reason: '当前界面受保护或日常操作未开启，先不凑近识别' };
+    if (a.kind === 'watch')
+      return c.allowMediaObservation && c.dataConsent
+        ? { allowed: true, reason: '已授权有限时序画面观察（无音轨）', action: a }
+        : { allowed: false, reason: '请先授权时序媒体观察与截图数据使用' };
+    if (a.kind === 'open_url') {
+      if (/^market:\/\//i.test(a.url) && !c.allowAppInstalls)
+        return { allowed: false, reason: '请在原生设置中开启安装应用' };
+      return c.everydayActions
+        ? { allowed: true, reason: '打开应用或链接', action: a }
+        : this.request(a, o, goalId, '日常自主操作已关闭', '打开链接', allowApproval, resolution);
+    }
+    if (a.kind === 'launch')
+      return c.everydayActions
+        ? { allowed: true, reason: '打开应用或链接', action: a }
+        : this.request(a, o, goalId, '日常自主操作已关闭', '打开应用', allowApproval, resolution);
+    const point = (x: number | undefined, y: number | undefined) =>
+      Number.isInteger(x) &&
+      Number.isInteger(y) &&
+      x! >= 0 &&
+      y! >= 0 &&
+      x! < o.width &&
+      y! < o.height;
+    if (
+      ((a.kind === 'tap' || a.kind === 'long_press' || a.kind === 'voice_message') &&
+        !a.nodeId &&
+        !point(a.x, a.y)) ||
+      (a.kind === 'swipe' && (!point(a.x1, a.y1) || !point(a.x2, a.y2))) ||
+      (a.kind === 'gesture' && a.points.some((p) => !point(p.x, p.y)))
+    )
+      return { allowed: false, reason: '坐标超出手机屏幕' };
+    const messaging = pkg === 'com.tencent.mobileqq' || pkg === 'com.tencent.mm';
+    if (a.kind === 'voice_message') {
+      let resolvedAction = a;
+      if (a.nodeId && !point(a.x, a.y)) {
+        const hit = this.target(a, o);
+        const center = hit ? nodeCenter(hit, Math.round) : undefined;
+        if (!center || !point(center.x, center.y))
+          return { allowed: false, reason: '按住说话按钮控件不可用或超出屏幕，请按截图提供坐标' };
+        resolvedAction = { ...a, x: center.x, y: center.y };
+      }
+      if (!messaging || !c.dataConsent)
+        return { allowed: false, reason: '只能在已授权的 QQ/微信聊天界面发送语音条' };
+      if (!c.allowCharacterVoice && !c.allowMediaSharing && !c.allowVoice)
+        return { allowed: false, reason: '请先在设置中开启角色声音或语音能力' };
+      return c.allowAutoMessages
+        ? {
+            allowed: true,
+            reason: '按住聊天界面语音按钮并播放个人音频以发送语音条',
+            action: resolvedAction,
+          }
+        : this.request(
+            resolvedAction,
+            o,
+            goalId,
+            '自动消息未开启；发语音条需逐次确认',
+            '发送语音条',
+            allowApproval,
+            resolution,
+          );
+    }
+    if (a.kind === 'read_attachment')
+      return c.allowAttachmentReading && c.everydayActions && c.dataConsent
+        ? { allowed: true, reason: '读取自己收集的原件并记录实际覆盖范围', action: a }
+        : { allowed: false, reason: '原件阅读或数据使用未开启' };
+    if (a.kind === 'voice_convert')
+      return c.allowVoice && c.dataConsent
+        ? { allowed: true, reason: '本机处理自己的声音素材，不等于已发送语音气泡', action: a }
+        : { allowed: false, reason: '语音能力或数据使用未开启' };
+    if (a.kind === 'send_chat') {
+      if (!a.conversationId || !a.expectedText)
+        return { allowed: false, reason: '普通模式发送需要会话和草稿信息' };
+      if (credential.test(a.expectedText ?? ''))
+        return { allowed: false, reason: '消息疑似包含密码或验证码，未派发' };
+      if (o.ui.some((n) => n.editable && money.test(label(n))))
+        return this.request(
+          a,
+          o,
+          goalId,
+          '金额输入界面禁止自动发送；需逐次审批',
+          '支付/金额操作',
+          allowApproval,
+          resolution,
+        );
+      if (!messaging || !c.everydayActions || !c.dataConsent)
+        return { allowed: false, reason: '当前不是已授权自主消息的聊天界面' };
+      return c.allowAutoMessages
+        ? { allowed: true, reason: '使用收件人核验后的语义发送动作', action: a }
+        : this.request(
+            a,
+            o,
+            goalId,
+            '自动消息未开启；需逐条批准',
+            '发送消息',
+            allowApproval,
+            resolution,
+          );
+    }
+    if (a.kind === 'compose_text') {
+      if (privateEntry(a.text))
+        return { allowed: false, reason: '输入疑似包含凭据、邮箱或电话号码，未派发' };
+      if (!c.everydayActions || !c.dataConsent)
+        return { allowed: false, reason: '日常输入或数据使用未开启' };
+      if (a.focus && (!c.allowVisualActions || !o.screenshot || !point(a.focus.x, a.focus.y)))
+        return { allowed: false, reason: '聚焦位置需要当前截图、有效屏幕坐标与视觉操作授权' };
+      const hits = a.nodeId
+        ? (() => {
+            const found = o.ui.find((n) => n.id === a.nodeId);
+            return found ? [found] : [];
+          })()
+        : a.focus
+          ? this.targetsAt({ kind: 'tap', x: a.focus.x, y: a.focus.y }, o)
+          : [];
+      const n = hits[0];
+      if (a.nodeId && !n?.editable)
+        return { allowed: false, reason: '目标不是当前普通编辑框，请重新定位' };
+      if (hits.some((h) => this.isCredentialControl(h)))
+        return { allowed: false, reason: '密码或验证码请主人输入' };
+      if (hits.some((h) => money.test(label(h))))
+        return this.request(
+          a,
+          o,
+          goalId,
+          '金额输入需要逐次确认',
+          '支付/金额',
+          allowApproval,
+          resolution,
+        );
+      if (a.focus && n && !n.editable)
+        return { allowed: false, reason: '聚焦目标不是编辑区，不点击无关开关' };
+      return { allowed: true, reason: '由输入模块获取并核验普通焦点，填字但不发送', action: a };
+    }
+    if (a.kind === 'text') {
+      if (privateEntry(a.text))
+        return { allowed: false, reason: '输入疑似包含凭据、邮箱或电话号码，未派发' };
+      const n = o.ui.find((n) => n.id === a.nodeId);
+      if (!n?.editable) return { allowed: false, reason: '先点击要输入的编辑框' };
+      if (this.isCredentialField(n)) return { allowed: false, reason: '密码或验证码请主人输入' };
+      if (money.test(n.description + ' ' + n.resourceId + ' ' + n.text))
+        return this.request(
+          a,
+          o,
+          goalId,
+          '金额输入需要逐次确认',
+          '支付/金额',
+          allowApproval,
+          resolution,
+        );
+      return c.everydayActions
+        ? { allowed: true, reason: '日常文字输入', action: a }
+        : this.request(a, o, goalId, '日常自主操作已关闭', '文字输入', allowApproval, resolution);
+    }
+    if (a.kind === 'tap' || a.kind === 'long_press') {
+      // 主人已在手机端自行处理安全：聊天应用不再禁止裸坐标或点击“发送”，
+      // 读不到可交互控件时退化为“当前截图 + 坐标”的基础点击。
+      const hits = this.targetsAt(a, o);
+      const n = hits[0];
+      if (resolution || (a.kind === 'tap' && a.target)) {
+        const actual = [
+          a.kind === 'tap' ? (a.target?.description ?? '') : '',
+          ...(resolution?.candidate?.labels ?? []),
+        ].join(' ');
+        if (credential.test(actual))
+          return { allowed: false, reason: '目标包含凭证线索，请主人处理' };
+        if (money.test(actual))
+          return this.request(
+            a,
+            o,
+            goalId,
+            '实际语义目标为支付、购买或转账，需逐次确认',
+            '支付/金钱操作',
+            allowApproval,
+            resolution,
+          );
+        if (destructive.test(actual) && !c.allowDestructiveActions)
+          return this.request(
+            a,
+            o,
+            goalId,
+            '实际目标可能删除或卸载',
+            '高风险操作',
+            allowApproval,
+            resolution,
+          );
+        if (install.test(actual) && !c.allowAppInstalls)
+          return { allowed: false, reason: '实际目标为安装，当前未授权' };
+        if (send.test(actual) && (!messaging || !c.allowAutoMessages))
+          return this.request(
+            a,
+            o,
+            goalId,
+            '实际语义目标为发送，需批准',
+            '发送消息',
+            allowApproval,
+            resolution,
+          );
+        if (/允许|授权|permission|authorize/i.test(actual))
+          return this.request(
+            a,
+            o,
+            goalId,
+            '系统授权操作需要明确批准',
+            '系统授权',
+            allowApproval,
+            resolution,
+          );
+      }
+      if (n) {
+        if (hits.some((h) => this.isCredentialControl(h)))
+          return { allowed: false, reason: '密码或验证码控件请主人处理' };
+        const text = hits.map(label).join(' ');
+        let resolved: Action = { ...a };
+        if (a.nodeId && !point(a.x, a.y)) {
+          const resolvedPoint = resolution?.candidate?.pointPx;
+          if (resolvedPoint && point(resolvedPoint.x, resolvedPoint.y)) {
+            resolved = { ...a, x: resolvedPoint.x, y: resolvedPoint.y };
+          } else {
+            const center = nodeCenter(n, Math.round);
+            if (!center || !point(center.x, center.y))
+              return { allowed: false, reason: '当前控件位置无效或超出手机屏幕' };
+            resolved = { ...a, x: center.x, y: center.y };
+          }
+        }
+        if (money.test(text))
+          return this.request(
+            resolved,
+            o,
+            goalId,
+            '支付、购买和转账逐次确认',
+            '支付/金钱操作',
+            allowApproval,
+            resolution,
+          );
+        if (destructive.test(text) && !c.allowDestructiveActions)
+          return this.request(
+            resolved,
+            o,
+            goalId,
+            '删除/卸载能力未开启',
+            '高风险操作',
+            allowApproval,
+            resolution,
+          );
+        if (install.test(text) && !c.allowAppInstalls)
+          return { allowed: false, reason: '请在原生设置中开启安装应用' };
+        // “发送”类按钮的点击仍受已有的自动消息能力开关控制（主人已开启，不构成额外限制）。
+        if (send.test(text) && (!messaging || !c.allowAutoMessages))
+          return this.request(
+            resolved,
+            o,
+            goalId,
+            '自动发送尚未开启',
+            '发送消息',
+            allowApproval,
+            resolution,
+          );
+        if (c.everydayActions)
+          return { allowed: true, reason: '已授权的日常手机操作', action: resolved };
+        return this.request(
+          resolved,
+          o,
+          goalId,
+          '日常自主操作已关闭',
+          '手机操作',
+          allowApproval,
+          resolution,
+        );
+      }
+      if (a.nodeId) return { allowed: false, reason: '当前画面找不到该控件' };
+      if (c.everydayActions && c.allowVisualActions && o.screenshot) {
+        if (o.ui.some((n) => n.editable && money.test(label(n))))
+          return this.request(
+            a,
+            o,
+            goalId,
+            '当前为金额操作界面',
+            '支付/金钱操作',
+            allowApproval,
+            resolution,
+          );
+        return { allowed: true, reason: '根据实际截图操作坐标', action: a };
+      }
+      return this.request(
+        a,
+        o,
+        goalId,
+        '没有对应控件；可开启截图坐标操作',
+        '坐标操作',
+        allowApproval,
+        resolution,
+      );
+    }
+    if (a.kind === 'gesture' || a.kind === 'swipe')
+      return c.everydayActions
+        ? { allowed: true, reason: '日常滑动或连续路径', action: a }
+        : this.request(a, o, goalId, '日常自主操作已关闭', '手势操作', allowApproval, resolution);
+    if (a.kind === 'key') {
+      // 主人已在手机端自行处理安全：日常自主开启时全部固定按键直接放行（电源键仍逐次确认，防误锁屏）。
+      if (a.key === 'power')
+        return this.request(
+          a,
+          o,
+          goalId,
+          '电源键可能锁屏或关机',
+          '电源操作',
+          allowApproval,
+          resolution,
+        );
+      return c.everydayActions
+        ? { allowed: true, reason: '普通手机按键', action: a }
+        : this.request(a, o, goalId, '日常自主操作已关闭', '按键', allowApproval, resolution);
+    }
+    return { allowed: false, reason: '不支持该动作' };
+  }
+  private binding(r?: TargetResolution): Approval['targetBinding'] {
+    return r?.candidate
+      ? {
+          windowFingerprint: r.windowFingerprint,
+          intent: JSON.stringify(r.intent),
+          labels: JSON.stringify(r.candidate.labels),
+          bounds: [...r.candidate.boundsPx],
+        }
+      : undefined;
+  }
+  private request(
+    action: Action,
+    o: Observation,
+    goalId: string | null,
+    reason: string,
+    risk: string,
+    enabled: boolean,
+    resolution?: TargetResolution,
+  ): Verdict {
+    if (!enabled) return { allowed: false, reason, requiresConfirmation: true };
+    const prior = this.store
+      .approvals()
+      .find(
+        (a) =>
+          a.status === 'pending' &&
+          a.fingerprint === o.fingerprint &&
+          JSON.stringify(a.targetBinding) === JSON.stringify(this.binding(resolution)) &&
+          JSON.stringify(a.action) === JSON.stringify(action) &&
+          Date.parse(a.expiresAt) > Date.now(),
+      );
+    if (prior) return { allowed: false, reason, approval: prior };
+    const a: Approval = {
+      id: randomUUID(),
+      targetBinding: this.binding(resolution),
+      action,
+      package: o.package,
+      fingerprint: o.fingerprint,
+      goalId,
+      reason,
+      risk,
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 180000).toISOString(),
+    };
+    this.store.approval(a);
+    this.store.event('approval-requested', { id: a.id, reason, risk }, goalId, o.package);
+    return { allowed: false, reason, approval: a };
+  }
+  approve(id: string, approved: boolean) {
+    const a = this.store.approvals().find((a) => a.id === id);
+    if (!a || a.status !== 'pending') throw new Error('申请不存在或已处理');
+    a.status =
+      Date.parse(a.expiresAt) <= Date.now() ? 'expired' : approved ? 'approved' : 'rejected';
+    this.store.approval(a);
+    this.store.event('approval-decision', { id, status: a.status });
+    return a;
+  }
+  consume(
+    a: Approval,
+    o: Observation,
+    c: Config,
+    goalId: string | null,
+    resolution?: TargetResolution,
+  ): Action {
+    if (a.status !== 'approved') throw new Error('批准记录不再有效');
+    if (Date.parse(a.expiresAt) <= Date.now()) {
+      a.status = 'expired';
+      this.store.approval(a);
+      this.store.event('approval-expired', { id: a.id, reason: '授权过期' });
+      throw new Error('授权过期');
+    }
+    if (
+      a.fingerprint !== o.fingerprint ||
+      a.package !== o.package ||
+      a.goalId !== goalId ||
+      o.serial !== c.serial ||
+      !o.connected
+    ) {
+      a.status = 'expired';
+      this.store.approval(a);
+      this.store.event('approval-expired', { id: a.id, reason: '批准的界面或活动已变化' });
+      throw new Error('授权过期：批准的界面或活动已变化');
+    }
+    const pkg = a.action.kind === 'launch' ? a.action.package : o.package;
+    if (o.sensitive || c.denyApps.includes(pkg) || this.isSensitive(pkg, c) || this.hasCredentialInput(o))
+      throw new Error('当前应用设置或凭证界面需要人工接管，不允许执行此动作');
+    if (
+      a.targetBinding &&
+      JSON.stringify(a.targetBinding) !== JSON.stringify(this.binding(resolution))
+    )
+      throw new Error('批准的语义目标/窗口/范围已经变化');
+    let action = a.action;
+    if (action.kind === 'tap' && action.target) {
+      if (!resolution?.candidate || resolution.status !== 'resolved')
+        throw new Error('批准的目标需要重新定位');
+      action = {
+        ...action,
+        target: resolution.intent,
+        nodeId: resolution.candidate.nodeId,
+        x: resolution.candidate.pointPx.x,
+        y: resolution.candidate.pointPx.y,
+      };
+      const semanticCheck = this.check(action, o, c, goalId, false, resolution);
+      if (!semanticCheck.allowed && !semanticCheck.requiresConfirmation)
+        throw new Error(semanticCheck.reason);
+    }
+    const rechecked = this.checkAction(action, o, c, pkg, goalId, false, resolution);
+    if (!rechecked.allowed) {
+      if (!rechecked.requiresConfirmation) throw new Error(rechecked.reason);
+      if (a.risk === '应用准入') throw new Error('批准的应用准入不含当前高风险操作：' + rechecked.reason);
+    }
+    if (
+      ((action.kind === 'text' || action.kind === 'compose_text') && privateEntry(action.text)) ||
+      (action.kind === 'send_chat' && credential.test(action.expectedText ?? ''))
+    )
+      throw new Error('凭据疑似暴露，未执行已批准输入');
+    if (action.kind === 'tap' || action.kind === 'long_press') {
+      const hits = this.targetsAt(action, o);
+      const n = hits[0];
+      if (action.nodeId && !n) throw new Error('批准的控件已经消失');
+      if (n) {
+        if (hits.some((h) => this.isCredentialControl(h))) throw new Error('凭证控件不能代输');
+        if (hits.some((h) => install.test(label(h))) && !c.allowAppInstalls)
+          throw new Error('安装开关已关闭');
+        if (action.nodeId && (!Number.isInteger(action.x) || !Number.isInteger(action.y))) {
+          const resolvedPoint = resolution?.candidate?.pointPx;
+          const pt =
+            resolvedPoint &&
+            Number.isInteger(resolvedPoint.x) &&
+            Number.isInteger(resolvedPoint.y)
+              ? resolvedPoint
+              : nodeCenter(n, Math.round);
+          if (!pt || pt.x < 0 || pt.y < 0 || pt.x >= o.width || pt.y >= o.height)
+            throw new Error('批准的控件位置无效或超出手机屏幕');
+          action = { ...action, x: pt.x, y: pt.y };
+        }
+      }
+    }
+    a.status = 'consumed';
+    this.store.approval(a);
+    return action;
+  }
+}
+export function parseAction(value: unknown, freeRoam = false): Action {
+  const a = value as any;
+  if (!a || typeof a !== 'object') throw new Error('动作格式无效');
+  const point = (x: unknown) =>
+    typeof x === 'number' &&
+    (freeRoam ? Number.isFinite(x) : Number.isInteger(x) && x >= 0 && x <= 20000);
+  if (
+    a.kind === 'launch' &&
+    typeof a.package === 'string' &&
+    /^[a-zA-Z][\w]*(?:\.[\w]+)+$/.test(a.package)
+  )
+    return { kind: a.kind, package: a.package };
+  if (
+    a.kind === 'open_url' &&
+    typeof a.url === 'string' &&
+    a.url.length <= 4000 &&
+    /^(https?:\/\/|market:\/\/)/i.test(a.url) &&
+    !/[\s\u0000-\u001f]/.test(a.url)
+  )
+    return { kind: a.kind, url: a.url };
+  if (a.kind === 'speak' && typeof a.text === 'string' && a.text.trim() && a.text.length <= 1800)
+    return { kind: a.kind, text: a.text };
+  if (
+    a.kind === 'listen' &&
+    Number.isInteger(a.duration) &&
+    a.duration >= 1000 &&
+    a.duration <= 20000
+  )
+    return { kind: a.kind, duration: a.duration };
+  if (
+    a.kind === 'listen_media' &&
+    Number.isInteger(a.duration) &&
+    a.duration >= 1000 &&
+    a.duration <= 20000
+  )
+    return { kind: a.kind, duration: a.duration };
+  const assetId = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f-]{36}$/.test(v);
+  const prose = (v: unknown): v is string =>
+    typeof v === 'string' &&
+    v.trim().length > 0 &&
+    v.length <= 4000 &&
+    !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(v);
+  if (
+    a.kind === 'compose_text' &&
+    prose(a.text) &&
+    (a.nodeId === undefined || (typeof a.nodeId === 'string' && /^ui-\d{1,6}$/.test(a.nodeId))) &&
+    (a.focus === undefined || (a.focus && point(a.focus.x) && point(a.focus.y))) &&
+    (a.coordinateSpace === undefined ||
+      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace)) &&
+    !(a.nodeId !== undefined && a.focus !== undefined)
+  )
+    return {
+      kind: a.kind,
+      text: a.text,
+      ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : {}),
+      ...(a.focus !== undefined ? { focus: { x: a.focus.x, y: a.focus.y } } : {}),
+      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+    };
+  if (a.kind === 'send_chat' && freeRoam) {
+    if (
+      a.expectedText !== undefined &&
+      (typeof a.expectedText !== 'string' || a.expectedText.length > 4000)
+    )
+      throw new Error('发送文字备注格式无效');
+    if (a.nodeId !== undefined && (typeof a.nodeId !== 'string' || !/^ui-\d{1,6}$/.test(a.nodeId)))
+      throw new Error('发送控件编号格式无效');
+    if (a.focus !== undefined && (!a.focus || !point(a.focus.x) || !point(a.focus.y)))
+      throw new Error('发送位置格式无效');
+    if (
+      a.coordinateSpace !== undefined &&
+      !['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace)
+    )
+      throw new Error('发送坐标空间无效');
+    if (a.nodeId !== undefined && a.focus !== undefined) throw new Error('发送位置只选一种');
+    return {
+      kind: 'send_chat',
+      ...(typeof a.conversationId === 'string' && a.conversationId.length <= 256
+        ? { conversationId: a.conversationId }
+        : {}),
+      ...(a.expectedText !== undefined ? { expectedText: a.expectedText } : {}),
+      ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : {}),
+      ...(a.focus !== undefined ? { focus: { x: a.focus.x, y: a.focus.y } } : {}),
+      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+    };
+  }
+  if (
+    a.kind === 'send_chat' &&
+    typeof a.conversationId === 'string' &&
+    /^[\w:.-]{1,256}$/.test(a.conversationId) &&
+    prose(a.expectedText)
+  )
+    return { kind: a.kind, conversationId: a.conversationId, expectedText: a.expectedText };
+  if (
+    a.kind === 'read_attachment' &&
+    assetId(a.id) &&
+    (a.limit === undefined || (Number.isInteger(a.limit) && a.limit >= 1 && a.limit <= 3)) &&
+    (a.cursor === undefined ||
+      (typeof a.cursor === 'string' &&
+        a.cursor.length <= 2000 &&
+        !/[\u0000-\u001f]/.test(a.cursor)))
+  )
+    return {
+      kind: a.kind,
+      id: a.id,
+      ...(a.limit !== undefined ? { limit: a.limit } : {}),
+      ...(a.cursor !== undefined ? { cursor: a.cursor } : {}),
+    };
+  if (
+    a.kind === 'voice_convert' &&
+    assetId(a.sourceId) &&
+    (a.referenceId === undefined || assetId(a.referenceId)) &&
+    ['speech', 'singing'].includes(a.mode)
+  )
+    return {
+      kind: a.kind,
+      sourceId: a.sourceId,
+      mode: a.mode,
+      ...(a.referenceId !== undefined ? { referenceId: a.referenceId } : {}),
+    };
+  if (a.kind === 'asset_scan' || a.kind === 'inspect' || a.kind === 'restore_accessibility')
+    return { kind: a.kind };
+  if (
+    a.kind === 'recall' &&
+    typeof a.query === 'string' &&
+    a.query.trim().length >= 1 &&
+    a.query.length <= 200
+  )
+    return { kind: 'recall', query: a.query.trim() };
+  if (
+    a.kind === 'asset_share' &&
+    typeof a.id === 'string' &&
+    /^[0-9a-f-]{36}$/.test(a.id) &&
+    ['qq', 'wechat'].includes(a.target)
+  )
+    return { kind: a.kind, id: a.id, target: a.target };
+  const assetTitle = typeof a.title === 'string' && a.title.trim() && a.title.length <= 240;
+  const tags =
+    a.tags === undefined
+      ? undefined
+      : Array.isArray(a.tags) &&
+          a.tags.length <= 16 &&
+          a.tags.every((x: unknown) => typeof x === 'string' && x.length <= 80)
+        ? a.tags
+        : null;
+  if (
+    a.kind === 'asset_create' &&
+    assetTitle &&
+    typeof a.text === 'string' &&
+    a.text.trim() &&
+    a.text.length <= 32000 &&
+    tags !== null
+  )
+    return { kind: a.kind, title: a.title, text: a.text, tags };
+  if (
+    a.kind === 'asset_synthesize' &&
+    assetTitle &&
+    typeof a.text === 'string' &&
+    a.text.trim() &&
+    a.text.length <= 1000 &&
+    (a.emotion === undefined ||
+      ['happy', 'sad', 'angry', 'fearful', 'disgusted', 'surprised', 'calm'].includes(a.emotion))
+  )
+    return {
+      kind: a.kind,
+      title: a.title,
+      text: a.text,
+      ...(a.emotion !== undefined ? { emotion: a.emotion } : {}),
+    };
+  if (
+    a.kind === 'asset_sing' &&
+    assetTitle &&
+    (a.lyrics === undefined ||
+      (typeof a.lyrics === 'string' &&
+        a.lyrics.length <= 3500 &&
+        !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(a.lyrics))) &&
+    (a.style === undefined ||
+      (typeof a.style === 'string' &&
+        a.style.length <= 240 &&
+        !/[\u0000-\u001f]/.test(a.style))) &&
+    (a.songQuery === undefined ||
+      (typeof a.songQuery === 'string' &&
+        a.songQuery.trim().length > 0 &&
+        a.songQuery.length <= 300 &&
+        !/[\u0000-\u001f]/.test(a.songQuery))) &&
+    (a.sourceAssetId === undefined || assetId(a.sourceAssetId)) &&
+    (a.pitchShift === undefined ||
+      (Number.isInteger(a.pitchShift) && a.pitchShift >= -12 && a.pitchShift <= 12)) &&
+    (a.keepAccompaniment === undefined || typeof a.keepAccompaniment === 'boolean') &&
+    Boolean(
+      (typeof a.lyrics === 'string' && a.lyrics.trim()) ||
+        (typeof a.songQuery === 'string' && a.songQuery.trim()) ||
+        a.sourceAssetId !== undefined ||
+        a.title.trim(),
+    )
+  )
+    return {
+      kind: a.kind,
+      title: a.title,
+      ...(typeof a.lyrics === 'string' && a.lyrics.trim() ? { lyrics: a.lyrics } : {}),
+      ...(a.style !== undefined && a.style.trim() ? { style: a.style.trim() } : {}),
+      ...(a.songQuery !== undefined && a.songQuery.trim() ? { songQuery: a.songQuery.trim() } : {}),
+      ...(a.sourceAssetId !== undefined ? { sourceAssetId: a.sourceAssetId } : {}),
+      ...(a.pitchShift !== undefined ? { pitchShift: a.pitchShift } : {}),
+      ...(a.keepAccompaniment !== undefined ? { keepAccompaniment: a.keepAccompaniment } : {}),
+    };
+  if (
+    a.kind === 'voice_message' &&
+    assetId(a.id) &&
+    (typeof a.nodeId === 'string' || (point(a.x) && point(a.y))) &&
+    (a.coordinateSpace === undefined ||
+      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace)) &&
+    (a.offsetMs === undefined ||
+      (Number.isInteger(a.offsetMs) && a.offsetMs >= 0 && a.offsetMs <= 600000)) &&
+    (a.maxDurationMs === undefined ||
+      (Number.isInteger(a.maxDurationMs) && a.maxDurationMs >= 1000 && a.maxDurationMs <= 57000))
+  )
+    return {
+      kind: a.kind,
+      id: a.id,
+      ...(typeof a.nodeId === 'string' ? { nodeId: a.nodeId } : { x: a.x, y: a.y }),
+      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+      ...(a.offsetMs !== undefined ? { offsetMs: a.offsetMs } : {}),
+      ...(a.maxDurationMs !== undefined ? { maxDurationMs: a.maxDurationMs } : {}),
+    };
+  if (
+    a.kind === 'asset_import' &&
+    assetTitle &&
+    typeof a.phonePath === 'string' &&
+    a.phonePath.length <= 500 &&
+    /^\/(?:sdcard|storage\/emulated\/0)\/(?:Pictures|Download)\//.test(a.phonePath) &&
+    !a.phonePath.split('/').includes('..') &&
+    tags !== null &&
+    (a.as === undefined || ['image', 'sticker', 'file', 'audio'].includes(a.as)) &&
+    (a.shareable === undefined || typeof a.shareable === 'boolean')
+  )
+    return {
+      kind: a.kind,
+      title: a.title,
+      phonePath: a.phonePath,
+      as: a.as,
+      shareable: a.shareable === true,
+      tags,
+    };
+  if (
+    a.kind === 'watch' &&
+    Number.isInteger(a.duration) &&
+    a.duration >= 5000 &&
+    a.duration <= 20000
+  )
+    return { kind: a.kind, duration: a.duration };
+  if (
+    a.kind === 'tap' &&
+    a.coordinateSpace !== undefined &&
+    !['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace)
+  )
+    throw new Error('点击坐标空间无效');
+  if (a.kind === 'tap' && a.ocrId !== undefined) {
+    if (
+      typeof a.ocrId !== 'string' ||
+      !/^ocr-\d{1,3}$/.test(a.ocrId) ||
+      a.nodeId !== undefined ||
+      a.x !== undefined ||
+      a.y !== undefined
+    )
+      throw new Error('OCR 点击位置格式无效');
+    return {
+      kind: 'tap',
+      ocrId: a.ocrId,
+      ...(a.target !== undefined ? { target: parseSemanticTarget(a.target) } : {}),
+    };
+  }
+  if (a.kind === 'tap' && a.target !== undefined) {
+    if (a.nodeId !== undefined) {
+      if (
+        typeof a.nodeId !== 'string' ||
+        !a.nodeId.trim() ||
+        a.nodeId.length > 256 ||
+        a.x !== undefined ||
+        a.y !== undefined ||
+        a.fallback !== undefined ||
+        a.coordinateSpace !== undefined
+      )
+        throw new Error('点击位置只能选择一种来源');
+      return { kind: 'tap', nodeId: a.nodeId, target: parseSemanticTarget(a.target) };
+    }
+    if ((a.x !== undefined || a.y !== undefined) && (!point(a.x) || !point(a.y)))
+      throw new Error('点击位置格式无效');
+    if (
+      a.fallback !== undefined &&
+      (!a.fallback || Array.isArray(a.fallback) || !point(a.fallback.x) || !point(a.fallback.y))
+    )
+      throw new Error('备用点击位置格式无效');
+    return {
+      kind: 'tap',
+      target: parseSemanticTarget(a.target),
+      ...(a.x !== undefined ? { x: a.x, y: a.y } : {}),
+      ...(a.fallback !== undefined ? { fallback: { x: a.fallback.x, y: a.fallback.y } } : {}),
+      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+    };
+  }
+  if (a.kind === 'tap' && (typeof a.nodeId === 'string' || (point(a.x) && point(a.y))))
+    return {
+      kind: a.kind,
+      ...(typeof a.nodeId === 'string' ? { nodeId: a.nodeId } : { x: a.x, y: a.y }),
+      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+    };
+  if (
+    a.kind === 'text' &&
+    typeof a.text === 'string' &&
+    a.text.length <= 4000 &&
+    typeof a.nodeId === 'string'
+  )
+    return { kind: a.kind, text: a.text, nodeId: a.nodeId };
+  if (a.kind === 'key' && FIXED_KEYS.includes(a.key)) return { kind: a.kind, key: a.key };
+  if (
+    a.kind === 'long_press' &&
+    (typeof a.nodeId === 'string' || (point(a.x) && point(a.y))) &&
+    (a.coordinateSpace === undefined ||
+      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace)) &&
+    Number.isInteger(a.duration) &&
+    a.duration >= 500 &&
+    a.duration <= 3000
+  )
+    return {
+      kind: a.kind,
+      ...(typeof a.nodeId === 'string' ? { nodeId: a.nodeId } : { x: a.x, y: a.y }),
+      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+      duration: a.duration,
+    };
+  if (
+    a.kind === 'swipe' &&
+    [a.x1, a.y1, a.x2, a.y2].every(point) &&
+    Number.isInteger(a.duration) &&
+    a.duration >= 100 &&
+    a.duration <= 3000
+  )
+    return { kind: a.kind, x1: a.x1, y1: a.y1, x2: a.x2, y2: a.y2, duration: a.duration };
+  if (
+    a.kind === 'gesture' &&
+    Array.isArray(a.points) &&
+    a.points.length >= 2 &&
+    a.points.length <= 12 &&
+    a.points.every((p: any) => p && point(p.x) && point(p.y)) &&
+    Number.isInteger(a.duration) &&
+    a.duration >= 100 &&
+    a.duration <= 3000
+  )
+    return {
+      kind: a.kind,
+      points: a.points.map((p: any) => ({ x: p.x, y: p.y })),
+      duration: a.duration,
+    };
+  throw new Error('动作参数格式不正确');
+}

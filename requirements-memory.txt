@@ -1,0 +1,11 @@
+# Optional isolated .venv-memory only. Do NOT install into the shared voice env.
+# Tested runtime uses torch 2.4.0+cu121 on CPU without changing its dependencies.
+# For a new isolated environment install torch first from the official CPU index:
+# python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.4.0
+# No sentence-transformers, sentencepiece or remote executable model code needed.
+torch==2.4.0
+transformers==4.46.3
+tokenizers==0.20.3
+huggingface-hub==0.28.1
+safetensors==0.8.0
+numpy==1.26.4

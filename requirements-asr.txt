@@ -1,0 +1,4 @@
+# Dedicated .venv-asr only; CPU int8 does not compete with Seed-VC GPU.
+faster-whisper==1.2.1
+huggingface-hub==0.36.0
+numpy==2.2.6

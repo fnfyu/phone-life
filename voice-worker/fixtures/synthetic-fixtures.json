@@ -1,0 +1,8 @@
+{
+  "sourceVoice": "Microsoft Huihui Desktop",
+  "purpose": "technical fixture only; not final personality voice",
+  "synthetic": true,
+  "referenceVoice": "Microsoft Yaoyao",
+  "source": "local Windows System.Speech",
+  "originalText": true
+}

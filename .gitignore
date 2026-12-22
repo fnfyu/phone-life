@@ -1,0 +1,55 @@
+node_modules/
+.toolchain/
+android/voice-bridge/.gradle/
+android/voice-bridge/local.properties
+android/voice-bridge/app/build/
+android/voice-bridge/build/
+android/voice-bridge/app/src/main/assets/vosk-model-*.zip
+.research/
+release/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+test-results/
+.venv-memory/
+.venv-*/
+
+# 构建产物（pnpm build / build-voice-bridge.ps1 生成）
+lib/
+web/app.js
+assets/*.apk
+
+# 捆绑运行时与第三方工具（打包时放入）
+runtime/
+tools/google-platform-tools/
+
+# 按需下载的模型、语言数据与第三方源码（setup-*.ps1/py 生成）
+controller/tessdata/
+controller/tessdata-best/
+voice-worker/downloads/
+voice-worker/models/
+voice-worker/jobs/
+voice-worker/vendor/seed-vc/
+
+# 本机运行记录、验收截图与记忆快照
+artifacts/
+checkpoints/
+
+# 本机运行状态、日志与打包产物
+voice-worker/last-*.log
+voice-worker/gpu.lock
+voice-worker/installed-code.json
+voice-worker/installed-models.json
+integrations/wechat/*.tgz
+
+# 私人角色卡与个人音频素材
+person.md
+person.*.md
+assets/*.mp3
+assets/*.m4a
+assets/*.wav

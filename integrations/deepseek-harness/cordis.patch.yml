@@ -1,0 +1,4 @@
+- insert:
+    - id: phone-life
+      name: dsh-phone-life
+      config: {}

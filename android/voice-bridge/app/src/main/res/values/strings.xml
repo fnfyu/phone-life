@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="gesture_service_description">执行 Phone Life 通过已授权 ADB 提交的连续手势；可读取当前窗口的焦点输入框，并仅向匹配且非密码的输入框写入文字。不保存或导出窗口内容，不自动切换输入法。</string>
+    <string name="input_method_subtype">Phone Life verified input</string>
+</resources>

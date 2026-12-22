@@ -1,0 +1,77 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <package android:name="com.example.piliplus" />
+        <package android:name="com.tencent.mobileqq" />
+        <package android:name="com.tencent.mm" />
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:label="Phone Life Voice Bridge"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service
+            android:name=".PhoneLifeAccessibilityService"
+            android:exported="true"
+            android:label="Phone Life Gestures and Focused Input"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/gesture_accessibility_service" />
+        </service>
+        <service
+            android:name=".PhoneLifeInputMethodService"
+            android:exported="true"
+            android:label="Phone Life Verified Input"
+            android:permission="android.permission.BIND_INPUT_METHOD">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data
+                android:name="android.view.im"
+                android:resource="@xml/phone_life_input_method" />
+        </service>
+        <activity android:name=".UiDiagnosticActivity" android:exported="true"
+            android:label="Phone Life UI Diagnostic" android:excludeFromRecents="true" />
+        <activity android:name=".BridgeSettingsActivity" android:exported="true" />
+        <service android:name=".PhoneLifeNotificationService" android:exported="true"
+            android:label="Phone Life QQ／微信通知感知"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter><action android:name="android.service.notification.NotificationListenerService" /></intent-filter>
+        </service>
+        <service android:name=".PlaybackCaptureService" android:exported="false"
+            android:foregroundServiceType="mediaProjection" android:stopWithTask="true" />
+        <provider
+            android:name=".GestureContentProvider"
+            android:authorities="com.dsh.phonelife.voice.gesture"
+            android:exported="true"
+            android:permission="android.permission.INJECT_EVENTS"
+            android:grantUriPermissions="false" />
+    </application>
+</manifest>
