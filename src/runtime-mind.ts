@@ -162,7 +162,12 @@ export async function perceiveTick(
   let cognitiveContext: { hits: CognitiveHit[]; mode: string } = { hits: [], mode: 'disabled' };
   let verifiedRecalls: VerifiedRecallItem[] = [];
   const memoryContext = buildMemoryContext(deps.store, o, chat);
+  const perceiveStarted = performance.now();
+  let cognitionSearchMs = 0;
+  let memoryAgentMs = 0;
+  let sparkMs = 0;
   if (c.cognition.enabled) {
+    const searchStart = performance.now();
     const cues = [
       g?.title ?? '',
       chat?.title ?? '',
@@ -178,6 +183,7 @@ export async function perceiveTick(
       .slice(0, 1200);
     cognitiveContext = await deps.cognition.search(cues, memoryContext, signal, 6);
     inlineCognitionBatch = deps.cognition.reflectionSource(true, true, memoryContext);
+    cognitionSearchMs = performance.now() - searchStart;
   }
   // Guarded async recall handoff: only promote late recalls when prior delivery is confirmed.
   const lastAttempt = deps.executionProgress.context().attempts.at(-1);
@@ -207,6 +213,7 @@ export async function perceiveTick(
     verifiedRecalls.length === 0 &&
     (incomingCue.length > 0 || deps.memoryAgent.isStrongCue(visibleScreenText))
   ) {
+    const maStart = performance.now();
     const reviewOutcome = await deps.memoryAgent.reviewWithBudget(
       {
         serial: o.serial,
@@ -222,6 +229,7 @@ export async function perceiveTick(
       {},
       signal,
     );
+    memoryAgentMs = performance.now() - maStart;
     if (reviewOutcome.recalls.length) {
       verifiedRecalls = reviewOutcome.recalls;
     }
@@ -255,6 +263,7 @@ export async function perceiveTick(
       pendingAttachment: !!attachmentPass,
     })
   ) {
+    const sparkStart = performance.now();
     const shownIds = new Set(cognitiveContext.hits.map((h) => h.id));
     if (c.cognition.enabled) {
       spark = await deps.cognition.serendipitousRecall(
@@ -271,6 +280,7 @@ export async function perceiveTick(
     } else {
       spark = deps.attentionDynamics.fallbackMemorySpark(o, g, chat, shownIds);
     }
+    sparkMs = performance.now() - sparkStart;
   }
   const attentionCue = deps.attentionDynamics.buildCue({
     o,
@@ -325,6 +335,12 @@ export async function perceiveTick(
     package: o.package,
     task: g?.title,
     title: chat?.title,
+  });
+  traceStage('perceive-timing', {
+    elapsedMs: Math.round(performance.now() - perceiveStarted),
+    cognitionSearchMs: Math.round(cognitionSearchMs),
+    memoryAgentMs: Math.round(memoryAgentMs),
+    sparkMs: Math.round(sparkMs),
   });
   traceStage('experience-context', {
     procedureIds: experience.procedures.map((p) => p.id),

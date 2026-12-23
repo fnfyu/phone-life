@@ -104,6 +104,13 @@ export class CognitiveMemory {
   private lastError = '';
   private lastSync = 0;
   private queryCache = new Map<string, number[]>();
+  private lastSemanticQuery?: {
+    at: number;
+    package: string;
+    modelKey: string;
+    terms: Set<string>;
+    vector: number[];
+  };
   private recalledIds: string[] = [];
   private indexWork = { items: 0, chars: 0 };
   private nodeById: ReturnType<Store['db']['prepare']>;
@@ -1188,17 +1195,43 @@ export class CognitiveMemory {
       !this.indexing &&
       (!trackAccess || this.embedding.status().state === 'ready')
     ) {
-      const key = this.embedding.modelKey + ':' + hash(q);
+      const embedQuery = q.slice(0, 360);
+      const key = this.embedding.modelKey + ':' + hash(embedQuery);
       let vector = this.queryCache.get(key);
+      const embedTermSet = new Set(terms(embedQuery));
+      if (
+        !vector &&
+        trackAccess &&
+        this.lastSemanticQuery &&
+        this.lastSemanticQuery.modelKey === this.embedding.modelKey &&
+        this.lastSemanticQuery.package === (context.package ?? '') &&
+        this.now() - this.lastSemanticQuery.at < 25_000 &&
+        embedTermSet.size > 0 &&
+        this.lastSemanticQuery.terms.size > 0
+      ) {
+        let overlap = 0;
+        for (const t of embedTermSet) if (this.lastSemanticQuery.terms.has(t)) overlap++;
+        const union = embedTermSet.size + this.lastSemanticQuery.terms.size - overlap;
+        if (union > 0 && overlap / union >= 0.38) {
+          vector = this.lastSemanticQuery.vector;
+        }
+      }
       try {
         if (!vector) {
-          const r = await this.embedding.embed([q], signal, 'query');
+          const r = await this.embedding.embed([embedQuery], signal, 'query');
           signal?.throwIfAborted();
           if (r.length !== 1 || !this.validVector(r[0])) throw Error('查询向量无效');
           vector = r[0];
           this.queryCache.set(key, vector);
-          if (this.queryCache.size > 16)
+          if (this.queryCache.size > 64)
             this.queryCache.delete(this.queryCache.keys().next().value!);
+          this.lastSemanticQuery = {
+            at: this.now(),
+            package: context.package ?? '',
+            modelKey: this.embedding.modelKey,
+            terms: embedTermSet,
+            vector,
+          };
         }
         const scored = this.scoreSemantic(this.embedding.modelKey, vector, false);
         semantic = scored.scores;

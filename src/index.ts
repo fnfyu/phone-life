@@ -71,11 +71,29 @@ export function createApplication(options: ApplicationOptions = {}) {
       'faster-whisper-small',
       '536b0662742c02347bc0e980a01041f333bce120',
     ),
+    defaultSenseVoiceDir = join(packageRoot, '.venv-asr', 'models', 'sensevoice-small'),
+    senseVoiceReady =
+      !asrModel &&
+      ['model.int8.onnx', 'tokens.txt'].every((file) =>
+        existsSync(join(defaultSenseVoiceDir, file)),
+      ),
     asrModelRoot = asrModel ?? defaultAsrModel,
-    asrModelReady = ['model.bin', 'config.json', 'tokenizer.json', 'vocabulary.txt'].every((file) =>
-      existsSync(join(asrModelRoot, file)),
-    );
+    asrModelReady =
+      senseVoiceReady ||
+      ['model.bin', 'config.json', 'tokenizer.json', 'vocabulary.txt'].every((file) =>
+        existsSync(join(asrModelRoot, file)),
+      ) ||
+      (asrModel !== undefined &&
+        ['model.int8.onnx', 'tokens.txt'].every((file) => existsSync(join(asrModelRoot, file))));
   const asrAdapter =
+    asrPython && asrModelReady && (!asrConfig.asrModelPath || asrModel)
+      ? new LocalAsrProcess({
+          pythonPath: asrPython,
+          ...(asrModel ? { modelPath: asrModel } : {}),
+          language: 'zh',
+        })
+      : undefined;
+  const desktopAsrAdapter =
     asrPython && asrModelReady && (!asrConfig.asrModelPath || asrModel)
       ? new LocalAsrProcess({
           pythonPath: asrPython,
@@ -126,6 +144,11 @@ export function createApplication(options: ApplicationOptions = {}) {
     resolve: (s: import('./types.js').Selection) => selected(s).resolve(s),
     visionReady: (s: import('./types.js').Selection | null) =>
       s ? selected(s).visionReady(s) : false,
+    audioReady: (s: import('./types.js').Selection | null) => {
+      if (!s) return false;
+      const target = selected(s) as { audioReady?: (sel: import('./types.js').Selection) => boolean | Promise<boolean> };
+      return target.audioReady ? target.audioReady(s) : false;
+    },
     generate: (input: import('./model.js').GenerationInput) =>
       selected(input.selection).generate(input),
   };
@@ -146,6 +169,7 @@ export function createApplication(options: ApplicationOptions = {}) {
     assets,
     content,
     asrAdapter,
+    desktopAsrAdapter,
     memoryEmbeddings,
   });
   const handler = createApplicationRpc({

@@ -458,7 +458,28 @@ export function structuredTextSufficient(o: Observation, expected?: SemanticTarg
 }
 export function screenContext(o: Observation, includePasswordNodes = false) {
   const s = o.screen;
+  const focusedEditor = o.ui.find(
+    (n) => n.visible !== false && !n.password && n.editable && n.focused,
+  );
+  const keyboardBounds = s?.geometry?.keyboardBounds;
+  const inputState =
+    keyboardBounds || focusedEditor
+      ? {
+          keyboardVisible: Boolean(keyboardBounds),
+          ...(keyboardBounds ? { keyboardBounds } : {}),
+          ...(focusedEditor
+            ? {
+                focusedEditor: {
+                  id: focusedEditor.id,
+                  text: (focusedEditor.text || '').slice(0, 80),
+                  bounds: focusedEditor.bounds,
+                },
+              }
+            : {}),
+        }
+      : undefined;
   return {
+    ...(inputState ? { inputState } : {}),
     screen: s
       ? {
           observationId: s.observationId,
@@ -493,23 +514,35 @@ export function screenContext(o: Observation, includePasswordNodes = false) {
       )
       .sort((a, b) => Number(b.clickable || b.editable) - Number(a.clickable || a.editable))
       .slice(0, o.screenshot ? 48 : 64)
-      .map((n) => ({
-        id: n.id,
-        ...(n.text ? { text: n.text.slice(0, 140) } : {}),
-        ...(n.description && n.description !== n.text
-          ? { description: n.description.slice(0, 140) }
-          : {}),
-        ...(n.resourceId ? { resourceId: n.resourceId } : {}),
-        className: n.className?.split('.').at(-1),
-        bounds: n.bounds,
-        ...(n.clickable ? { clickable: true } : {}),
-        ...(n.editable ? { editable: true } : {}),
-        ...(n.focused ? { focused: true } : {}),
-        ...(n.enabled === false ? { enabled: false } : {}),
-        ...(n.selected ? { selected: true } : {}),
-        ...(n.checked ? { checked: true } : {}),
-        ...(n.parentId ? { parentId: n.parentId } : {}),
-      })),
+      .map((n) => {
+        const cls = n.className?.split('.').at(-1);
+        const rawText = (n.text || '').trim();
+        const rawDesc = (n.description || '').trim();
+        const isStuckZeroSeekbar =
+          (rawText === '0%' || rawDesc === '0%' || /(?:进度条|progress).*0%/i.test(`${rawText} ${rawDesc}`)) &&
+          (/SeekBar|ProgressBar|Slider|View/i.test(cls || '') ||
+            /seek|progress|slider|进度/i.test(`${n.resourceId || ''} ${rawText} ${rawDesc}`));
+        return {
+          id: n.id,
+          ...(n.text ? { text: n.text.slice(0, 140) } : {}),
+          ...(n.description && n.description !== n.text
+            ? { description: n.description.slice(0, 140) }
+            : {}),
+          ...(n.resourceId ? { resourceId: n.resourceId } : {}),
+          className: cls,
+          bounds: n.bounds,
+          ...(n.clickable ? { clickable: true } : {}),
+          ...(n.editable ? { editable: true } : {}),
+          ...(n.focused ? { focused: true } : {}),
+          ...(n.enabled === false ? { enabled: false } : {}),
+          ...(n.selected ? { selected: true } : {}),
+          ...(n.checked ? { checked: true } : {}),
+          ...(n.parentId ? { parentId: n.parentId } : {}),
+          ...(isStuckZeroSeekbar
+            ? { hint: '自定义播放器无障碍进度常停在0%，不代表未播放，请以画面与音轨为准' }
+            : {}),
+        };
+      }),
     ocr: o.ocr
       ? {
           status: o.ocr.status,

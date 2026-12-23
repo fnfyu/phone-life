@@ -4,6 +4,12 @@ export interface ModelEntry extends Selection {
   name: string;
   inputModalities?: readonly string[];
   vision: 'supported' | 'unsupported' | 'unknown';
+  audio?: 'supported' | 'unsupported' | 'unknown';
+}
+export interface GenerationAudioClip {
+  label: string;
+  wavBase64: string;
+  durationMs: number;
 }
 export interface GenerationInput {
   previewCrop?: {
@@ -11,18 +17,29 @@ export interface GenerationInput {
     crop: [number, number, number, number];
     screenSize: [number, number];
   };
+  /** Active high-res detail crop (zoom_region / auto-fovea) for crisp small text or chat images. */
+  zoomCrop?: {
+    png: string;
+    cropNormalized: [number, number, number, number];
+    originalSize: [number, number];
+    reason: string;
+  };
   selection: Selection;
   prompt: string;
   screenshot?: string;
-  frames?: { at: string; screenshot: string; sampleCount?: number }[];
+  frames?: { at: string; screenshot: string; sampleCount?: number; audioCaption?: string }[];
   /** Imported material/page images, never phone-action coordinates or video frames. */
   attachmentImages?: { ref: string; label: string; png: string }[];
+  /** Memory-only playback WAV clips for audio-capable multimodal models; never persisted. */
+  audioClips?: GenerationAudioClip[];
   maxOutputTokens: number;
   signal: AbortSignal;
   /** Decision admission expects JSON; summaries/probes leave this false or absent. */
   jsonOnly?: boolean;
   /** Hint for lightweight verification/preview calls to minimize reasoning verbosity. */
   lowReasoning?: boolean;
+  /** Enable SSE streaming when the transport supports it (transparently falls back to JSON). */
+  stream?: boolean;
   /** A bounded response contract for transports that support structured output. */
   outputSchema?: Record<string, unknown>;
 }
@@ -34,6 +51,7 @@ export interface GenerationResult {
   cachedInputTokens?: number;
   cacheWriteInputTokens?: number;
   reasoningOutputTokens?: number;
+  firstTokenMs?: number;
 }
 export class ModelCallError extends Error {
   constructor(
@@ -50,10 +68,17 @@ export const MAX_GENERATION_IMAGES = 4;
 // Capture retains at most 96 selected frames; a large frame may occupy its own storyboard.
 export const MAX_VIDEO_STORYBOARD_IMAGES = 96;
 export function generationImages(
-  input: Pick<GenerationInput, 'attachmentImages' | 'frames' | 'screenshot' | 'previewCrop'>,
+  input: Pick<
+    GenerationInput,
+    'attachmentImages' | 'frames' | 'screenshot' | 'previewCrop' | 'zoomCrop'
+  >,
 ): {
   source:
-    'imported-original' | 'phone-observation-frame' | 'current-phone-screen' | 'tap-preview-detail';
+    | 'imported-original'
+    | 'phone-observation-frame'
+    | 'current-phone-screen'
+    | 'tap-preview-detail'
+    | 'zoom-region-detail';
   png: string;
   label: string;
   name: string;
@@ -92,7 +117,7 @@ export function generationImages(
     originalDetail: !!frame.sampleCount,
     png: frame.screenshot,
     name: `phone-observation-${index + 1}.png`,
-    label: `source=phone-observation-frame; phoneActionable=false; 图像时间：${frame.at}；${frame.sampleCount ? `本图包含${frame.sampleCount}张按编号从左到右、从上到下排列的历史采样帧，每格保留原始像素。` : '离散观察帧。'}图像不提供音轨，只作历史证据，不是当前手机定位参照。`,
+    label: `source=phone-observation-frame; phoneActionable=false; 图像时间：${frame.at}；${frame.sampleCount ? `本图包含${frame.sampleCount}张按编号从左到右、从上到下排列的历史采样帧，每格保留原始像素。` : '离散观察帧。'}${frame.audioCaption ? `对齐同期音轨转写/声音线索：${frame.audioCaption}。` : '本图未附同期对齐音轨。'}仅作历史证据，不是当前手机定位参照。`,
   }));
   const current =
     input.screenshot === undefined
@@ -116,7 +141,17 @@ export function generationImages(
         },
       ]
     : [];
-  const images = [...originals, ...frames, ...current, ...detail];
+  const zoom = input.zoomCrop
+    ? [
+        {
+          source: 'zoom-region-detail' as const,
+          png: input.zoomCrop.png,
+          name: 'zoom-region-detail.png',
+          label: `source=zoom-region-detail; phoneActionable=false; 这是当前屏幕 [${input.zoomCrop.cropNormalized.join(',')}]（0..1000 整屏比例）区域的原图无损高清放大（原图=${input.zoomCrop.originalSize.join('x')}；用途：${input.zoomCrop.reason}）。仅用于看清小字、弹幕、漫画、表情包或气泡图片细节；点击时仍须使用整屏 0..1000 比例坐标。`,
+        },
+      ]
+    : [];
+  const images = [...originals, ...frames, ...current, ...detail, ...zoom];
   const videoPages = frames.filter((frame) => frame.originalDetail).length;
   if (
     videoPages > MAX_VIDEO_STORYBOARD_IMAGES ||
@@ -127,6 +162,30 @@ export function generationImages(
       'INVALID_SCREENSHOT',
     );
   return images;
+}
+export function generationAudioClips(
+  input: Pick<GenerationInput, 'audioClips'>,
+): GenerationAudioClip[] {
+  if (!input.audioClips?.length) return [];
+  if (input.audioClips.length > 2)
+    throw new ModelCallError('单次最多附带2段内存音轨片段', 'INVALID_AUDIO_CLIP');
+  return input.audioClips.map((clip) => {
+    if (
+      !clip ||
+      typeof clip.label !== 'string' ||
+      !clip.label.trim() ||
+      clip.label.length > 1024 ||
+      typeof clip.wavBase64 !== 'string' ||
+      clip.wavBase64.length < 64 ||
+      clip.wavBase64.length > 1_200_000 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(clip.wavBase64) ||
+      !Number.isFinite(clip.durationMs) ||
+      clip.durationMs <= 0 ||
+      clip.durationMs > 25_000
+    )
+      throw new ModelCallError('内存音轨片段格式或长度无效', 'INVALID_AUDIO_CLIP');
+    return clip;
+  });
 }
 // JSON guidance is not a provider guarantee. Runtime validates decisions before execution.
 export const JSON_DECISION_SYSTEM =

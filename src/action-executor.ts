@@ -114,6 +114,10 @@ export class ActionExecutor {
         coordinateAction ||
         action.kind === 'swipe' ||
         action.kind === 'gesture' ||
+        action.kind === 'pinch_zoom' ||
+        action.kind === 'drag_slider' ||
+        action.kind === 'scroll_until_text' ||
+        action.kind === 'tap_and_type' ||
         action.kind === 'send_chat' ||
         action.kind === 'voice_message';
       const capture =
@@ -489,8 +493,12 @@ export class ActionExecutor {
       typeof before.screenshot === 'string' &&
       before.screenshot.length > 0 &&
       (action.kind === 'swipe' ||
+        action.kind === 'scroll' ||
         action.kind === 'gesture' ||
-        ((action.kind === 'tap' || action.kind === 'long_press') && 'x' in action));
+        action.kind === 'pinch_zoom' ||
+        action.kind === 'drag_slider' ||
+        ((action.kind === 'tap' || action.kind === 'double_tap' || action.kind === 'long_press') &&
+          'x' in action));
     const strategy: 'resolved-target' | 'coordinate' | 'semantic-input' | 'legacy' = resolution
       ? 'resolved-target'
       : coordinateFallback

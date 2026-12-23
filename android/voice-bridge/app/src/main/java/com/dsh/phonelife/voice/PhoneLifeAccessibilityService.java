@@ -68,6 +68,14 @@ public final class PhoneLifeAccessibilityService extends AccessibilityService {
         UiActionSession.Ticket t=ticket(durationMs+5000L);
         service.mainHandler.post(()->service.dispatchHoldOnMain(x,y,durationMs,t,onAccepted,completion));return true;
     }
+    public static boolean dispatchPinch(int cx,int cy,int startSpan,int endSpan,int durationMs,UiActionSession.Ticket ticket,Consumer<String> completion){
+        PhoneLifeAccessibilityService service=connectedService;if(service==null)return false;
+        service.mainHandler.post(()->service.dispatchPinchOnMain(cx,cy,startSpan,endSpan,durationMs,ticket,completion));return true;
+    }
+    public static boolean dispatchDrag(int fromX,int fromY,int toX,int toY,int holdMs,int durationMs,UiActionSession.Ticket ticket,Consumer<String> completion){
+        PhoneLifeAccessibilityService service=connectedService;if(service==null)return false;
+        service.mainHandler.post(()->service.dispatchDragOnMain(fromX,fromY,toX,toY,holdMs,durationMs,ticket,completion));return true;
+    }
     public static void inputText(String text,String expectedPackage,String expectedId,Rect expectedBounds,Consumer<String> completion){inputText(text,expectedPackage,expectedId,expectedBounds,ticket(5000),completion);}
     public static void inputText(String text,String expectedPackage,String expectedId,Rect expectedBounds,UiActionSession.Ticket ticket,Consumer<String> completion){
         PhoneLifeAccessibilityService service=connectedService;if(service==null){completion.accept("accessibility_disabled");return;}
@@ -169,6 +177,66 @@ public final class PhoneLifeAccessibilityService extends AccessibilityService {
             asynchronous=accepted;
             if(accepted){if(onAccepted!=null)onAccepted.run();}
             else complete(ticket,completion,"rejected");
+        }catch(RuntimeException failure){complete(ticket,completion,ticket.attempted()?"uncertain":"rejected");}
+        finally{if(!asynchronous)mutations.release(ticket);}
+    }
+    private void dispatchPinchOnMain(int cx,int cy,int startSpan,int endSpan,int durationMs,UiActionSession.Ticket ticket,Consumer<String> completion){
+        if(!acquire(ticket,completion))return;
+        boolean asynchronous=false;
+        try{
+            UiActionSession.State state=ui.state();if(!state.unlocked){complete(ticket,completion,"screen_locked");return;}
+            int startHalf=Math.max(10,startSpan/2),endHalf=Math.max(10,endSpan/2);
+            Path p1=new Path();p1.moveTo(Math.max(0,cx-startHalf),cy);p1.lineTo(Math.max(0,cx-endHalf),cy);
+            Path p2=new Path();p2.moveTo(cx+startHalf,cy);p2.lineTo(cx+endHalf,cy);
+            GestureDescription gesture=new GestureDescription.Builder()
+                .addStroke(new GestureDescription.StrokeDescription(p1,0,durationMs))
+                .addStroke(new GestureDescription.StrokeDescription(p2,0,durationMs))
+                .build();
+            if(!ticket.begin(SystemClock.elapsedRealtime())){ticket.timeout();completion.accept("uncertain");return;}
+            boolean accepted=dispatchGesture(gesture,new GestureResultCallback(){
+                @Override public void onCompleted(GestureDescription description){mutations.release(ticket);complete(ticket,completion,"completed");}
+                @Override public void onCancelled(GestureDescription description){mutations.release(ticket);complete(ticket,completion,"cancelled");}
+            },mainHandler);
+            asynchronous=accepted;if(!accepted)complete(ticket,completion,"rejected");
+        }catch(RuntimeException failure){complete(ticket,completion,ticket.attempted()?"uncertain":"rejected");}
+        finally{if(!asynchronous)mutations.release(ticket);}
+    }
+    private void dispatchDragOnMain(int fromX,int fromY,int toX,int toY,int holdMs,int durationMs,UiActionSession.Ticket ticket,Consumer<String> completion){
+        if(!acquire(ticket,completion))return;
+        boolean asynchronous=false;
+        try{
+            UiActionSession.State state=ui.state();if(!state.unlocked){complete(ticket,completion,"screen_locked");return;}
+            if(holdMs>0 && android.os.Build.VERSION.SDK_INT>=26){
+                Path holdPath=new Path();holdPath.moveTo(fromX,fromY);holdPath.lineTo(fromX,fromY);
+                GestureDescription.StrokeDescription holdStroke=new GestureDescription.StrokeDescription(holdPath,0,holdMs,true);
+                GestureDescription holdGesture=new GestureDescription.Builder().addStroke(holdStroke).build();
+                if(!ticket.begin(SystemClock.elapsedRealtime())){ticket.timeout();completion.accept("uncertain");return;}
+                boolean accepted=dispatchGesture(holdGesture,new GestureResultCallback(){
+                    @Override public void onCompleted(GestureDescription description){
+                        try{
+                            Path movePath=new Path();movePath.moveTo(fromX,fromY);movePath.lineTo(toX,toY);
+                            GestureDescription.StrokeDescription moveStroke=holdStroke.continueStroke(movePath,0,durationMs,false);
+                            GestureDescription moveGesture=new GestureDescription.Builder().addStroke(moveStroke).build();
+                            boolean cont=dispatchGesture(moveGesture,new GestureResultCallback(){
+                                @Override public void onCompleted(GestureDescription d2){mutations.release(ticket);complete(ticket,completion,"completed");}
+                                @Override public void onCancelled(GestureDescription d2){mutations.release(ticket);complete(ticket,completion,"cancelled");}
+                            },mainHandler);
+                            if(!cont){mutations.release(ticket);complete(ticket,completion,"rejected");}
+                        }catch(RuntimeException e){mutations.release(ticket);complete(ticket,completion,"uncertain");}
+                    }
+                    @Override public void onCancelled(GestureDescription description){mutations.release(ticket);complete(ticket,completion,"cancelled");}
+                },mainHandler);
+                asynchronous=accepted;if(!accepted)complete(ticket,completion,"rejected");
+            }else{
+                Path path=new Path();path.moveTo(fromX,fromY);path.lineTo(toX,toY);
+                GestureDescription gesture=new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(path,0,durationMs)).build();
+                if(!ticket.begin(SystemClock.elapsedRealtime())){ticket.timeout();completion.accept("uncertain");return;}
+                boolean accepted=dispatchGesture(gesture,new GestureResultCallback(){
+                    @Override public void onCompleted(GestureDescription description){mutations.release(ticket);complete(ticket,completion,"completed");}
+                    @Override public void onCancelled(GestureDescription description){mutations.release(ticket);complete(ticket,completion,"cancelled");}
+                },mainHandler);
+                asynchronous=accepted;if(!accepted)complete(ticket,completion,"rejected");
+            }
         }catch(RuntimeException failure){complete(ticket,completion,ticket.attempted()?"uncertain":"rejected");}
         finally{if(!asynchronous)mutations.release(ticket);}
     }

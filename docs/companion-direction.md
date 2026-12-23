@@ -1,6 +1,10 @@
-# 私人手机伙伴：方向调整
+# 私人手机伙伴：方向调整（0.1.9 历史归档）
 
-用户最新明确：这是自己用的小玩具，不是对外产品。参照 ai-companion-kit 的伙伴体验，通过真实 Android 使用 QQ，不走 QQ 网关。暂停以发布验收/审批为主要推进内容。
+> **历史归档提示**：本文记录 `0.1.9` DSH 插件阶段的体验方向调整。当前 `0.8.0` 独立应用已大幅超越该阶段：
+> - 已脱离 DSH 宿主转为独立 Electron 桌面端 + 本地 HTTP 服务。
+> - Android sidecar 现为 `0.9.0`（`versionCode 9`），无障碍服务已明确开启 `canRetrieveWindowContent="true"`、`canTakeScreenshot="true"` 与 `flagRetrieveInteractiveWindows`（不再是 0.1.9 时的 `canRetrieveWindowContent=false` 仅手势模式），并扩展了本地 Socket 观察、硬件 H.264 帧流、可选输入法、通知监听与连续内录。详情见 [android/voice-bridge/README.md](../android/voice-bridge/README.md) 与根目录 [README.md](../README.md)。
+
+用户当时明确：这是自己用的小玩具，不是对外产品。参照 ai-companion-kit 的伙伴体验，通过真实 Android 使用 QQ，不走 QQ 网关。暂停以发布验收/审批为主要推进内容。
 
 ## 体验目标
 
@@ -37,4 +41,4 @@
 
 截至 0.1.9 源码，已有持久目标、日记/记忆/人物账本、QQ/微信消息水位、后台tick、自主目标和普通聊天UI动作；已获用户许可的离线WeChat/QQ连续性夹具通过 2/2。普通已授权应用的日常滑动、连续多点路径、可验证编辑框输入和普通可点击节点不再逐动作审批；连续路径通过本项目的 Android AccessibilityService 执行，需用户在手机系统设置中手动启用一次。支付仍按管理页设置逐笔审批。新的连续路径尚未在真机验证，整体机制也还没有在长期真机生活中证明有效；真实模型供应商与账号可用性也未验证，不能把离线结果说成伙伴已自主生活。
 
-0.1.9 源码扩展了 Android sidecar：保留前台单次端侧听写/离线TTS，并加入连续路径手势 AccessibilityService。DSH设置页安装固定APK；用户需在 Android 辅助功能设置中启用一次，服务只执行路径且 `canRetrieveWindowContent=false`。Host/client TypeScript 和 Android 工程本轮均已编译，但不代表真机可用。普通消息、联系人记忆与支付开关仍在原生管理页。本文仍是方向说明，不将离线实现称为伙伴已真实生活；后续以可观察到的连续伙伴行为推进。
+0.1.9 历史源码快照说明：当时 Android sidecar 仅含前台单次端侧听写/离线 TTS 和 `canRetrieveWindowContent=false` 的手势无障碍服务，经 DSH 设置页安装；**该描述仅反映 0.1.9 历史状态，已被当前 0.8.0 独立应用与 Android 0.9.0 桥接取代**。

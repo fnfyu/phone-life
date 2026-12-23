@@ -181,12 +181,18 @@ function parseModels(body: string): ModelEntry[] {
             ? row.modalities
             : [];
     const images = modalities.includes('image') || row.vision === 'supported';
+    const audio = modalities.includes('audio') || row.audio === 'supported';
     entries.push({
       provider: API_SUBSCRIPTION_PROVIDER_ID,
       model: id,
       name,
-      inputModalities: images ? ['text', 'image'] : ['text'],
+      inputModalities: [
+        'text',
+        ...(images ? ['image'] : []),
+        ...(audio ? ['audio'] : []),
+      ],
       vision: images ? 'supported' : 'unsupported',
+      audio: audio ? 'supported' : 'unsupported',
     });
   }
   return entries;
@@ -356,6 +362,14 @@ export class ApiSubscriptionModel {
       return false;
     }
   }
+  async audioReady(selection: Selection | null): Promise<boolean> {
+    if (!selection) return false;
+    try {
+      return (await this.resolve(selection)).audio === 'supported';
+    } catch {
+      return false;
+    }
+  }
   async generate(input: GenerationInput): Promise<GenerationResult> {
     input.signal.throwIfAborted();
     const config = this.config();
@@ -368,6 +382,7 @@ export class ApiSubscriptionModel {
       endpoint: config.endpoint,
       model: model.model,
       supportsImages: model.vision === 'supported',
+      supportsAudio: model.audio === 'supported',
       apiKeyEnv: '',
       timeoutMs: config.timeoutMs,
     };

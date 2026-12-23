@@ -1,41 +1,66 @@
 # 统一屏幕协议
 
-本文件是现有 JSONL / Android Provider 的接线合同；交付与验收汇总写入项目根目录《重点》。不另开控制循环。旧 observe/tap/text/send_chat 保留；新观察字段与语义 target 都是兼容性扩展。
+本文件是现有 JSONL / 本地 Socket / Android Provider 的接线合同；交付与验收说明见项目根目录 [重点](../重点.md)。不另开控制循环。旧 `observe` / `tap` / `text` / `send_chat` 保留；新观察字段、传输通道与语义 `target` 均为兼容性扩展。
 
-## Android Provider（uiProtocolVersion = 1）
+## Android 桥接传输与方法（`uiProtocolVersion = 1`，APK `0.9.0`）
 
-仍使用 `content://com.dsh.phonelife.voice.gesture`、URL-safe Base64 JSON 参数和 `result_b64` JSON 回执。旧 bridge protocolVersion 不改。每条新方法先通过现有 SHELL_UID/INJECT_EVENTS 检查，不能调用通知 DB、ASR、TTS 初始化来报告能力。
+Android 侧同时提供两条受控通道（均为 `SHELL_UID` / `INJECT_EVENTS` 鉴权）：
 
-- `ui_capabilities {}`：PackageManager 实际安装版本/sdk/build；AccessibilityManager 实际 enabled、连接实例 connected、retrieve-content/interactive-windows/gesture/screenshot 能力；`uiProtocolVersion:1`。声明/安装/开启/连接/可用分别报告，不以主机编译标记代替手机证据。
-- `ui_snapshot {observationId,expectedPackage,maxNodes?}`：`status,uiProtocolVersion,observationId,snapshotId,serviceSessionId,generation,eventSequence,capturedAt,capturedElapsedMs,elapsedMs,displayId,width,height,rotation,activeWindowId,foregroundPackage,windowFingerprint,treeStatus,complete,truncated,windows,nodes,diagnostics`。Android rotation 使用 Surface 的 0..3，主机统一为 0/90/180/270 度。windows 使用 windowId/type/layer/bounds/package/active/focused/rootStatus；nodes 使用不透明 nodeRef/parentRef/windowId 以及现有 package/resourceId/className/text/description/bounds、visible/enabled/clickable/editable/password/focused/focusable/scrollable/selected/actions。密码正文必须去掉。最多600节点/有界深度、文本、总 JSON 字节；只返回当前目标包窗口的节点，其他窗口保留遮挡元数据。
-- `ui_click {requestId,observationId,snapshotId,serviceSessionId,generation,nodeRef,expectedPackage,windowId,displayId,width,height,rotation,maxAgeMs,deadlineElapsedMs?}`：一条明确节点、一次 ACTION_CLICK，不寻祖先、不做坐标兜底、不重试。检查短生命周期 ref、会话/代次/窗口/几何、目标刷新/内容/范围、可见/可用、遮挡、锁屏和屏幕状态。调用前取消/过期证明 NOT_DISPATCHED；调用后 false/异常/超时只能 UNKNOWN。API true 只是 ACK，不是业务成功。requestId 重复回相同回执，冲突拒绝；队列超时必须取消尚未开始的主线程任务。新点击与原手势/输入/发送共享 mutation gate。
-- `ui_cancel {requestId}`：只取消该请求尚未开始的任务；已经尝试不能冒称撤销。返回 attempted/cancelled 状态，无输入副作用。
-- 若提供 Android 截图备用：`ui_screenshot {observationId,displayId}` 返回内存 captureId/尺寸/字节数/来源/采集时间或实际 unsupported/secure/error；`ui_screenshot_read {captureId,offset,count}` 有界读取并及时释放。API30以下不能声称支持，系统 secure 错误不得换通道绕过。优先仍是已有 ADB screencap。
+1. **本地抽象 Unix Socket 长连接（优先）**：Python 控制器先通过 `ui_socket_info` 获取随机抽象 Socket 名与 256-bit 鉴权令牌，建立 `adb forward` JSONL 长连接（`UiLocalSocketServer`），承载 6 个 `ui_*` 请求并接收实时推送的 `ui-change` / `screen-off` 事件；连接失败时自动回退至 Provider `content call`。
+2. **ContentProvider 通道（回退与扩展方法）**：`content://com.dsh.phonelife.voice.gesture`，URL-safe Base64 JSON 参数和 `result_b64` JSON 回执。旧 bridge `protocolVersion: 1` 不改。每条方法先通过 `SHELL_UID` / `INJECT_EVENTS` 检查，查询能力不初始化通知 DB、ASR 或 TTS。
 
-`eventSequence` 与 `generation` 只反映当前快照窗口相关事件；窗口/前台/键盘拓扑变化和来源不明事件仍全局失效，已知其他窗口的内容变化（例如状态栏时钟）不作当前树变更。`rawEventSequence` 是独立全局计数，`eventSummary` 最多8条固定事件类型/窗口ID/延迟，不包含节点正文。离屏无效范围不导出引用；仍检查其子节点与密码标记。
+`UiBridge` 支持的方法：
 
-遮挡默认保持保守：任意普通弹窗或 IME 与候选区域相交即停止；仅非活动、非焦点 TYPE_SYSTEM 且贴屏幕边缘、厚度不超过 max(16px,对应屏幕尺寸/10) 的窄窗口允许在实际命中点不被覆盖时交叠按钮边缘。命中点受遮挡始终拒绝，节点本身仍须完整处于其应用窗口内；所有窗口元数据前后仍严格匹配，不按 OEM 包名建立绕过名单。
+- `ui_capabilities {}`：PackageManager 实际安装版本/SDK/build；AccessibilityManager 实际 enabled、连接实例 connected、retrieve-content/interactive-windows/gesture/screenshot 能力；`uiProtocolVersion: 1`。
+- `ui_snapshot {observationId,expectedPackage,maxNodes?}`：`status,uiProtocolVersion,observationId,snapshotId,serviceSessionId,generation,eventSequence,capturedAt,capturedElapsedMs,elapsedMs,displayId,width,height,rotation,activeWindowId,foregroundPackage,windowFingerprint,treeStatus,complete,truncated,windows,nodes,diagnostics`。Android rotation 使用 Surface `0..3`，主机统一为 `0/90/180/270` 度。`windows` 含 `windowId/type/layer/bounds/package/active/focused/rootStatus`；`nodes` 含不透明 `nodeRef/parentRef/windowId` 及属性，密码正文必须去掉。最多 600 节点 / 256 KB 总字节上限；只返回目标包窗口节点，其他窗口保留遮挡元数据。
+- `ui_click {requestId,observationId,snapshotId,serviceSessionId,generation,nodeRef,expectedPackage,windowId,displayId,width,height,rotation,maxAgeMs,deadlineElapsedMs?}`：一条明确节点、一次 `ACTION_CLICK`，不寻祖先、不做坐标兜底、不重试。检查短生命周期 ref、会话/代次/窗口/几何、目标刷新/内容/范围、可见/可用、遮挡、锁屏和屏幕状态。调用前取消/过期证明 `NOT_DISPATCHED`；调用后 `false`/异常/超时只能 `UNKNOWN`。API `true` 只是 ACK，不是业务成功。`requestId` 重复回相同回执，冲突拒绝；队列超时必须取消未开始的主线程任务。与手势/输入/发送共享 mutation gate。
+- `ui_cancel {requestId}`：只取消尚未开始的任务；已尝试不能冒称撤销。返回 `attempted/cancelled` 状态，无输入副作用。
+- `ui_screenshot {observationId,displayId}` 与 `ui_screenshot_read {captureId,offset,count}`：API 30+ 且辅助功能已连接时的备用截图读取并及时释放；API 30 以下不声称支持，`FLAG_SECURE` 不换通道绕过。
+- `ui_socket_info {}`：返回本地 `UiLocalSocketServer` 的抽象套接字地址与 256-bit 会话令牌。
+- `device_senses {}`：只读获取媒体音量、输出设备、电量、温度、屏幕方向等设备感知状态。
+- `ui_pinch {...}`：双指缩放手势。
+- `ui_drag {...}`：按住拖动/滑块手势。
 
-能力查询和快照不能自动开启任何系统权限。节点引用不是资源 ID 或 ui-N，手机进程重启后全部失效。日志不包含整棵树/截图/密码；测试界面是独立、无持久数据/权限/网络/ASR/TTS副作用的 UiDiagnosticActivity。
+`eventSequence` 与 `generation` 只反映当前快照窗口相关事件；窗口/前台/键盘拓扑变化和来源不明事件仍全局失效，已知其他窗口的内容变化（如状态栏时钟）不作当前树变更。`rawEventSequence` 是独立全局计数，`eventSummary` 最多 8 条固定事件类型/窗口 ID/延迟，不包含节点正文。离屏无效范围不导出引用，仍检查子节点与密码标记。
+
+遮挡保持保守：普通弹窗或 IME 与候选区域相交即停止；仅非活动、非焦点 `TYPE_SYSTEM` 且贴屏幕边缘、厚度不超过 `max(16px, 对应屏幕尺寸/10)` 的窄窗口允许在实际命中点不被覆盖时交叠按钮边缘。命中点受遮挡始终拒绝，节点本身须完整处于其应用窗口内。
+
+能力查询和快照不自动开启任何系统权限。节点引用不是资源 ID 或 `ui-N`，手机进程重启后全部失效。日志不包含整棵树/截图/密码；测试界面是无持久数据/网络/ASR/TTS 副作用的 `UiDiagnosticActivity`。
+
+## 截图通道与下采样
+
+控制器获取屏幕图像按以下优先级执行（`ScreenImage.source` 枚举为 `'adb-hw-stream' | 'adb-stream' | 'adb-screencap' | 'accessibility'`）：
+
+1. **`adb-hw-stream`**：通过 `app_process` 运行的 `ScreenStreamDaemon` 硬件 H.264 流（`PLVS` 二进制帧协议，强制 `secure=false` 保留 `FLAG_SECURE`）。
+2. **`adb-stream`**：常驻 `screencap -p` 帧流（`controller/frame_stream.py`）。
+3. **`adb-screencap`**：单次 `adb exec-out screencap -p`。
+4. **`accessibility`**：Android 11+ 无障碍 `ui_screenshot` / `ui_screenshot_read` 备用通道。
+
+生产 ADB 路径下，控制器会将大图下采样至宽度 540px（`_downscale_png_if_large(png, 540)`），并在 `ScreenImage` 中显式记录裁剪/缩放/旋转与设备触控坐标的映射关系。
 
 ## Python JSONL 扩展
 
-新方法仍走 Controller 主通道互斥：
+所有屏幕相关方法走 Controller 主通道互斥：
 
-- `observe` 保持原字段，附加 [`screen`](../src/screen-types.ts) 快照及节点可选 parentId/windowId/nodeRef/状态属性；由主机可信配置传入 perception 选项与截图授权。
-- `perception-status {serial}`：纯能力与 OCR 依赖实况；不操作手机界面。
-- `screen-ocr {serial,observationId,screenshotId,region?}`：只识别控制器短时内存中同一观察的真实 PNG，不接受任意主机路径或模型提供的图片正文。返回 ScreenOcr，包含来源/耗时/区域/置信信息和降级原因。
-- `execute-target {serial,requestId,target}`：只接收主机验证过的 resolved TargetResolution；Python 再核对缓存观察/设备/应用/窗口/旋转/TTL、节点或图像局部变化后执行一次。候选 point/bounds 必须在当前真实屏幕内，不能忽略 ambiguous/stale/unresolved。原生节点优先；只有原生操作在调用前确定不可用且当前区域仍有足够证据时，才允许一次受控坐标点击。实际尝试后不得兜底第二点。
-- `cancel-target {serial,requestId}`：对应 ui_cancel，无手机动作。取消不意味着已经完成的动作可撤销。
+- `observe`：保持原字段，支持附加 `freeRoam`、`dataConsent`、`postAction`、`baselineVisualSha` 及主机可信配置中的感知参数与截图授权；返回 [`screen`](../src/screen-types.ts) 快照（含 `ObservationTiming`、`DeviceSenses`、`ScreenOcr.reusedFrom` 及节点可选 `parentId/windowId/nodeRef`/状态属性）。
+- `perception-status {serial}`：纯能力、桥接版本与 OCR/视频依赖实况；不操作手机界面。
+- `screen-ocr {serial,observationId,screenshotId,region?}`：只识别控制器短时内存中同一观察的真实 PNG（缓存上限 3 份），不接受任意主机路径或模型提供的图片正文。返回 `ScreenOcr`，含来源/耗时/区域/置信信息与降级原因。
+- `execute-target {serial,requestId,target}`：只接收主机验证过的 resolved `TargetResolution`；Python 复核缓存观察/设备/应用/窗口/旋转/TTL 及局部变化后执行一次。候选 point/bounds 须在真实屏幕内，不忽略 ambiguous/stale/unresolved。原生节点优先；只有原生操作在调用前确定不可用且当前区域仍有足够证据时，才允许一次受控坐标点击；实际尝试后不兜底第二点。
+- `cancel-target {serial,requestId}`：对应 `ui_cancel`，无手机动作。
+- `tap-preview {serial,...}`（`controller/tap_preview.py`）：在当前截图上绘制落点预览标记，供多轮视觉落点复看核对。
+- `crop-region {serial,...}`：按区域裁剪当前缓存观察图像用于局部放大（`zoom_region`）。
+- `stop-frames {serial}`：停止当前设备的常驻帧流/硬件流。
 
-Python 观察优先自身 Accessibility，再 Portal，再有界且有失败冷却的 UIAutomator；dump 的 rc=0 不证明生成了 XML。读不到树时保留明确安全/采集状态，合法截图仍可返回空树，不把 unknown 自动当成密码阴性。系统 secure、已知凭据、包/窗口变化、锁屏等仍按当前授权/系统限制处理。分阶段诊断只回固定命令类别/错误类型，不能回显任意设备正文或参数。
+Python 控件树观察优先级为：**自有 Accessibility（`ui_snapshot`）→ Portal（`state_full`）→ 有超时与 15 秒失败冷却的 UIAutomator**；`dump` 返回 0 不证明生成了 XML。读不到树时保留明确安全/采集状态，合法截图仍可返回空树，不把 `unknown` 当成密码阴性。
 
-screen 必须有真实 observationId、windowFingerprint、structureFingerprint、图像/树时间、方向、安全区域、各来源状态与 screenshot transform。ui-N 仅在该观察内有效；screen.image 的 id 与源观察不可被旧图覆盖。新截图坐标与设备触控坐标的裁剪/缩放/旋转关系必须显式，不将当前图片之外的原件或历史帧用于操作。
+`screen` 必须包含真实 `observationId`、`windowFingerprint`、`structureFingerprint`、图像/树采样时间、方向、安全区域、各来源状态与 screenshot transform。`ui-N` 仅在该观察内有效；`screen.image` 的 ID 与源观察不可被旧图覆盖。
 
-## TypeScript 与 Runtime
+## TypeScript、配置与 Runtime
 
-[`screen-types`](../src/screen-types.ts) 定义标准快照、SemanticTarget、候选、TargetResolution、OCR 和配置。新增 `tap.target` 等可选意图不携带权限或已解析结果。统一定位器只准备候选，零点击；Runtime 在原单动作链中解析、查权限并派发，审批与人工测试也经过同一实现。危险意图和实际目标/祖先/页面信息一同审查；自由模式保留主人现有授权，但设备、当前证据、歧义/遮挡、暂停/取消和系统 secure 不被定位置信度替代。
+[`screen-types.ts`](../src/screen-types.ts) 定义标准快照、`SemanticTarget`、候选、`TargetResolution`、`ScreenOcr`、`ObservationTiming` 与 `PerceptionConfig`。除基础感知参数（`ocrEnabled`、`visionEnabled`、`maxObservationAgeMs=15000`、`maxSkewMs=5000`、`groundingTimeoutMs=30000`、`uiautomatorTimeoutMs=5000`、`uiautomatorCooldownMs=15000`）外，`PerceptionConfig` 另包含媒体自动采集参数（`mediaAutoCaptureEnabled`、`mediaAutoCaptureMs`、`mediaCaptureMaxFrames`、`mediaCaptureBitRate`）和落点预览参数（`tapPreviewEnabled`、`tapPreviewPolicy: 'smart'|'always'`、`tapPreviewFamiliarHits`、`tapPreviewMaxRounds`）。
 
-视觉只使用既有模型路由，当前 PNG 以受控附件输入，输出需严格校验 observationId/screenshotId、存在性、有限坐标、区域和不确定性；优先 normalized 坐标以适配图像传输缩放。所有新增模型请求仍预留/结算预算，错误/取消/未知用量同样计入。视觉不是第二个自主 Agent。
+Runtime 另配合 [`screen-delta.ts`](../src/screen-delta.ts)（画面增量与时序上下文）、[`ui-state-graph.ts`](../src/ui-state-graph.ts)（App 界面状态图）及 [`tap-practice.ts`](../src/tap-practice.ts)（点击熟悉度与预览策略）完成决策与核验。决策动作除 `tap.target`、`tap(x,y)`、`tap(nodeId)` 外，支持 `tap` 附带 `fallback`/`ocrId`/`coordinateSpace`（`device-px`/`image-px`/`normalized-1000`）坐标吸附与快速路径重锚定，以及 `pinch_zoom`、`drag_slider`、`zoom_region`、`tap_and_type`、`scroll_until_text`、`double_tap`、`clear_text`、`replace_text`、`hide_keyboard`、`relaunch`、`voice_message`、`asset_sing`、`voice_convert`、`restore_accessibility`、`recall` 等动作。
 
-已解析/已定位不是 VERIFIED。节点 API true、触控返回0和截图变化均只作命令/导航层证据；业务 VERIFIED 必须引用明确的包/活动、控件状态、可见文本或现有专用发送/作品证据，并标清核验范围。未知非幂等请求不在内部自动重试或跨策略重放。
+视觉定位复用既有模型路由或独立视觉端点，输出上限 `4096` token，超时预算钳制在 `Math.min(groundingTimeoutMs, 8000, remaining)`（剩余 `< 1000ms` 报 `GROUNDING_SOURCE_STALE`）；优先 `normalized` 坐标适配传输缩放。所有模型请求均记账（自由模式下跳过本地每日上限拦截，但上游报额度耗尽仍自动暂停）。
+
+已解析/已定位不是 `VERIFIED`。`ExecutionStage` 严格区分 `NOT_DISPATCHED`、`SUBMITTED`、`DISPATCH_OUTCOME_UNKNOWN`、`ACKNOWLEDGED`、`ACKNOWLEDGED_OUTCOME_UNKNOWN`、`VERIFIED`；业务核验须引用明确包/活动、控件状态、可见文本或专用发送/作品证据并标明范围。未知非幂等请求不在内部自动重试或跨策略重放。

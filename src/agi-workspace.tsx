@@ -5,18 +5,23 @@ import {
   Clock,
   Eye,
   Globe,
+  Headphones,
+  Image as ImageIcon,
   Layers,
+  Map as MapIcon,
   Mic,
   MicOff,
   Moon,
   Plus,
   RefreshCw,
+  Search,
   Send,
   Sparkles,
   Trash2,
   Volume2,
   VolumeX,
   Wrench,
+  X,
 } from 'lucide-react';
 import type {
   BiTemporalFact,
@@ -25,21 +30,41 @@ import type {
   EvalRunRecord,
   LivingSkill,
 } from './agi-cognition.js';
+import type { ProactiveShareItem } from './proactive-share.js';
+import type { UiStateGraphSummary } from './ui-state-graph.js';
+import type { VisualMemoryEntry } from './visual-memory.js';
 import type { CompanionChatTurn, WorldFeed, WorldFeedKind } from './world-feeds.js';
 import { humanAppName, humanDateTime } from './client-format.js';
+import {
+  DesktopCoListenLoop,
+  DesktopVoiceLoop,
+  type DesktopCoListenUpdate,
+  type DesktopVoicePhase,
+  speakDesktopReply,
+  stopDesktopSpeech,
+} from './desktop-voice-client.js';
 
 type RpcFn = (method: string, payload?: any) => Promise<any>;
 
+const STUDIO_VOICE_PHASE: Record<DesktopVoicePhase, string> = {
+  idle: '',
+  listening: '持续听音中…',
+  'user-speaking': '正在听你说…',
+  transcribing: '转写中…',
+  thinking: '思考中…',
+  'companion-speaking': '回复中（开口即可打断）',
+};
+
+const STUDIO_SHARE_LABEL: Record<ProactiveShareItem['kind'], string> = {
+  'media-highlight': '精彩片段',
+  scrapbook: '刚收藏',
+  curiosity: '想和你聊',
+  surprise: '新发现',
+  'owner-contact': '有事找你',
+};
+
 function speakWithEmotion(text: string, prosody?: { rate?: number; pitch?: number }) {
-  try {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    window.speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(text);
-    u.lang = 'zh-CN';
-    u.rate = prosody?.rate ?? 1.02;
-    u.pitch = prosody?.pitch ?? 1.05;
-    window.speechSynthesis.speak(u);
-  } catch {}
+  speakDesktopReply(text, prosody);
 }
 
 /** 概览页互动条：实时语音/文字直聊 + 双屏共处 + 透明悬浮桌宠开关 + 外部世界感知源 */
@@ -54,9 +79,15 @@ export function DesktopPresenceAndFeeds({
 }) {
   const companionName = (rawCompanionName || '').trim() || '小鲸鱼';
   const [chats, setChats] = useState<CompanionChatTurn[]>([]);
+  const [shares, setShares] = useState<ProactiveShareItem[]>([]);
+  const [replyingShare, setReplyingShare] = useState<ProactiveShareItem | null>(null);
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [listening, setListening] = useState(false);
+  const [voicePhase, setVoicePhase] = useState<DesktopVoicePhase>('idle');
+  const [desktopVoiceReady, setDesktopVoiceReady] = useState<boolean>(true);
+  const [coListening, setCoListening] = useState(false);
+  const [coListenSnippet, setCoListenSnippet] = useState<DesktopCoListenUpdate | null>(null);
   const [speakReply, setSpeakReply] = useState(true);
   const [autoCoPresence, setAutoCoPresence] = useState(false);
   const [petOpen, setPetOpen] = useState(false);
@@ -69,16 +100,28 @@ export function DesktopPresenceAndFeeds({
   const [feedBusy, setFeedBusy] = useState(false);
 
   const recognitionRef = useRef<any>(null);
+  const voiceLoopRef = useRef<DesktopVoiceLoop | null>(null);
+  const coListenRef = useRef<DesktopCoListenLoop | null>(null);
+  const speakReplyRef = useRef(speakReply);
+  speakReplyRef.current = speakReply;
+  const replyingShareRef = useRef<ProactiveShareItem | null>(replyingShare);
+  replyingShareRef.current = replyingShare;
   const desktop = (window as any).phoneLifeDesktop;
 
   const loadData = useCallback(async () => {
     try {
-      const [history, feedList] = await Promise.all([
+      const [history, feedList, shareList, st] = await Promise.all([
         rpc('desktop-chat-history', { limit: 16 }),
         rpc('world-feeds'),
+        rpc('proactive-shares', { limit: 6 }).catch(() => []),
+        rpc('state').catch(() => null),
       ]);
       if (Array.isArray(history)) setChats(history);
       if (Array.isArray(feedList)) setFeeds(feedList);
+      if (Array.isArray(shareList)) setShares(shareList);
+      if (st && typeof st.desktopVoiceReady === 'boolean') {
+        setDesktopVoiceReady(st.desktopVoiceReady);
+      }
       if (desktop?.isPetOverlayOpen) {
         setPetOpen(Boolean(await desktop.isPetOverlayOpen()));
       }
@@ -87,16 +130,78 @@ export function DesktopPresenceAndFeeds({
 
   useEffect(() => {
     void loadData();
-  }, [loadData]);
+    const timer = setInterval(() => {
+      void rpc('proactive-shares', { limit: 6 })
+        .then((list) => {
+          if (Array.isArray(list)) setShares(list);
+        })
+        .catch(() => {});
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, [loadData, rpc]);
 
-  const sendChat = async (content: string, channel: 'desktop-chat' | 'desktop-voice') => {
+  useEffect(() => {
+    return () => {
+      voiceLoopRef.current?.stop();
+      coListenRef.current?.stop();
+      try {
+        recognitionRef.current?.stop?.();
+      } catch {}
+    };
+  }, []);
+
+  const toggleCoListen = async () => {
+    if (coListenRef.current?.isRunning()) {
+      coListenRef.current.stop();
+      coListenRef.current = null;
+      setCoListening(false);
+      setCoListenSnippet(null);
+      return;
+    }
+    setNotice('');
+    const loop = new DesktopCoListenLoop({
+      rpc,
+      onState: (active) => setCoListening(active),
+      onSnippet: (snippet) => setCoListenSnippet(snippet),
+      onError: (msg) => setNotice('系统音频共听异常：' + msg),
+    });
+    coListenRef.current = loop;
+    try {
+      await loop.start();
+    } catch (err) {
+      coListenRef.current = null;
+      setCoListening(false);
+      setNotice('未能开启电脑音频共听：' + String(err instanceof Error ? err.message : err));
+    }
+  };
+
+  const dismissShare = async (share: ProactiveShareItem) => {
+    setShares((prev) => prev.map((s) => (s.id === share.id ? { ...s, status: 'dismissed' } : s)));
+    if (replyingShare?.id === share.id) setReplyingShare(null);
+    try {
+      await rpc('proactive-share-ack', { id: share.id, status: 'dismissed' });
+    } catch {}
+  };
+
+  const sendChat = async (
+    content: string,
+    channel: 'desktop-chat' | 'desktop-voice',
+    extra?: { ownerEmotion?: string; proactiveShareId?: string },
+  ) => {
     if (!content.trim() || sending || busy) return;
     setSending(true);
     setNotice('');
+    const shareId = extra?.proactiveShareId ?? replyingShareRef.current?.id;
     try {
-      const res = await rpc('desktop-chat', { text: content.trim(), channel });
+      const res = await rpc('desktop-chat', {
+        text: content.trim(),
+        channel,
+        ...(extra?.ownerEmotion ? { ownerEmotion: extra.ownerEmotion } : {}),
+        ...(shareId ? { proactiveShareId: shareId } : {}),
+      });
       setText('');
-      if (speakReply && res?.reply) speakWithEmotion(res.reply, res.prosody);
+      if (shareId) setReplyingShare(null);
+      if (speakReplyRef.current && res?.reply) speakWithEmotion(res.reply, res.prosody);
       await loadData();
     } catch (err) {
       setNotice(String(err instanceof Error ? err.message : err));
@@ -105,16 +210,71 @@ export function DesktopPresenceAndFeeds({
     }
   };
 
-  const toggleVoiceInput = () => {
-    const SpeechRec =
-      (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    if (!SpeechRec) {
-      setNotice('当前环境不支持浏览器原生语音识别，可直接打字聊天。');
+  const toggleVoiceInput = async () => {
+    if (voiceLoopRef.current?.isRunning()) {
+      voiceLoopRef.current.stop();
+      voiceLoopRef.current = null;
+      setListening(false);
+      setVoicePhase('idle');
       return;
     }
     if (listening && recognitionRef.current) {
       recognitionRef.current.stop();
       setListening(false);
+      setVoicePhase('idle');
+      return;
+    }
+
+    if (desktopVoiceReady) {
+      setNotice('');
+      const loop = new DesktopVoiceLoop({
+        rpc,
+        onPhase: (phase) => {
+          setVoicePhase(phase);
+          setListening(phase !== 'idle');
+        },
+        onUtterance: async (utterance, gen) => {
+          const shareId = replyingShareRef.current?.id;
+          const res = await rpc('desktop-chat', {
+            text: utterance.text,
+            channel: 'desktop-voice',
+            ...(utterance.emotion ? { ownerEmotion: utterance.emotion } : {}),
+            ...(shareId ? { proactiveShareId: shareId } : {}),
+          });
+          if (!loop.isRunning() || gen !== loop.currentGeneration()) return;
+          if (shareId) setReplyingShare(null);
+          await loadData();
+          if (speakReplyRef.current && res?.reply) {
+            speakDesktopReply(
+              res.reply,
+              res.prosody,
+              () => loop.setCompanionSpeaking(true),
+              () => loop.setCompanionSpeaking(false),
+            );
+          }
+        },
+        onError: (msg) => {
+          setNotice('语音对讲异常：' + msg);
+        },
+      });
+      voiceLoopRef.current = loop;
+      try {
+        await loop.start();
+        setListening(true);
+        return;
+      } catch (err) {
+        voiceLoopRef.current = null;
+        setListening(false);
+        setVoicePhase('idle');
+        setNotice('无法开启麦克风：' + String(err instanceof Error ? err.message : err));
+        return;
+      }
+    }
+
+    const SpeechRec =
+      (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SpeechRec) {
+      setNotice('当前环境不支持语音识别，可直接打字聊天。');
       return;
     }
     const rec = new SpeechRec();
@@ -237,7 +397,12 @@ export function DesktopPresenceAndFeeds({
               type="button"
               className="ghost-btn small-btn"
               title={speakReply ? '关闭语音播报' : '开启语音播报'}
-              onClick={() => setSpeakReply((v) => !v)}
+              onClick={() =>
+                setSpeakReply((v) => {
+                  if (v) stopDesktopSpeech();
+                  return !v;
+                })
+              }
             >
               {speakReply ? <Volume2 size={14} /> : <VolumeX size={14} />}
             </button>
@@ -253,6 +418,15 @@ export function DesktopPresenceAndFeeds({
           >
             <Eye size={14} /> 看一眼我的电脑屏幕
           </button>
+          <button
+            type="button"
+            className={'ghost-btn small-btn' + (coListening ? ' active-pill' : '')}
+            disabled={!desktopVoiceReady}
+            title="与她一起听电脑正在播放的视频或音乐（纯内存离线识别，不落盘）"
+            onClick={() => void toggleCoListen()}
+          >
+            <Headphones size={14} /> {coListening ? '正在一起听电脑声音' : '一起听电脑声音'}
+          </button>
           {desktop?.captureDesktopScreen && (
             <label className="inline-check">
               <input
@@ -265,7 +439,70 @@ export function DesktopPresenceAndFeeds({
           )}
         </div>
 
+        {coListening && (
+          <div className="colisten-strip">
+            <Headphones size={13} />
+            <span>
+              {coListenSnippet?.text
+                ? `刚才听到：${coListenSnippet.text}`
+                : '正在安静听电脑声音，随时可以开口聊正在看/听的内容…'}
+            </span>
+          </div>
+        )}
+
         {notice && <p className="studio-notice">{notice}</p>}
+
+        {shares.filter((s) => s.status !== 'dismissed').slice(0, 2).length > 0 && (
+          <div className="proactive-share-strip">
+            {shares
+              .filter((s) => s.status !== 'dismissed')
+              .slice(0, 2)
+              .map((share) => (
+                <div
+                  key={share.id}
+                  className={
+                    'proactive-share-card' +
+                    (share.status === 'unread' ? ' unread' : '') +
+                    (replyingShare?.id === share.id ? ' active' : '')
+                  }
+                >
+                  {share.thumbnailDataUrl && (
+                    <img
+                      src={share.thumbnailDataUrl}
+                      alt={share.title}
+                      className="proactive-share-thumb"
+                    />
+                  )}
+                  <div className="proactive-share-body">
+                    <div className="dchat-meta">
+                      <span>
+                        {STUDIO_SHARE_LABEL[share.kind]}
+                        {share.package ? ` · ${humanAppName(share.package)}` : ''}
+                      </span>
+                      <time>{humanDateTime(share.at)}</time>
+                    </div>
+                    <p>{share.message}</p>
+                    <div className="proactive-share-actions">
+                      <button
+                        type="button"
+                        className="ghost-btn small-btn"
+                        onClick={() => setReplyingShare(share)}
+                      >
+                        <Sparkles size={12} /> 顺着聊
+                      </button>
+                      <button
+                        type="button"
+                        className="ghost-btn small-btn"
+                        onClick={() => void dismissShare(share)}
+                      >
+                        收起
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ))}
+          </div>
+        )}
 
         <div className="desktop-chat-stream">
           {chats.length === 0 ? (
@@ -287,6 +524,27 @@ export function DesktopPresenceAndFeeds({
           )}
         </div>
 
+        {(voicePhase !== 'idle' || replyingShare) && (
+          <div className="reply-share-banner">
+            {voicePhase !== 'idle' && (
+              <span className="voice-phase-pill">{STUDIO_VOICE_PHASE[voicePhase]}</span>
+            )}
+            {replyingShare && (
+              <span className="reply-share-tag">
+                顺着聊：{replyingShare.title}
+                <button
+                  type="button"
+                  className="icon-close-mini"
+                  title="取消关联"
+                  onClick={() => setReplyingShare(null)}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            )}
+          </div>
+        )}
+
         <form
           className="notebox-input-row"
           onSubmit={(e) => {
@@ -297,8 +555,8 @@ export function DesktopPresenceAndFeeds({
           <button
             type="button"
             className={'ghost-btn small-btn' + (listening ? ' active-pill' : '')}
-            title="语音输入"
-            onClick={toggleVoiceInput}
+            title={listening ? '关闭语音对讲' : '开启实时语音对讲'}
+            onClick={() => void toggleVoiceInput()}
           >
             {listening ? <MicOff size={14} /> : <Mic size={14} />}
           </button>
@@ -306,7 +564,13 @@ export function DesktopPresenceAndFeeds({
             type="text"
             maxLength={600}
             disabled={sending || busy}
-            placeholder={listening ? '正在听你说话…' : `直接和${companionName}聊两句…`}
+            placeholder={
+              listening
+                ? '正在听你说话，开口就能聊…'
+                : replyingShare
+                  ? `聊聊「${replyingShare.title}」…`
+                  : `直接和${companionName}聊两句…`
+            }
             value={text}
             onChange={(e) => setText(e.target.value)}
           />
@@ -430,12 +694,15 @@ export function DesktopPresenceAndFeeds({
 
 /** 记忆星图页下方：4 大 AGI 演进工作台（L1 核心记忆块 / 活体技能包 / 双时间事实图谱 / 梦境复盘与个人评测） */
 export function AgiEvolutionStudio({ rpc }: { rpc: RpcFn }) {
-  const [subTab, setSubTab] = useState<'core' | 'skills' | 'facts' | 'dream-eval'>('core');
+  const [subTab, setSubTab] = useState<'core' | 'skills' | 'facts' | 'visual' | 'ui-graph' | 'dream-eval'>('core');
   const [blocks, setBlocks] = useState<CoreMemoryBlock[]>([]);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [skills, setSkills] = useState<LivingSkill[]>([]);
   const [facts, setFacts] = useState<BiTemporalFact[]>([]);
   const [showHistorical, setShowHistorical] = useState(false);
+  const [visuals, setVisuals] = useState<VisualMemoryEntry[]>([]);
+  const [visualQuery, setVisualQuery] = useState('');
+  const [uiGraph, setUiGraph] = useState<UiStateGraphSummary | null>(null);
   const [dreams, setDreams] = useState<DreamRecord[]>([]);
   const [evalRuns, setEvalRuns] = useState<EvalRunRecord[]>([]);
   const [working, setWorking] = useState(false);
@@ -448,10 +715,12 @@ export function AgiEvolutionStudio({ rpc }: { rpc: RpcFn }) {
 
   const loadAll = useCallback(async () => {
     try {
-      const [b, s, f, d, e] = await Promise.all([
+      const [b, s, f, v, g, d, e] = await Promise.all([
         rpc('core-memory-list'),
         rpc('agi-skills'),
         rpc('agi-facts', { includeHistorical: showHistorical }),
+        rpc('visual-memories', { limit: 24, ...(visualQuery.trim() ? { query: visualQuery.trim() } : {}) }).catch(() => []),
+        rpc('ui-state-graph', { limit: 10 }).catch(() => null),
         rpc('dreams-list'),
         rpc('eval-runs'),
       ]);
@@ -465,10 +734,12 @@ export function AgiEvolutionStudio({ rpc }: { rpc: RpcFn }) {
       }
       if (Array.isArray(s)) setSkills(s);
       if (Array.isArray(f)) setFacts(f);
+      if (Array.isArray(v)) setVisuals(v);
+      if (g && typeof g === 'object') setUiGraph(g);
       if (Array.isArray(d)) setDreams(d);
       if (Array.isArray(e)) setEvalRuns(e);
     } catch {}
-  }, [rpc, showHistorical]);
+  }, [rpc, showHistorical, visualQuery]);
 
   useEffect(() => {
     void loadAll();
@@ -561,6 +832,8 @@ export function AgiEvolutionStudio({ rpc }: { rpc: RpcFn }) {
             ['core', 'L1 核心记忆块', BookOpen],
             ['skills', `活体技能包 (${skills.length})`, Wrench],
             ['facts', `双时间事实图谱 (${facts.length})`, Clock],
+            ['visual', `视觉记忆相册 (${visuals.length})`, ImageIcon],
+            ['ui-graph', `App 界面地图 (${uiGraph?.totalStates ?? 0})`, MapIcon],
             ['dream-eval', '做梦复盘 & 基准评测', Moon],
           ] as const
         ).map(([id, label]) => (
@@ -697,6 +970,126 @@ export function AgiEvolutionStudio({ rpc }: { rpc: RpcFn }) {
               ))
             )}
           </div>
+        </div>
+      )}
+
+      {subTab === 'visual' && (
+        <div className="studio-stack">
+          <form
+            className="fact-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void loadAll();
+            }}
+          >
+            <input
+              type="text"
+              placeholder="按画面内容、话题、情绪或 App 检索视觉记忆…"
+              value={visualQuery}
+              onChange={(e) => setVisualQuery(e.target.value)}
+            />
+            <button type="submit" className="primary small-btn" disabled={working}>
+              <Search size={13} /> 检索
+            </button>
+            {visualQuery && (
+              <button
+                type="button"
+                className="ghost-btn small-btn"
+                onClick={() => setVisualQuery('')}
+              >
+                清空
+              </button>
+            )}
+          </form>
+          {visuals.length === 0 ? (
+            <p className="muted">还没有存下视觉记忆片段；她在刷视频、记手账或发现有趣画面时会自动收藏到这里。</p>
+          ) : (
+            <div className="visual-memory-grid">
+              {visuals.map((v) => (
+                <article key={v.id} className="visual-memory-card">
+                  {v.imageDataUrl && (
+                    <img src={v.imageDataUrl} alt={v.title} className="visual-memory-img" />
+                  )}
+                  <div className="visual-memory-body">
+                    <div className="seed-head">
+                      <strong>{v.title}</strong>
+                      <button
+                        type="button"
+                        className="journal-del-btn"
+                        title="删除这张视觉记忆"
+                        onClick={() =>
+                          void rpc('visual-memory-delete', { id: v.id }).then(() => loadAll())
+                        }
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                    <p>{v.caption}</p>
+                    <small className="muted">
+                      {humanAppName(v.package)} · {v.mood} · {humanDateTime(v.at)}
+                    </small>
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {subTab === 'ui-graph' && (
+        <div className="studio-stack">
+          {!uiGraph || uiGraph.totalStates === 0 ? (
+            <p className="muted">
+              正在持续记录她的真实操作轨迹，积累页面跳转后会自动形成各 App 的可导航界面地图与卡点提示。
+            </p>
+          ) : (
+            <>
+              <div className="seed-angles">
+                <span className="studio-chip">已记住界面：{uiGraph.totalStates}</span>
+                <span className="studio-chip">已验证跳转边：{uiGraph.totalEdges}</span>
+                {uiGraph.packages.map((p) => (
+                  <span key={p.package} className="studio-chip">
+                    {humanAppName(p.package)} · {p.states}页/{p.edges}边
+                    {p.deadEnds > 0 ? ` · ${p.deadEnds}卡点` : ''}
+                  </span>
+                ))}
+              </div>
+              {uiGraph.bottlenecks.length > 0 && (
+                <div className="seed-list">
+                  <strong>近期卡点（已自动喂入夜间做梦复盘）</strong>
+                  {uiGraph.bottlenecks.map((b, idx) => (
+                    <div key={idx} className="seed-item">
+                      <div className="seed-head">
+                        <span>
+                          [{humanAppName(b.package)}] {b.stateLabel} → {b.action}
+                        </span>
+                        <span className="studio-pill dormant">
+                          尝试 {b.attempts} 次 · 变化率 {Math.round(b.changedRate * 100)}%
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {uiGraph.recentTransitions.length > 0 && (
+                <div className="seed-list">
+                  <strong>已验证有效跳转</strong>
+                  {uiGraph.recentTransitions.map((t, idx) => (
+                    <div key={idx} className="seed-item">
+                      <div className="seed-head">
+                        <span>
+                          [{humanAppName(t.package)}] {t.from} —({t.action})→ {t.to}
+                        </span>
+                        <span className="studio-pill harvested">
+                          {t.attempts}次 · {Math.round(t.changedRate * 100)}%
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
         </div>
       )}
 

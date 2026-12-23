@@ -1,7 +1,9 @@
+import { setTimeout as wait } from 'node:timers/promises';
 import type { AssetLibrary } from './assets.js';
 import type { CompanionContent } from './content.js';
 import { traceStage } from './execution-trace.js';
-import type { MediaJournal, CapturedVideo } from './media.js';
+import type { ContinuousHearing, HearingWindowSummary } from './hearing.js';
+import type { MediaJournal, CapturedVideo, TimedFrame } from './media.js';
 import type { DevicePort, ModelPort } from './runtime-ports.js';
 import type { PendingAttachmentState, PendingMediaState } from './runtime-prompt.js';
 import type { Safety } from './safety.js';
@@ -29,6 +31,8 @@ export interface PerformActionDeps {
   assets: AssetLibrary;
   content: CompanionContent;
   media: MediaJournal;
+  hearing?: ContinuousHearing;
+  resyncHearing?: () => void;
   perception: ScreenPerception;
   mode: () => Mode;
   isDisposed: () => boolean;
@@ -41,12 +45,74 @@ export interface PerformActionDeps {
   setPendingMedia: (state: PendingMediaState | undefined) => void;
   setPendingAttachment: (state: PendingAttachmentState | undefined) => void;
   setPendingTextTargets: (state: { at: number; targets: unknown[]; note: string } | null) => void;
+  setPendingZoomCrop?: (
+    state:
+      | {
+          at: number;
+          package: string;
+          png: string;
+          cropNormalized: [number, number, number, number];
+          originalSize: [number, number];
+          reason: string;
+        }
+      | undefined,
+  ) => void;
   recallMemory?: (
     query: string,
     signal: AbortSignal,
   ) => Promise<{ query: string; status: string; found: number }>;
   sanitize: (o: Observation, c: Config) => Observation;
   screenObservation: (capture: boolean, c: Config, signal: AbortSignal) => Promise<Observation>;
+}
+
+async function recoverCaptureAfterAbort(deps: PerformActionDeps) {
+  if (deps.mode() === 'running' && !deps.isDisposed()) {
+    await deps.device.captureControl?.('resume').catch(() => {});
+    deps.resyncHearing?.();
+  }
+}
+
+function alignFramesWithHearing(
+  frames: TimedFrame[],
+  startedAt: string,
+  endedAt: string,
+  hearingSummary: HearingWindowSummary | null,
+): TimedFrame[] {
+  if (!frames.length || !hearingSummary) return frames;
+  const startMs = Date.parse(startedAt);
+  const endMs = Date.parse(endedAt);
+  const utterances = hearingSummary.utterances;
+  if (!utterances.length && !hearingSummary.audioEvents.length && !hearingSummary.emotions.length)
+    return frames;
+  const validRange = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs;
+  const totalPages = frames.length;
+  return frames.map((frame, index) => {
+    let matched = utterances;
+    if (validRange && totalPages > 1) {
+      const sliceSpan = (endMs - startMs) / totalPages;
+      const pageFrom = startMs + index * sliceSpan - 2500;
+      const pageTo = startMs + (index + 1) * sliceSpan + 2500;
+      const pageHits = utterances.filter((u) => u.at >= pageFrom && u.at <= pageTo);
+      if (pageHits.length) matched = pageHits;
+      else if (index > 0) matched = [];
+    }
+    const parts = matched.map((u) => {
+      const tags = [
+        ...(u.emotion && u.emotion !== 'neutral' ? [u.emotion] : []),
+        ...(u.audioEvents ?? []),
+      ];
+      return tags.length ? `[${tags.join('/')}] ${u.text}` : u.text;
+    });
+    const caption = parts.join(' ').trim();
+    if (!caption) {
+      if (index === 0 && (hearingSummary.audioEvents.length || hearingSummary.emotions.length)) {
+        const meta = [...hearingSummary.emotions, ...hearingSummary.audioEvents].join('/');
+        return { ...frame, audioCaption: `同期声音线索：[${meta}]` };
+      }
+      return frame;
+    }
+    return { ...frame, audioCaption: caption.slice(0, 600) };
+  });
 }
 
 export async function captureMediaAudioAction(
@@ -57,7 +123,42 @@ export async function captureMediaAudioAction(
   const c = deps.store.config();
   if (!c.allowInternalAudio || !c.dataConsent || !deps.device.captureAudio)
     throw new Error('内部音轨未开启或控制器不支持');
-  const audio = await deps.device.captureAudio(duration, signal);
+  const currentPkg = deps.lastObservation()?.package;
+  if (c.allowContinuousHearing && deps.hearing && currentPkg && !deps.hearing.isActiveFor(currentPkg)) {
+    // Give ContinuousHearing (local SenseVoice-Small) a chance to finish starting before falling back to on-device Vosk.
+    await Promise.race([
+      deps.hearing.target(currentPkg).catch(() => {}),
+      wait(4500, undefined, { signal }).catch(() => {}),
+    ]);
+    signal.throwIfAborted();
+  }
+  if (c.allowContinuousHearing && deps.hearing?.isActiveFor(currentPkg)) {
+    const started = Date.now();
+    await wait(Math.max(1000, Math.min(duration, 20000)), undefined, { signal });
+    signal.throwIfAborted();
+    await deps.hearing.poll().catch(() => {});
+    const summary = deps.hearing.windowSummary(started, Date.now(), currentPkg);
+    if (summary) {
+      deps.store.set('lastMediaAudio', summary);
+      deps.store.event('internal-audio-observed', summary, null, summary.package ?? null);
+      if (summary.signalDetected && summary.transcript.trim())
+        deps.store.remember(
+          'episodic',
+          '连续内部音轨自动转写（可能有识别误差）：' + summary.transcript,
+          0.65,
+          0.6,
+          `internal-audio:${summary.startedAt}–${summary.finishedAt}; ${summary.package}`,
+        );
+      return summary;
+    }
+  }
+  let audio: any;
+  try {
+    audio = await deps.device.captureAudio(duration, signal);
+  } catch (error) {
+    await recoverCaptureAfterAbort(deps);
+    throw error;
+  }
   signal.throwIfAborted();
   if (
     !deps.store.config().allowInternalAudio ||
@@ -361,6 +462,295 @@ export async function performRuntimeAction(
     });
     return { kind: 'inspect', found: found.length, engine: r?.engine ?? 'tesseract' };
   }
+  if (action.kind === 'zoom_region') {
+    const o = deps.lastObservation();
+    if (!o?.screen?.image || !deps.device.cropRegion) {
+      return {
+        kind: 'zoom_region',
+        cropped: false,
+        reason: '当前没有可高清裁剪的截图缓存',
+        dispatched: false,
+        acknowledged: false,
+      };
+    }
+    const crop = await deps.device.cropRegion(o, action.region, signal);
+    signal.throwIfAborted();
+    deps.setPendingZoomCrop?.({
+      at: Date.now(),
+      package: o.package,
+      png: crop.png,
+      cropNormalized: crop.cropNormalized,
+      originalSize: crop.originalSize,
+      reason: action.reason ?? (action.region === 'auto' ? '自动聚焦密集细节区' : '按指定区域高清放大'),
+    });
+    return {
+      kind: 'zoom_region',
+      cropped: true,
+      cropNormalized: crop.cropNormalized,
+      cropSize: crop.cropSize,
+      originalSize: crop.originalSize,
+      dispatched: false,
+      acknowledged: true,
+    };
+  }
+  if (action.kind === 'wait') {
+    const ms = Math.max(1000, Math.min(10000, action.duration ?? 3000));
+    await wait(ms, undefined, { signal });
+    signal.throwIfAborted();
+    return {
+      kind: 'wait',
+      duration: ms,
+      ...(action.reason ? { reason: action.reason } : {}),
+      performed: true,
+      dispatched: true,
+      acknowledged: true,
+      verified: true,
+    };
+  }
+  if (action.kind === 'scroll') {
+    const c = deps.store.config();
+    const before = deps.lastObservation();
+    if (!before || !before.width || !before.height) throw new Error('当前没有可用屏幕尺寸');
+    const w = before.width;
+    const h = before.height;
+    const dist = action.distance ?? 'medium';
+    const area = action.area ?? 'full';
+    const yMin = area === 'lower' ? Math.round(h * 0.48) : Math.round(h * 0.18);
+    const yMax = area === 'upper' ? Math.round(h * 0.52) : Math.round(h * 0.82);
+    const yMid = Math.round((yMin + yMax) / 2);
+    const xMid = Math.round(w * 0.5);
+    const spanRatio = dist === 'small' ? 0.35 : dist === 'large' ? 0.92 : 0.65;
+    let x1 = xMid,
+      y1 = yMid,
+      x2 = xMid,
+      y2 = yMid;
+    if (action.direction === 'down' || action.direction === 'up') {
+      const half = Math.max(60, Math.round(((yMax - yMin) * spanRatio) / 2));
+      if (action.direction === 'down') {
+        y1 = Math.min(yMax, yMid + half);
+        y2 = Math.max(yMin, yMid - half);
+      } else {
+        y1 = Math.max(yMin, yMid - half);
+        y2 = Math.min(yMax, yMid + half);
+      }
+    } else {
+      // Keep horizontal swipes strictly inside [14%, 86%] to never trigger Android edge-back gesture!
+      const xMin = Math.round(w * 0.14);
+      const xMax = Math.round(w * 0.86);
+      const half = Math.max(60, Math.round(((xMax - xMin) * spanRatio) / 2));
+      if (action.direction === 'right') {
+        x1 = Math.min(xMax, xMid + half);
+        x2 = Math.max(xMin, xMid - half);
+      } else {
+        x1 = Math.max(xMin, xMid - half);
+        x2 = Math.min(xMax, xMid + half);
+      }
+    }
+    const duration = dist === 'small' ? 260 : dist === 'large' ? 480 : 360;
+    const swipedAt = Date.now();
+    await deps.device.execute({ kind: 'swipe', x1, y1, x2, y2, duration }, signal);
+    signal.throwIfAborted();
+    await wait(320, undefined, { signal });
+    signal.throwIfAborted();
+    let reachedEdge = false;
+    try {
+      const after = await deps.screenObservation(true, c, signal);
+      const sameUi = Boolean(before.uiFingerprint && after.uiFingerprint === before.uiFingerprint);
+      const sameVis = Boolean(
+        before.visualFingerprint && after.visualFingerprint === before.visualFingerprint,
+      );
+      reachedEdge = sameUi && sameVis;
+    } catch {}
+    return {
+      kind: 'scroll',
+      direction: action.direction,
+      distance: dist,
+      area,
+      reachedEdge,
+      performed: true,
+      dispatched: true,
+      acknowledged: true,
+      verified: !reachedEdge,
+    };
+  }
+  if (action.kind === 'replace_text') {
+    const o = deps.lastObservation();
+    if (!o) throw new Error('当前没有可用画面');
+    await deps.device.execute(
+      {
+        kind: 'clear_text',
+        ...(action.nodeId ? { nodeId: action.nodeId } : {}),
+        ...(action.focus ? { focus: action.focus } : {}),
+      },
+      signal,
+    );
+    signal.throwIfAborted();
+    await wait(180, undefined, { signal });
+    signal.throwIfAborted();
+    const composeResult = (await performSemanticAction(
+      {
+        store: deps.store,
+        device: deps.device,
+        observation: o,
+        onReason: deps.setReason,
+      },
+      {
+        kind: 'compose_text',
+        text: action.text,
+        ...(action.nodeId ? { nodeId: action.nodeId } : {}),
+      },
+      signal,
+    )) as any;
+    signal.throwIfAborted();
+    let submitted = false;
+    const isMessaging = ['com.tencent.mm', 'com.tencent.mobileqq'].includes(o.package);
+    if (
+      action.submit === true &&
+      !isMessaging &&
+      composeResult &&
+      composeResult.dispatched !== false &&
+      composeResult.acknowledged !== false
+    ) {
+      await wait(260, undefined, { signal });
+      signal.throwIfAborted();
+      await deps.device.execute({ kind: 'key', key: 'enter' }, signal);
+      submitted = true;
+    }
+    return {
+      kind: 'replace_text',
+      cleared: true,
+      compose: composeResult,
+      submitted,
+      dispatched: composeResult?.dispatched ?? true,
+      acknowledged: composeResult?.acknowledged ?? true,
+      verified: false,
+    };
+  }
+  if (action.kind === 'tap_and_type') {
+    const o = deps.lastObservation();
+    if (!o) throw new Error('当前没有可用画面');
+    if (action.clearFirst === true) {
+      await deps.device.execute(
+        {
+          kind: 'clear_text',
+          ...(action.nodeId ? { nodeId: action.nodeId } : {}),
+          ...(typeof action.x === 'number' && typeof action.y === 'number'
+            ? { focus: { x: action.x, y: action.y } }
+            : {}),
+        },
+        signal,
+      );
+      signal.throwIfAborted();
+      await wait(180, undefined, { signal });
+      signal.throwIfAborted();
+    }
+    const composeResult = (await performSemanticAction(
+      {
+        store: deps.store,
+        device: deps.device,
+        observation: o,
+        onReason: deps.setReason,
+      },
+      {
+        kind: 'compose_text',
+        text: action.text,
+        ...(action.nodeId ? { nodeId: action.nodeId } : {}),
+        ...(!action.clearFirst && typeof action.x === 'number' && typeof action.y === 'number'
+          ? { focus: { x: action.x, y: action.y } }
+          : {}),
+      },
+      signal,
+    )) as any;
+    signal.throwIfAborted();
+    let submitted = false;
+    const isMessaging = ['com.tencent.mm', 'com.tencent.mobileqq'].includes(o.package);
+    if (
+      action.submit === true &&
+      !isMessaging &&
+      composeResult &&
+      composeResult.dispatched !== false &&
+      composeResult.acknowledged !== false
+    ) {
+      await wait(260, undefined, { signal });
+      signal.throwIfAborted();
+      await deps.device.execute({ kind: 'key', key: 'enter' }, signal);
+      submitted = true;
+    }
+    return {
+      kind: 'tap_and_type',
+      compose: composeResult,
+      submitted,
+      dispatched: composeResult?.dispatched ?? true,
+      acknowledged: composeResult?.acknowledged ?? true,
+      verified: false,
+    };
+  }
+  if (action.kind === 'scroll_until_text') {
+    const c = deps.store.config();
+    let current = deps.lastObservation();
+    if (!current || !current.width || !current.height) throw new Error('当前没有可用屏幕尺寸');
+    const needle = action.query.trim().toLowerCase();
+    const hasNeedle = (obs: Observation) =>
+      obs.ui.some(
+        (n) =>
+          n.visible !== false &&
+          `${n.text} ${n.description}`.toLowerCase().includes(needle),
+      ) ||
+      Boolean(
+        obs.ocr?.textTargets?.some((t) => String(t.text ?? '').toLowerCase().includes(needle)),
+      );
+    if (hasNeedle(current)) {
+      return {
+        kind: 'scroll_until_text',
+        query: action.query,
+        found: true,
+        swipes: 0,
+        reachedEnd: false,
+        dispatched: false,
+        acknowledged: true,
+        verified: true,
+      };
+    }
+    const maxSwipes = Math.max(1, Math.min(5, action.maxSwipes ?? 3));
+    const direction = action.direction ?? 'down';
+    const cx = Math.floor(current.width / 2);
+    const y1 = Math.floor(current.height * (direction === 'down' ? 0.74 : 0.28));
+    const y2 = Math.floor(current.height * (direction === 'down' ? 0.28 : 0.74));
+    let swipes = 0;
+    let found = false;
+    let reachedEnd = false;
+    let prevFp = current.uiFingerprint || current.fingerprint;
+    const startPkg = current.package;
+    for (let i = 0; i < maxSwipes; i++) {
+      signal.throwIfAborted();
+      await deps.device.execute({ kind: 'swipe', x1: cx, y1, x2: cx, y2, duration: 420 }, signal);
+      swipes++;
+      await wait(320, undefined, { signal });
+      signal.throwIfAborted();
+      current = await deps.screenObservation(false, c, signal);
+      if (current.package !== startPkg) break;
+      if (hasNeedle(current)) {
+        found = true;
+        break;
+      }
+      const nextFp = current.uiFingerprint || current.fingerprint;
+      if (nextFp && nextFp === prevFp) {
+        reachedEnd = true;
+        break;
+      }
+      prevFp = nextFp;
+    }
+    return {
+      kind: 'scroll_until_text',
+      query: action.query,
+      found,
+      swipes,
+      reachedEnd,
+      dispatched: swipes > 0,
+      acknowledged: true,
+      verified: found,
+    };
+  }
   if (action.kind === 'listen_media') {
     const audio = await captureMediaAudioAction(deps, action.duration, signal);
     deps.media.attachAudio(audio);
@@ -394,8 +784,25 @@ export async function performRuntimeAction(
             deps.safety.allowedSensitivePackages(c),
           )
       : undefined;
+  const currentPkg = deps.lastObservation()?.package;
+  if (
+    c.allowInternalAudio &&
+    c.allowContinuousHearing &&
+    deps.hearing &&
+    currentPkg &&
+    !deps.hearing.isActiveFor(currentPkg)
+  ) {
+    await Promise.race([
+      deps.hearing.target(currentPkg).catch(() => {}),
+      wait(4500, undefined, { signal }).catch(() => {}),
+    ]);
+    signal.throwIfAborted();
+  }
+  const reuseContinuousHearing = Boolean(
+    c.allowInternalAudio && c.allowContinuousHearing && deps.hearing?.isActiveFor(currentPkg),
+  );
   const audioTask =
-    c.allowInternalAudio && deps.device.captureAudio
+    !reuseContinuousHearing && c.allowInternalAudio && deps.device.captureAudio
       ? captureMediaAudioAction(deps, action.duration, signal).catch((e) => ({
           source: 'android-audio-playback-capture',
           status: 'capture_error',
@@ -431,17 +838,40 @@ export async function performRuntimeAction(
       if (audioTask) {
         await deps.device.captureControl?.('pause').catch(() => {});
         await audioTask;
+        await recoverCaptureAfterAbort(deps);
       }
       throw e;
     });
-  const audio = await audioTask;
+  let audio: any = await audioTask;
+  let alignedFrames = result.frames;
+  if (reuseContinuousHearing && deps.hearing) {
+    await deps.hearing.poll().catch(() => {});
+    const startedMs = Date.parse(result.session.startedAt);
+    const endedMs = Date.parse(result.session.endedAt);
+    const summary = deps.hearing.windowSummary(
+      Number.isFinite(startedMs) ? startedMs : Date.now() - action.duration,
+      Number.isFinite(endedMs) ? endedMs : Date.now(),
+      result.session.package,
+    );
+    if (summary) {
+      audio = summary;
+      alignedFrames = alignFramesWithHearing(
+        result.frames,
+        result.session.startedAt,
+        result.session.endedAt,
+        summary,
+      );
+      deps.store.set('lastMediaAudio', summary);
+      deps.store.event('internal-audio-observed', summary, null, summary.package ?? null);
+    }
+  }
   if (audio) deps.media.attachAudio(audio, result.session.id);
   signal.throwIfAborted();
   deps.setPendingMedia({
     sessionId: result.session.id,
     serial: c.serial,
     package: result.session.package,
-    frames: result.frames,
+    frames: alignedFrames,
     expiresAt: Date.now() + 120000,
   });
   return {
@@ -449,7 +879,7 @@ export async function performRuntimeAction(
     observed: true,
     sessionId: result.session.id,
     sampleCount: result.session.sampleCount,
-    reviewPages: result.frames.length,
+    reviewPages: alignedFrames.length,
     audio: audio ?? 'not-captured',
     scope:
       result.session.evidence +
@@ -593,11 +1023,30 @@ export async function collectMediaPreRoll(
     'preroll',
   );
   signal.throwIfAborted();
+  let alignedFrames = result.frames;
+  if (c.allowInternalAudio && c.allowContinuousHearing && deps.hearing?.isActiveFor(clip.package)) {
+    const startedMs = Date.parse(result.session.startedAt);
+    const endedMs = Date.parse(result.session.endedAt);
+    const summary = deps.hearing.windowSummary(
+      Number.isFinite(startedMs) ? startedMs : Date.now() - c.perception.mediaAutoCaptureMs,
+      Number.isFinite(endedMs) ? endedMs : Date.now(),
+      clip.package,
+    );
+    if (summary) {
+      deps.media.attachAudio(summary, result.session.id);
+      alignedFrames = alignFramesWithHearing(
+        result.frames,
+        result.session.startedAt,
+        result.session.endedAt,
+        summary,
+      );
+    }
+  }
   deps.setPendingMedia({
     sessionId: result.session.id,
     serial: c.serial,
     package: clip.package,
-    frames: result.frames,
+    frames: alignedFrames,
     expiresAt: Date.now() + 120000,
   });
   traceStage('media-preroll', {

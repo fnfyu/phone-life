@@ -205,11 +205,21 @@ export class Safety {
         typeof x === 'number' && Number.isFinite(x) && typeof y === 'number' && Number.isFinite(y);
       const needsScreen =
         a.kind === 'tap' ||
+        a.kind === 'double_tap' ||
         a.kind === 'long_press' ||
         a.kind === 'voice_message' ||
         a.kind === 'swipe' ||
+        a.kind === 'scroll' ||
         a.kind === 'gesture' ||
-        ((a.kind === 'compose_text' || a.kind === 'send_chat') && Boolean(a.focus));
+        a.kind === 'pinch_zoom' ||
+        a.kind === 'drag_slider' ||
+        a.kind === 'tap_and_type' ||
+        a.kind === 'scroll_until_text' ||
+        ((a.kind === 'compose_text' ||
+          a.kind === 'send_chat' ||
+          a.kind === 'clear_text' ||
+          a.kind === 'replace_text') &&
+          Boolean(a.focus));
       if (
         needsScreen &&
         (!Number.isInteger(o.width) || !Number.isInteger(o.height) || o.width <= 0 || o.height <= 0)
@@ -230,12 +240,51 @@ export class Safety {
           a = { ...a, x: center.x, y: center.y };
         }
       }
+      if (a.kind === 'double_tap' && !point(a.x, a.y) && a.nodeId) {
+        const targetNodeId = a.nodeId;
+        const hit = o.ui.find((n) => n.id === targetNodeId);
+        const center = hit ? nodeCenter(hit, Math.floor) : undefined;
+        if (!center) return { allowed: false, reason: '双击目标控件没有可用位置，请按截图提供坐标' };
+        a = { ...a, x: center.x, y: center.y };
+      }
+      if (a.kind === 'pinch_zoom' && !point(a.x, a.y)) {
+        a = { ...a, x: Math.floor(o.width / 2), y: Math.floor(o.height / 2) };
+      }
+      if (a.kind === 'tap_and_type' && !point(a.x, a.y) && a.nodeId) {
+        const targetNodeId = a.nodeId;
+        const hit = o.ui.find((n) => n.id === targetNodeId);
+        const center = hit ? nodeCenter(hit, Math.floor) : undefined;
+        if (!center) return { allowed: false, reason: '目标输入框控件不可用，请按截图提供坐标' };
+        a = { ...a, x: center.x, y: center.y };
+      }
+      if ((a.kind === 'clear_text' || a.kind === 'replace_text') && !a.focus && a.nodeId) {
+        const targetNodeId = a.nodeId;
+        const hit = o.ui.find((n) => n.id === targetNodeId);
+        const center = hit ? nodeCenter(hit, Math.floor) : undefined;
+        if (center) a = { ...a, focus: center };
+      }
+      if (a.kind === 'relaunch') {
+        const targetPkg = (a.package || o.package || '').trim();
+        if (
+          !targetPkg ||
+          /^(?:com\.android\.systemui|android|com\.dsh\.phonelife\.voice)$/.test(targetPkg) ||
+          /launcher|home/i.test(targetPkg)
+        )
+          return { allowed: false, reason: '不能冷重启系统界面、桌面或伴侣桥接服务' };
+        a = { ...a, package: targetPkg };
+      }
       const bad =
-        ((a.kind === 'tap' || a.kind === 'long_press' || a.kind === 'voice_message') &&
+        ((a.kind === 'tap' || a.kind === 'double_tap' || a.kind === 'long_press' || a.kind === 'voice_message') &&
           !point(a.x, a.y)) ||
+        (a.kind === 'tap_and_type' && !point(a.x, a.y)) ||
+        (a.kind === 'pinch_zoom' && !point(a.x, a.y)) ||
+        (a.kind === 'drag_slider' && !(point(a.fromX, a.fromY) && point(a.toX, a.toY))) ||
         (a.kind === 'swipe' && !(point(a.x1, a.y1) && point(a.x2, a.y2))) ||
         (a.kind === 'gesture' && a.points.some((p) => !point(p.x, p.y))) ||
-        ((a.kind === 'compose_text' || a.kind === 'send_chat') &&
+        ((a.kind === 'compose_text' ||
+          a.kind === 'send_chat' ||
+          a.kind === 'clear_text' ||
+          a.kind === 'replace_text') &&
           a.focus &&
           !point(a.focus.x, a.focus.y));
       if (bad) return { allowed: false, reason: '坐标缺失或不是有效数字' };
@@ -251,15 +300,32 @@ export class Safety {
         if (p.x !== x || p.y !== y) conversions.push({ requested: { x, y }, point: p });
         return p;
       };
-      if (a.kind === 'tap' || a.kind === 'long_press' || a.kind === 'voice_message')
+      if (
+        a.kind === 'tap' ||
+        a.kind === 'double_tap' ||
+        a.kind === 'long_press' ||
+        a.kind === 'voice_message'
+      )
         a = { ...a, ...constrain(a.x!, a.y!) };
-      else if (a.kind === 'swipe') {
+      else if (a.kind === 'pinch_zoom' || a.kind === 'tap_and_type')
+        a = { ...a, ...constrain(a.x!, a.y!) };
+      else if (a.kind === 'drag_slider') {
+        const from = constrain(a.fromX, a.fromY),
+          to = constrain(a.toX, a.toY);
+        a = { ...a, fromX: from.x, fromY: from.y, toX: to.x, toY: to.y };
+      } else if (a.kind === 'swipe') {
         const from = constrain(a.x1, a.y1),
           to = constrain(a.x2, a.y2);
         a = { ...a, x1: from.x, y1: from.y, x2: to.x, y2: to.y };
       } else if (a.kind === 'gesture')
         a = { ...a, points: a.points.map((p) => constrain(p.x, p.y)) };
-      else if ((a.kind === 'compose_text' || a.kind === 'send_chat') && a.focus)
+      else if (
+        (a.kind === 'compose_text' ||
+          a.kind === 'send_chat' ||
+          a.kind === 'clear_text' ||
+          a.kind === 'replace_text') &&
+        a.focus
+      )
         a = { ...a, focus: constrain(a.focus.x, a.focus.y) };
       if (conversions.length)
         this.store.event(
@@ -420,6 +486,106 @@ export class Safety {
       return c.allowAttachmentReading && c.everydayActions && c.dataConsent
         ? { allowed: true, reason: '读取自己收集的原件并记录实际覆盖范围', action: a }
         : { allowed: false, reason: '原件阅读或数据使用未开启' };
+    if (a.kind === 'zoom_region')
+      return c.dataConsent
+        ? { allowed: true, reason: '本机无损裁剪当前画面以看清细节（不触发设备操作）', action: a }
+        : { allowed: false, reason: '需要数据使用授权' };
+    if (a.kind === 'pinch_zoom') {
+      if (!c.everydayActions || !c.allowVisualActions || !o.screenshot)
+        return { allowed: false, reason: '双指缩放需要视觉操作授权与当前截图' };
+      const cx = point(a.x, a.y) ? a.x! : Math.floor(o.width / 2);
+      const cy = point(a.x, a.y) ? a.y! : Math.floor(o.height / 2);
+      return { allowed: true, reason: '双指缩放当前画面', action: { ...a, x: cx, y: cy } };
+    }
+    if (a.kind === 'drag_slider') {
+      if (!c.everydayActions || !c.allowVisualActions || !o.screenshot)
+        return { allowed: false, reason: '拖拽进度条需要视觉操作授权与当前截图' };
+      if (!point(a.fromX, a.fromY) || !point(a.toX, a.toY))
+        return { allowed: false, reason: '拖拽起止坐标无效' };
+      return { allowed: true, reason: '按住并拖动滑块/进度条', action: a };
+    }
+    if (a.kind === 'scroll_until_text') {
+      if (!c.everydayActions) return { allowed: false, reason: '日常自主操作已关闭' };
+      return { allowed: true, reason: '滚动查找目标文字', action: a };
+    }
+    if (a.kind === 'wait') {
+      return { allowed: true, reason: '短暂等待当前页面加载或动画结束', action: a };
+    }
+    if (a.kind === 'hide_keyboard') {
+      return c.everydayActions
+        ? { allowed: true, reason: '收起当前软键盘', action: a }
+        : { allowed: false, reason: '日常自主操作已关闭' };
+    }
+    if (a.kind === 'scroll') {
+      return c.everydayActions
+        ? { allowed: true, reason: '安全区域语义滚屏', action: a }
+        : { allowed: false, reason: '日常自主操作已关闭' };
+    }
+    if (a.kind === 'double_tap') {
+      if (!c.everydayActions) return { allowed: false, reason: '日常自主操作已关闭' };
+      let resolved = a;
+      if (a.nodeId && !point(a.x, a.y)) {
+        const hit = o.ui.find((n) => n.id === a.nodeId);
+        const center = hit ? nodeCenter(hit, Math.round) : undefined;
+        if (!center || !point(center.x, center.y))
+          return { allowed: false, reason: '双击目标控件位置无效' };
+        resolved = { ...a, x: center.x, y: center.y };
+      }
+      if (!point(resolved.x, resolved.y))
+        return { allowed: false, reason: 'double_tap 需要有效坐标或 nodeId' };
+      return { allowed: true, reason: '双击当前画面位置', action: resolved };
+    }
+    if (a.kind === 'clear_text' || a.kind === 'replace_text') {
+      if (a.kind === 'replace_text' && privateEntry(a.text))
+        return { allowed: false, reason: '输入疑似包含凭据、邮箱或电话号码，未派发' };
+      if (!c.everydayActions || !c.dataConsent)
+        return { allowed: false, reason: '日常输入或数据使用未开启' };
+      let resolved = a;
+      if (a.nodeId && !a.focus) {
+        const hit = o.ui.find((n) => n.id === a.nodeId);
+        if (!hit?.editable) return { allowed: false, reason: '目标不是普通编辑框' };
+        if (this.isCredentialField(hit)) return { allowed: false, reason: '密码或验证码请主人输入' };
+        const center = nodeCenter(hit, Math.round);
+        if (center && point(center.x, center.y)) resolved = { ...a, focus: center };
+      }
+      return {
+        allowed: true,
+        reason: a.kind === 'clear_text' ? '清空当前输入框内容' : '清空并替换为新文字',
+        action: resolved,
+      };
+    }
+    if (a.kind === 'relaunch') {
+      const targetPkg = (a.package || o.package || '').trim();
+      if (
+        !targetPkg ||
+        /^(?:com\.android\.systemui|android|com\.dsh\.phonelife\.voice)$/.test(targetPkg) ||
+        /launcher|home/i.test(targetPkg)
+      )
+        return { allowed: false, reason: '不能冷重启系统界面、桌面或伴侣桥接服务' };
+      if (c.denyApps.includes(targetPkg)) return { allowed: false, reason: '此应用在禁止列表中' };
+      return c.everydayActions
+        ? { allowed: true, reason: '冷重启当前卡死应用并重新打开', action: { ...a, package: targetPkg } }
+        : { allowed: false, reason: '日常自主操作已关闭' };
+    }
+    if (a.kind === 'tap_and_type') {
+      if (privateEntry(a.text))
+        return { allowed: false, reason: '输入疑似包含凭据、邮箱或电话号码，未派发' };
+      if (!c.everydayActions || !c.dataConsent)
+        return { allowed: false, reason: '日常输入或数据使用未开启' };
+      let resolvedAction = a;
+      if (a.nodeId && !point(a.x, a.y)) {
+        const hit = o.ui.find((n) => n.id === a.nodeId);
+        if (!hit?.editable) return { allowed: false, reason: '目标不是普通编辑框' };
+        if (this.isCredentialField(hit)) return { allowed: false, reason: '密码或验证码请主人输入' };
+        const center = nodeCenter(hit, Math.round);
+        if (!center || !point(center.x, center.y))
+          return { allowed: false, reason: '目标输入框位置无效' };
+        resolvedAction = { ...a, x: center.x, y: center.y };
+      }
+      if (!point(resolvedAction.x, resolvedAction.y))
+        return { allowed: false, reason: 'tap_and_type 需要有效的输入框坐标或 nodeId' };
+      return { allowed: true, reason: '点击输入框并输入文字', action: resolvedAction };
+    }
     if (a.kind === 'voice_convert')
       return c.allowVoice && c.dataConsent
         ? { allowed: true, reason: '本机处理自己的声音素材，不等于已发送语音气泡', action: a }
@@ -940,6 +1106,209 @@ export function parseAction(value: unknown, freeRoam = false): Action {
     a.query.length <= 200
   )
     return { kind: 'recall', query: a.query.trim() };
+  if (a.kind === 'zoom_region') {
+    const validArr =
+      Array.isArray(a.region) &&
+      a.region.length === 4 &&
+      a.region.every((v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1000) &&
+      a.region[2] > a.region[0] + 10 &&
+      a.region[3] > a.region[1] + 10;
+    if (a.region === 'auto' || a.region === undefined || validArr) {
+      return {
+        kind: 'zoom_region',
+        region: validArr
+          ? [
+              Math.round(a.region[0]),
+              Math.round(a.region[1]),
+              Math.round(a.region[2]),
+              Math.round(a.region[3]),
+            ]
+          : 'auto',
+        ...(typeof a.reason === 'string' && a.reason.trim()
+          ? { reason: a.reason.trim().slice(0, 120) }
+          : {}),
+      };
+    }
+  }
+  if (
+    a.kind === 'pinch_zoom' &&
+    typeof a.scale === 'number' &&
+    Number.isFinite(a.scale) &&
+    a.scale >= 0.25 &&
+    a.scale <= 4.0 &&
+    Math.abs(a.scale - 1.0) >= 0.05 &&
+    (a.x === undefined || point(a.x)) &&
+    (a.y === undefined || point(a.y)) &&
+    (a.x === undefined) === (a.y === undefined) &&
+    (a.duration === undefined ||
+      (Number.isInteger(a.duration) && a.duration >= 100 && a.duration <= 3000)) &&
+    (a.coordinateSpace === undefined ||
+      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace))
+  ) {
+    return {
+      kind: 'pinch_zoom',
+      scale: a.scale,
+      ...(a.x !== undefined ? { x: a.x, y: a.y } : {}),
+      ...(a.duration !== undefined ? { duration: a.duration } : {}),
+      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+    };
+  }
+  if (
+    a.kind === 'drag_slider' &&
+    point(a.fromX) &&
+    point(a.fromY) &&
+    point(a.toX) &&
+    point(a.toY) &&
+    (a.holdMs === undefined ||
+      (Number.isInteger(a.holdMs) && a.holdMs >= 0 && a.holdMs <= 1500)) &&
+    (a.duration === undefined ||
+      (Number.isInteger(a.duration) && a.duration >= 100 && a.duration <= 3000)) &&
+    (a.coordinateSpace === undefined ||
+      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace))
+  ) {
+    return {
+      kind: 'drag_slider',
+      fromX: a.fromX,
+      fromY: a.fromY,
+      toX: a.toX,
+      toY: a.toY,
+      ...(a.holdMs !== undefined ? { holdMs: a.holdMs } : {}),
+      ...(a.duration !== undefined ? { duration: a.duration } : {}),
+      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+    };
+  }
+  if (
+    a.kind === 'tap_and_type' &&
+    prose(a.text) &&
+    (a.nodeId === undefined || (typeof a.nodeId === 'string' && /^ui-\d{1,6}$/.test(a.nodeId))) &&
+    (a.x === undefined || point(a.x)) &&
+    (a.y === undefined || point(a.y)) &&
+    (a.x === undefined) === (a.y === undefined) &&
+    (a.nodeId !== undefined || a.x !== undefined) &&
+    !(a.nodeId !== undefined && a.x !== undefined) &&
+    (a.submit === undefined || typeof a.submit === 'boolean') &&
+    (a.clearFirst === undefined || typeof a.clearFirst === 'boolean') &&
+    (a.coordinateSpace === undefined ||
+      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace))
+  ) {
+    return {
+      kind: 'tap_and_type',
+      text: a.text,
+      ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : {}),
+      ...(a.x !== undefined ? { x: a.x, y: a.y } : {}),
+      ...(a.submit !== undefined ? { submit: a.submit } : {}),
+      ...(a.clearFirst !== undefined ? { clearFirst: a.clearFirst } : {}),
+      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+    };
+  }
+  if (
+    a.kind === 'double_tap' &&
+    (a.nodeId === undefined || (typeof a.nodeId === 'string' && /^ui-\d{1,6}$/.test(a.nodeId))) &&
+    (a.x === undefined || point(a.x)) &&
+    (a.y === undefined || point(a.y)) &&
+    (a.x === undefined) === (a.y === undefined) &&
+    (a.nodeId !== undefined || a.x !== undefined) &&
+    !(a.nodeId !== undefined && a.x !== undefined) &&
+    (a.intervalMs === undefined ||
+      (Number.isInteger(a.intervalMs) && a.intervalMs >= 60 && a.intervalMs <= 250)) &&
+    (a.coordinateSpace === undefined ||
+      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace))
+  ) {
+    return {
+      kind: 'double_tap',
+      ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : { x: a.x, y: a.y }),
+      ...(a.intervalMs !== undefined ? { intervalMs: a.intervalMs } : {}),
+      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+    };
+  }
+  if (
+    a.kind === 'wait' &&
+    (a.duration === undefined ||
+      (Number.isInteger(a.duration) && a.duration >= 1000 && a.duration <= 10000)) &&
+    (a.reason === undefined || (typeof a.reason === 'string' && a.reason.length <= 120))
+  ) {
+    return {
+      kind: 'wait',
+      duration: a.duration ?? 3000,
+      ...(a.reason ? { reason: a.reason.trim() } : {}),
+    };
+  }
+  if (
+    a.kind === 'scroll' &&
+    ['down', 'up', 'left', 'right'].includes(a.direction) &&
+    (a.distance === undefined || ['small', 'medium', 'large'].includes(a.distance)) &&
+    (a.area === undefined || ['full', 'upper', 'lower'].includes(a.area))
+  ) {
+    return {
+      kind: 'scroll',
+      direction: a.direction,
+      ...(a.distance !== undefined ? { distance: a.distance } : {}),
+      ...(a.area !== undefined ? { area: a.area } : {}),
+    };
+  }
+  if (
+    a.kind === 'clear_text' &&
+    (a.nodeId === undefined || (typeof a.nodeId === 'string' && /^ui-\d{1,6}$/.test(a.nodeId))) &&
+    (a.focus === undefined ||
+      (a.focus && !Array.isArray(a.focus) && point(a.focus.x) && point(a.focus.y))) &&
+    (a.coordinateSpace === undefined ||
+      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace))
+  ) {
+    return {
+      kind: 'clear_text',
+      ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : {}),
+      ...(a.focus !== undefined ? { focus: { x: a.focus.x, y: a.focus.y } } : {}),
+      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+    };
+  }
+  if (
+    a.kind === 'replace_text' &&
+    prose(a.text) &&
+    (a.nodeId === undefined || (typeof a.nodeId === 'string' && /^ui-\d{1,6}$/.test(a.nodeId))) &&
+    (a.focus === undefined ||
+      (a.focus && !Array.isArray(a.focus) && point(a.focus.x) && point(a.focus.y))) &&
+    (a.submit === undefined || typeof a.submit === 'boolean') &&
+    (a.coordinateSpace === undefined ||
+      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace))
+  ) {
+    return {
+      kind: 'replace_text',
+      text: a.text,
+      ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : {}),
+      ...(a.focus !== undefined ? { focus: { x: a.focus.x, y: a.focus.y } } : {}),
+      ...(a.submit !== undefined ? { submit: a.submit } : {}),
+      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+    };
+  }
+  if (a.kind === 'hide_keyboard') {
+    return { kind: 'hide_keyboard' };
+  }
+  if (
+    a.kind === 'relaunch' &&
+    (a.package === undefined ||
+      (typeof a.package === 'string' && /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(a.package)))
+  ) {
+    return {
+      kind: 'relaunch',
+      ...(a.package !== undefined ? { package: a.package } : {}),
+    };
+  }
+  if (
+    a.kind === 'scroll_until_text' &&
+    typeof a.query === 'string' &&
+    a.query.trim().length >= 1 &&
+    a.query.length <= 80 &&
+    (a.direction === undefined || a.direction === 'down' || a.direction === 'up') &&
+    (a.maxSwipes === undefined ||
+      (Number.isInteger(a.maxSwipes) && a.maxSwipes >= 1 && a.maxSwipes <= 5))
+  ) {
+    return {
+      kind: 'scroll_until_text',
+      query: a.query.trim(),
+      ...(a.direction !== undefined ? { direction: a.direction } : {}),
+      ...(a.maxSwipes !== undefined ? { maxSwipes: a.maxSwipes } : {}),
+    };
+  }
   if (
     a.kind === 'asset_share' &&
     typeof a.id === 'string' &&

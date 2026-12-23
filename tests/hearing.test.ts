@@ -117,3 +117,63 @@ test('hearing requires an explicit target and preserves partial evidence without
  await hearing.stop('paused');assert.equal(hearing.context().status.state,'paused');
  assert.deepEqual(commands,['hearing-start','hearing-poll','hearing-stop']);
 });
+
+test('native partials are deduplicated in place and cleared once final speech arrives',async()=>{
+ const h=harness();await h.hearing.target('example.media');
+ h.set({events:[
+  {seq:1,type:'partial',text:'大家',startMs:0,endMs:500},
+  {seq:2,type:'partial',text:'大家好',startMs:0,endMs:1000},
+  {seq:3,type:'partial',text:'大家好今天看视频',startMs:0,endMs:1500},
+ ]});
+ await h.hearing.poll();
+ let partials=h.hearing.context().transcript.filter(e=>e.kind==='partial');
+ assert.equal(partials.length,1);
+ assert.equal(partials[0].text,'大家好今天看视频');
+ h.set({events:[{seq:4,type:'final',text:'大家好今天看视频',startMs:0,endMs:1600}]});
+ await h.hearing.poll();
+ const transcript=h.hearing.context().transcript;
+ assert.equal(transcript.filter(e=>e.kind==='partial').length,0);
+ assert.equal(transcript.filter(e=>e.kind==='final').length,1);
+ await h.hearing.dispose();
+});
+
+test('long sessions roll expired finals into earlierInSession, preserve cross-app archive on switch, and wipe on pause',async()=>{
+ const h=harness({windowMs:6000,overlapMs:1500,asrAdapter:{async transcribe(w){return {segments:[{text:'前段剧情很精彩',startMs:w.startSample/16,endMs:w.startSample/16+4000,emotion:'happy',audioEvents:['BGM','Laughter'],acoustic:'speech+bgm'}]};}}});
+ await h.hearing.target('example.media');
+ h.set(h.chunks(6));await h.hearing.poll();await new Promise(resolve=>setImmediate(resolve));
+ const live=h.hearing.context().transcript.find(e=>e.source==='local-asr');
+ assert.equal(live?.emotion,'happy');
+ assert.deepEqual(live?.audioEvents,['BGM','Laughter']);
+ assert.equal(live?.acoustic,'speech+bgm');
+ h.advance(125000);
+ const rolled=h.hearing.context();
+ assert.deepEqual(rolled.transcript,[]);
+ assert.equal(rolled.earlierInSession?.length,1);
+ assert.match(rolled.earlierInSession![0].text,/前段剧情很精彩/);
+ assert.deepEqual(rolled.earlierInSession![0].emotions,['happy']);
+ await h.hearing.target('com.tencent.mobileqq');
+ const switched=h.hearing.context();
+ assert.equal(switched.recentArchive?.length,1);
+ assert.equal(switched.recentArchive![0].package,'example.media');
+ await h.hearing.stop('paused');
+ assert.equal(h.hearing.context().recentArchive,undefined);
+ await h.hearing.dispose();
+});
+
+test('memory-only recentAudioClip produces valid WAV without leaking into context and wipes on stop',async()=>{
+ const h=harness({windowMs:6000});await h.hearing.target('com.example.piliplus');
+ const pcm=Buffer.alloc(32000);
+ for(let i=0;i<16000;i++) pcm.writeInt16LE(Math.round(Math.sin((2*Math.PI*440*i)/16000)*8000),i*2);
+ h.set({chunks:[{seq:1,package:'com.example.piliplus',uid:10001,startSample:0,endSample:16000,bytes:pcm.length,b64:pcm.toString('base64'),rms:0.15,peak:8000}]});
+ await h.hearing.poll();
+ assert.ok(!JSON.stringify(h.hearing.context()).includes('wavBase64'));
+ const clip=h.hearing.recentAudioClip(8);
+ assert.ok(clip);
+ const wav=Buffer.from(clip!.wavBase64,'base64');
+ assert.equal(wav.subarray(0,4).toString('ascii'),'RIFF');
+ assert.equal(wav.subarray(8,12).toString('ascii'),'WAVE');
+ assert.equal(clip!.durationMs,1000);
+ await h.hearing.stop('paused');
+ assert.equal(h.hearing.recentAudioClip(8),null);
+ await h.hearing.dispose();
+});

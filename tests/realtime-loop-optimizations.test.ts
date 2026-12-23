@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { decisionPrompt } from '../src/decision-prompt.js';
 import { computeScreenDelta, buildTimingContext } from '../src/screen-delta.js';
-import { snapModelCoordinateToTarget } from '../src/runtime-screen.js';
+import { snapModelCoordinateToTarget, reanchorPreparedTap } from '../src/runtime-screen.js';
 import { verifyScreenTarget } from '../src/screen-verification.js';
 import { RuntimeCognitionMaintenance } from '../src/runtime-cognition.js';
 import { Runtime, type DevicePort, type ModelPort } from '../src/runtime.js';
@@ -478,4 +478,47 @@ test('priority interruption aborts in-flight thinking and carries suspendedInten
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('reanchorPreparedTap matches the same semantic native node across snapshots even when ephemeral nodeRef rotates', () => {
+  const frame = makeObs({
+    ui: [
+      {
+        id: 'ui-0',
+        nodeRef: 'fresh-random-uuid-2',
+        text: '下一条',
+        description: '',
+        resourceId: 'btn_next',
+        className: 'android.widget.Button',
+        package: 'com.example.app',
+        bounds: [100, 210, 340, 310],
+        clickable: true,
+        editable: false,
+        password: false,
+        enabled: true,
+        visible: true,
+      },
+    ],
+  });
+  const res = reanchorPreparedTap(
+    { kind: 'tap', x: 220, y: 250 },
+    {
+      source: 'native-node',
+      nodeRef: 'stale-random-uuid-1',
+      bounds: [100, 200, 340, 300],
+      treeComplete: true,
+      clickable: true,
+      visible: true,
+      enabled: true,
+      resourceId: 'btn_next',
+      className: 'android.widget.Button',
+      text: '下一条',
+      description: '',
+      package: 'com.example.app',
+    },
+    frame,
+  );
+  assert.equal(res.matched, true);
+  assert.equal(res.reason, 'reanchored-native-node');
+  assert.deepEqual({ x: res.tap.x, y: res.tap.y }, { x: 220, y: 260 });
 });

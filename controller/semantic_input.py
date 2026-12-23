@@ -4,6 +4,7 @@ The controller adapter owns device I/O. No retry loop, invented coordinates, key
 switching, Enter/send during compose, credential editor contents, or delivery claims.
 """
 import re
+import time
 import uuid
 from ime_focus import PACKAGES, PORTAL_IMES, OWN_IMES, DIRECT, HINT_REQUIRED, PRIVATE_ACTIVITY, PRIVATE_HINT, ime_focus_node
 
@@ -394,29 +395,51 @@ def _compose_free(c, serial, params, text, execution, Error):
             return _failure('focus-outcome-unverified', execution, error)
         if ack.get('acknowledged') is not True:
             return _result('focus-outcome-unverified', execution)
+        # Allow React Native / Flutter / WebView editors to open their IME InputConnection before typing.
+        time.sleep(0.35)
     execution.update(textAttempted=True, phase='outcome-unverified')
+    portal_rejected_error = None
     try:
         acknowledged = c._portal_input(serial, text)
     except Exception as error:
-        if getattr(error, 'code', None) in PRE_INPUT_ERRORS:
+        code = getattr(error, 'code', None)
+        if code in PRE_INPUT_ERRORS:
             execution.update(textAttempted=False, phase='not-dispatched')
             return _failure('input-not-dispatched', execution, error)
-        return _failure('input-outcome-unverified', execution, error)
+        if code == 'PORTAL_INPUT_FAILED':
+            # Portal explicitly rejected input (no text committed). Try guarded Accessibility SET_TEXT
+            # when a real accessible EditText exists (e.g. React Native / search boxes); never on UNCERTAIN.
+            acknowledged = False
+            portal_rejected_error = error
+        else:
+            return _failure('input-outcome-unverified', execution, error)
     if not acknowledged:
-        # Portal returns False only BEFORE sending anything (not the current input
-        # method, or anonymous transport recovery). Portal's HTTP uncertainty raises
-        # instead and must never be retried with another transport.
+        # Portal returns False BEFORE sending anything, or explicitly rejected via PORTAL_INPUT_FAILED.
+        # Portal's HTTP uncertainty raises instead and must never be retried with another transport.
         # Reuse the existing verified SET_TEXT chain for a real accessible editor
-        # (notes app, browser search box); self-drawn chat editors still refuse.
+        # (notes app, React Native/browser search box); self-drawn chat editors still refuse.
         fallback = None
+        target_node_id = params.get('nodeId') if isinstance(params.get('nodeId'), str) else None
         try:
             current = c.observe(serial, False, allowed_sensitive={package})
-            editors = [n for n in current.get('ui', []) if n.get('editable') and not n.get('password')
-                       and n.get('focused') is True and n.get('source') != 'ime-focus' and isinstance(n.get('id'), str)]
-            if len(editors) == 1: fallback = editors[0]
+            accessible_editors = [
+                n for n in current.get('ui', [])
+                if n.get('editable') and not n.get('password')
+                and n.get('source') != 'ime-focus' and isinstance(n.get('id'), str)
+            ]
+            if target_node_id:
+                fallback = next((n for n in accessible_editors if n.get('id') == target_node_id), None)
+            if fallback is None:
+                focused_editors = [n for n in accessible_editors if n.get('focused') is True]
+                if len(focused_editors) == 1:
+                    fallback = focused_editors[0]
+                elif len(accessible_editors) == 1:
+                    fallback = accessible_editors[0]
         except Exception:
             fallback = None
         if fallback is None:
+            if portal_rejected_error is not None:
+                return _failure('input-outcome-unverified', execution, portal_rejected_error)
             execution.update(textAttempted=False, phase='not-dispatched')
             return _result('portal-ime-unavailable', execution)
         execution.update(textAttempted=True, phase='outcome-unverified', inputTransport='android-accessibility-set-text')
@@ -426,6 +449,8 @@ def _compose_free(c, serial, params, text, execution, Error):
             execution['phase'] = 'outcome-unverified'
             return _failure('input-outcome-unverified', execution, error)
         if not typed:
+            if portal_rejected_error is not None:
+                return _failure('input-outcome-unverified', execution, portal_rejected_error)
             execution.update(textAttempted=False, phase='not-dispatched')
             return _result('portal-ime-unavailable', execution)
         execution.update(inputAcknowledged=True, phase='command-acknowledged')

@@ -18,6 +18,7 @@ import type { ScreenDeltaSummary, TimingContextFact } from './screen-delta.js';
 import type { EvolvingSelfContext } from './self-evolution.js';
 import type { CuriositySeed, LifeRhythmSnapshot, OwnerNote } from './life-rhythm.js';
 import type { WorldPulseItem } from './world-feeds.js';
+import type { UiStateGraphContext } from './ui-state-graph.js';
 import { type Store, redact } from './store.js';
 import type { TapPractice } from './tap-practice.js';
 import type { Config, Conversation, Observation } from './types.js';
@@ -163,6 +164,21 @@ export interface PromptBuildDeps {
     interruptedBy: string;
     at: string;
   } | null;
+  uiStateGraph?: UiStateGraphContext | null;
+  visualMemories?: Array<{
+    id: string;
+    at: string;
+    package: string;
+    title: string;
+    caption: string;
+    mood: string;
+  }>;
+  desktopCoListen?: Array<{
+    at: string;
+    text: string;
+    emotion?: string;
+    audioEvents?: string[];
+  }>;
 }
 
 export function buildMemoryContext(
@@ -361,6 +377,22 @@ export function buildDecisionPrompt(
   const textTargets = deps.consumeTextTargets();
   const wakingMind = deps.consumeWakingMind();
   const manualWake = deps.manualWakeContext();
+  const recentDecisions = deps.store
+    .events(24)
+    .filter((e) => e.kind === 'decision')
+    .slice(-6);
+  let consecutiveRests = 0;
+  for (let i = recentDecisions.length - 1; i >= 0; i--) {
+    if (recentDecisions[i].data?.outcome === 'rest') consecutiveRests++;
+    else break;
+  }
+  const restBreakHint =
+    consecutiveRests >= 2
+      ? {
+          consecutiveRests,
+          note: `你已经连续休息了 ${consecutiveRests} 轮，刚睡醒且当前页面停滞不动。别再复读上一轮“眼睛酸/先飘一会儿”继续原地 rest，现在换一个真实行动（点播放、滑到下一条、按返回、换个 App 或去 QQ 找主人聊两句）。`,
+        }
+      : null;
   const attentionPending = c.allowNotificationAwareness
     ? deps.attention.pending(c.notificationPackages).slice(-10)
     : [];
@@ -579,6 +611,7 @@ export function buildDecisionPrompt(
     ...(inputHint ? { inputHint } : {}),
     ...(textTargets ? { textTargets } : {}),
     ...(wakingMind ? { wakingMind } : {}),
+    ...(restBreakHint ? { restBreakHint } : {}),
     ...(deps.attentionCue ? { attentionCue: deps.attentionCue } : {}),
     ...(manualWake ? { manualWake } : {}),
     ...(attentionPending.length ? { attention: attentionPending } : {}),
@@ -659,6 +692,7 @@ export function buildDecisionPrompt(
       height: o.height,
       observedAt: o.observedAt,
       capturedAt: o.capturedAt,
+      ...(o.deviceSenses ? { deviceSenses: o.deviceSenses } : {}),
       ...screenContext(o, c.freeRoam),
     },
     ...(chat ? { currentChat: chat } : {}),
@@ -694,27 +728,48 @@ export function buildDecisionPrompt(
             .slice(0, 20),
         }
       : {}),
-    history: deps.store.activityHistory(o.package).map((e) => ({
-      id: e.id,
-      at: e.at,
-      kind: e.kind,
-      goalId: e.goalId,
-      ...(shownMoments.has(e.kind + ':' + e.id)
-        ? { memoryReference: { id: e.kind + ':' + e.id, source: 'workingMemory' } }
-        : e.kind === 'action-result' && shownActions.has(e.data.event)
-          ? { event: e.data.event, executionReference: 'executionProgress.attempts' }
-          : {
-              action: e.data.action,
-              businessEvidence: e.data.businessEvidence,
-              commandStage: e.data.commandStage ?? e.data.stage,
-              commandAcknowledged: e.data.commandAcknowledged,
-              phase: e.data.phase,
-              reason: e.data.reason,
-              error: e.data.error,
-              outcome: e.data.outcome,
-              wakeAt: e.data.wakeAt,
-            }),
-    })),
+    history: (() => {
+      const rawHistory = deps.store.activityHistory(o.package);
+      let lastResumeIdx = -1;
+      for (let i = rawHistory.length - 1; i >= 0; i--) {
+        const ev = rawHistory[i];
+        if (
+          ev.kind === 'manual-wake' ||
+          (ev.kind === 'runtime-control' && ev.data?.mode === 'running')
+        ) {
+          lastResumeIdx = i;
+          break;
+        }
+      }
+      return rawHistory
+        .filter((e, idx) => {
+          // Host pause/resume switches are UI lifecycle logs; exposing old 'paused' entries tricks models into resting.
+          if (e.kind === 'runtime-control') return false;
+          if (e.kind === 'action-interrupted' && idx < lastResumeIdx) return false;
+          return true;
+        })
+        .map((e) => ({
+          id: e.id,
+          at: e.at,
+          kind: e.kind,
+          goalId: e.goalId,
+          ...(shownMoments.has(e.kind + ':' + e.id)
+            ? { memoryReference: { id: e.kind + ':' + e.id, source: 'workingMemory' } }
+            : e.kind === 'action-result' && shownActions.has(e.data.event)
+              ? { event: e.data.event, executionReference: 'executionProgress.attempts' }
+              : {
+                  action: e.data.action,
+                  businessEvidence: e.data.businessEvidence,
+                  commandStage: e.data.commandStage ?? e.data.stage,
+                  commandAcknowledged: e.data.commandAcknowledged,
+                  phase: e.data.phase,
+                  reason: e.data.reason,
+                  error: e.data.error,
+                  outcome: e.data.outcome,
+                  wakeAt: e.data.wakeAt,
+                }),
+        }));
+    })(),
     installedApps: compactInstalledApps,
     ...(lastHeard ? { lastHeard } : {}),
     ...(waitingGoals.length ? { waitingGoals } : {}),
@@ -722,6 +777,9 @@ export function buildDecisionPrompt(
     ...(deps.timingContext ? { timingContext: deps.timingContext } : {}),
     ...(deps.lastActionDelta ? { lastActionDelta: deps.lastActionDelta } : {}),
     ...(deps.suspendedIntent ? { suspendedIntent: deps.suspendedIntent } : {}),
+    ...(deps.uiStateGraph ? { uiStateGraph: deps.uiStateGraph } : {}),
+    ...(deps.visualMemories?.length ? { visualMemories: deps.visualMemories } : {}),
+    ...(deps.desktopCoListen?.length ? { desktopCoListen: deps.desktopCoListen } : {}),
   };
   return decisionPrompt(c, facts);
 }

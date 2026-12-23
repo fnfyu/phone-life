@@ -682,6 +682,70 @@ class Controller:
             args = ["shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1"]
         elif kind == "tap":
             args = ["shell", "input", "tap", str(integer(action.get("x"), "x")), str(integer(action.get("y"), "y"))]
+        elif kind == "double_tap":
+            x = str(integer(action.get("x"), "x", 0, 20000))
+            y = str(integer(action.get("y"), "y", 0, 20000))
+            interval_ms = integer(action.get("intervalMs", 95), "intervalMs", 60, 250)
+            self.ensure(serial)
+            self.require_unlocked(serial)
+            self.adb.run(serial, ["shell", f"input tap {x} {y}; sleep {interval_ms / 1000.0:.3f}; input tap {x} {y}"], timeout=8)
+            return {"performed": True, "kind": kind, "transport": "adb", "acknowledged": True, "verified": False}
+        elif kind == "hide_keyboard":
+            self.ensure(serial)
+            self.require_unlocked(serial)
+            im_raw = self.adb.text(serial, ["shell", "dumpsys", "input_method"], timeout=3)
+            shown = bool(re.search(r'\bmInputShown\s*=\s*true\b', im_raw))
+            if not shown:
+                return {"performed": False, "kind": kind, "keyboardWasVisible": False, "dismissed": False, "acknowledged": True, "verified": True}
+            # Try ESCAPE first? On Android IMEs, BACK (4) reliably closes the soft keyboard without exiting when mInputShown=true.
+            self.adb.run(serial, ["shell", "input", "keyevent", "4"], timeout=5)
+            return {"performed": True, "kind": kind, "keyboardWasVisible": True, "dismissed": True, "transport": "adb", "acknowledged": True, "verified": False}
+        elif kind == "relaunch":
+            package = package_name(action.get("package"))
+            if package in {"com.android.systemui", "android", VOICE_BRIDGE_PACKAGE} or "launcher" in package.lower():
+                raise ControllerError("FORBIDDEN_PACKAGE", "Cannot force-stop system or bridge package")
+            self.ensure(serial)
+            self.require_unlocked(serial)
+            self.adb.run(serial, ["shell", "am", "force-stop", package], timeout=8)
+            time.sleep(0.35)
+            self.adb.run(serial, ["shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1"], timeout=10)
+            return {"performed": True, "kind": kind, "package": package, "transport": "adb", "acknowledged": True, "verified": False}
+        elif kind == "clear_text":
+            self.ensure(serial)
+            self.require_unlocked(serial)
+            pkg = self.foreground(serial)
+            focus = action.get("focus")
+            if isinstance(focus, dict) and "x" in focus and "y" in focus:
+                fx = str(integer(focus.get("x"), "x", 0, 20000))
+                fy = str(integer(focus.get("y"), "y", 0, 20000))
+                self.adb.run(serial, ["shell", "input", "tap", fx, fy], timeout=6)
+                time.sleep(0.3)
+            cleared = False
+            transport = "adb-keycombination"
+            target_node_id = action.get("nodeId") if isinstance(action.get("nodeId"), str) else None
+            try:
+                current = self.observe(serial, False, allowed_sensitive={pkg})
+                editors = [
+                    n for n in current.get("ui", [])
+                    if n.get("editable") and not n.get("password") and n.get("source") != "ime-focus" and isinstance(n.get("id"), str)
+                ]
+                chosen = next((n for n in editors if target_node_id and n.get("id") == target_node_id), None)
+                if chosen is None:
+                    focused = [n for n in editors if n.get("focused") is True]
+                    if len(focused) == 1:
+                        chosen = focused[0]
+                    elif len(editors) == 1:
+                        chosen = editors[0]
+                if chosen is not None and self._accessibility_input(serial, "", chosen):
+                    cleared = True
+                    transport = "android-accessibility-set-text"
+            except Exception:
+                pass
+            if not cleared:
+                # Universal fallback: Ctrl+A (KEYCODE_CTRL_LEFT=113 + KEYCODE_A=29) followed by DEL (67).
+                self.adb.run(serial, ["shell", "input keycombination 113 29; sleep 0.08; input keyevent 67"], timeout=8)
+                cleared = True
+            return {"performed": cleared, "kind": kind, "transport": transport, "acknowledged": True, "verified": False}
         elif kind == "long_press":
             x = str(integer(action.get("x"), "x", 0, 20000))
             y = str(integer(action.get("y"), "y", 0, 20000))
@@ -718,6 +782,44 @@ class Controller:
             if status == "completed":
                 return {"performed": True, "kind": kind, "transport": "android-accessibility", "acknowledged": True, "verified": False}
             raise ControllerError("GESTURE_" + status.upper(), "Android did not complete the requested continuous gesture")
+        elif kind == "pinch_zoom":
+            cx = integer(action.get("x"), "x", 0, 20000)
+            cy = integer(action.get("y"), "y", 0, 20000)
+            scale = action.get("scale")
+            if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not 0.25 <= float(scale) <= 4.0 or abs(float(scale) - 1.0) < 0.05:
+                raise ControllerError("INVALID_PARAMS", "pinch_zoom scale must be in 0.25..4.0 and differ from 1.0")
+            duration = integer(action.get("duration", 450), "duration", 100, 3000)
+            if float(scale) > 1.0:
+                start_span = 200
+                end_span = max(240, min(900, int(round(start_span * float(scale)))))
+            else:
+                start_span = 680
+                end_span = max(120, min(600, int(round(start_span * float(scale)))))
+            self.ensure(serial)
+            self.require_unlocked(serial)
+            res = self._device_bridge(serial, "ui_pinch", {"cx": cx, "cy": cy, "startSpan": start_span, "endSpan": end_span, "duration": duration}, duration / 1000 + 8)
+            status = str(res.get("status") or "")
+            if status == "completed":
+                return {"performed": True, "kind": kind, "transport": "android-accessibility", "acknowledged": True, "verified": False, "scale": float(scale)}
+            if status in {"accessibility-disconnected", "accessibility_disabled"}:
+                raise ControllerError("GESTURE_ACCESSIBILITY_DISABLED", "Enable the Phone Life accessibility service for pinch_zoom")
+            raise ControllerError("PINCH_" + (status.upper() or "FAILED"), "Android did not complete pinch_zoom")
+        elif kind == "drag_slider":
+            fx = integer(action.get("fromX"), "fromX", 0, 20000)
+            fy = integer(action.get("fromY"), "fromY", 0, 20000)
+            tx = integer(action.get("toX"), "toX", 0, 20000)
+            ty = integer(action.get("toY"), "toY", 0, 20000)
+            hold_ms = integer(action.get("holdMs", 150), "holdMs", 0, 1500)
+            duration = integer(action.get("duration", 500), "duration", 100, 3000)
+            self.ensure(serial)
+            self.require_unlocked(serial)
+            res = self._device_bridge(serial, "ui_drag", {"fromX": fx, "fromY": fy, "toX": tx, "toY": ty, "holdMs": hold_ms, "duration": duration}, (hold_ms + duration) / 1000 + 8)
+            status = str(res.get("status") or "")
+            if status == "completed":
+                return {"performed": True, "kind": kind, "transport": "android-accessibility", "acknowledged": True, "verified": False}
+            if status in {"accessibility-disconnected", "accessibility_disabled"}:
+                raise ControllerError("GESTURE_ACCESSIBILITY_DISABLED", "Enable the Phone Life accessibility service for drag_slider")
+            raise ControllerError("DRAG_" + (status.upper() or "FAILED"), "Android did not complete drag_slider")
         elif kind == "text":
             text = action.get("text")
             if not isinstance(text, str) or not text or len(text.encode("utf-8")) > 16384:
@@ -805,6 +907,9 @@ class Controller:
             if entry['png'] is None:
                 raise ControllerError('SCREEN_STALE', 'Observation has no screenshot pixels')
             return render(entry['png'], params.get('point'))
+        if method == 'crop-region':
+            from screen_observation import crop_region
+            return crop_region(self, require_serial(params.get('serial')), params)
         if method == 'stop-frames':
             self.stop_frames()
             return {'stopped': True}

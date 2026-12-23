@@ -15,7 +15,9 @@ export interface DecisionModelRequest {
   summary?: boolean;
   frames?: TimedFrame[];
   attachmentImages?: { ref: string; label: string; png: string }[];
+  audioClips?: GenerationInput['audioClips'];
   previewCrop?: GenerationInput['previewCrop'];
+  zoomCrop?: GenerationInput['zoomCrop'];
 }
 
 export async function requestDecisionModel(
@@ -30,7 +32,9 @@ export async function requestDecisionModel(
     summary = false,
     frames,
     attachmentImages,
+    audioClips,
     previewCrop,
+    zoomCrop,
   }: DecisionModelRequest,
 ) {
   const selection = summary
@@ -67,7 +71,9 @@ export async function requestDecisionModel(
     currentImages: screenshot ? 1 : 0,
     historyFrames: frames?.length ?? 0,
     attachmentImages: attachmentImages?.length ?? 0,
+    audioClips: audioClips?.length ?? 0,
     previewImages: previewCrop ? 1 : 0,
+    zoomImages: zoomCrop ? 1 : 0,
     summary,
   });
   try {
@@ -77,10 +83,13 @@ export async function requestDecisionModel(
       screenshot,
       frames,
       attachmentImages,
+      audioClips,
       previewCrop,
+      zoomCrop,
       maxOutputTokens,
       signal,
       jsonOnly: !summary,
+      ...(!summary && !previewCrop ? { stream: true } : {}),
       ...(previewCrop ? { lowReasoning: true } : {}),
     });
     store.settle(reservation, r.inputTokens, r.outputTokens, r.usageKnown, c, r);

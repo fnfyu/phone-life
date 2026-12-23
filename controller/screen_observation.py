@@ -169,9 +169,7 @@ def native_nodes(native, observation_id, package, allow_password=False):
     return result
 
 
-def system_protection(controller, serial, *, details=False, windows_out=None):
-    """Bounded system metadata; unknown is not evidence that secure is absent."""
-    raw = controller.adb.text(serial, ['shell', 'dumpsys', 'window', 'windows'], timeout=2)
+def _parse_system_protection(raw, displays_raw=None, *, details=False, windows_out=None):
     if len(raw.encode()) > 512 * 1024:
         return (False, False, '') if details else (False, False)
     # Named flags and Android LayoutParams.FLAG_SECURE (0x2000).
@@ -180,12 +178,10 @@ def system_protection(controller, serial, *, details=False, windows_out=None):
     secure = bool(re.search(r'\b(?:FLAG_SECURE|SECURE)\b', raw) or any(int(v, 16) & 0x2000 for v in flags))
     known = secure or bool((flags or named_flags) and re.search(r'Window\s*#?\d*\s*Window\{', raw))
     focus = set(re.findall(r'\bmCurrentFocus=Window\{([^\s}]+)', raw))
-    # Some Android builds omit focus from "window windows" and report it per display.
-    if details and not focus:
-        displays = controller.adb.text(serial, ['shell', 'dumpsys', 'window', 'displays'], timeout=2)
-        if len(displays.encode()) > 512 * 1024:
+    if details and not focus and displays_raw is not None:
+        if len(displays_raw.encode()) > 512 * 1024:
             return False, False, ''
-        for block in re.split(r'(?m)(?=^[ \t]*Display: mDisplayId=)', displays):
+        for block in re.split(r'(?m)(?=^[ \t]*Display: mDisplayId=)', displays_raw):
             if re.match(r'[ \t]*Display: mDisplayId=0\b', block):
                 focus.update(re.findall(r'\bmCurrentFocus=Window\{([^\s}]+)', block))
     # Hidden window tokens and dump indices change during UIAutomator reads.
@@ -215,6 +211,51 @@ def system_protection(controller, serial, *, details=False, windows_out=None):
     if windows_out is not None:
         windows_out.extend(windows)
     return (secure, known, fingerprint) if details else (secure, known)
+
+
+def system_protection(controller, serial, *, details=False, windows_out=None):
+    """Bounded system metadata; unknown is not evidence that secure is absent."""
+    raw = controller.adb.text(serial, ['shell', 'dumpsys', 'window', 'windows'], timeout=2)
+    displays = None
+    if details and not re.search(r'\bmCurrentFocus=Window\{[^\s}]+', raw):
+        displays = controller.adb.text(serial, ['shell', 'dumpsys', 'window', 'displays'], timeout=2)
+    return _parse_system_protection(raw, displays, details=details, windows_out=windows_out)
+
+
+_BATCH_MARKERS = ('__PL_POLICY__', '__PL_ACT__', '__PL_WIN__', '__PL_DISP__')
+
+
+def _batch_device_state(controller, serial):
+    """Collect unlock state, foreground activity, and window protection in one adb shell roundtrip."""
+    script = (
+        'printf "__PL_POLICY__\\n"; dumpsys window policy; '
+        'printf "\\n__PL_ACT__\\n"; dumpsys activity activities; '
+        'printf "\\n__PL_WIN__\\n"; dumpsys window windows; '
+        'printf "\\n__PL_DISP__\\n"; dumpsys window displays'
+    )
+    raw = controller.adb.text(serial, ['shell', script], timeout=3)
+    parts = {}
+    for idx, marker in enumerate(_BATCH_MARKERS):
+        start = raw.find(marker)
+        if start < 0:
+            raise ControllerError('ADB_FAILED', 'Incomplete batched device state')
+        body_start = start + len(marker)
+        end = raw.find(_BATCH_MARKERS[idx + 1], body_start) if idx + 1 < len(_BATCH_MARKERS) else len(raw)
+        parts[marker] = raw[body_start:end]
+    policy = parts['__PL_POLICY__']
+    states = re.findall(r'(?:\bshowing|\bmIsShowing|\bisStatusBarKeyguard)\s*=\s*([^\s,}]+)', policy)
+    if 'true' in states:
+        raise ControllerError('LOCKED_SCREEN', 'Device is locked; unlock physically before observation or execution')
+    if not states or any(state != 'false' for state in states):
+        raise ControllerError('LOCK_STATE_UNKNOWN', 'Cannot positively verify unlocked state; observation and execution denied')
+    act_raw = parts['__PL_ACT__']
+    match = re.search(r'(?:mResumedActivity|topResumedActivity|ResumedActivity)[^\n]*?\s([A-Za-z][A-Za-z0-9_.]*)/([A-Za-z0-9_.$]+)', act_raw)
+    if not match:
+        controller._foreground_activity.pop(serial, None)
+        raise ControllerError('FOREGROUND_UNKNOWN', 'Cannot reliably determine foreground package; observation denied')
+    pkg = match.group(1)
+    controller._foreground_activity[serial] = pkg + '/' + match.group(2)
+    return pkg, parts['__PL_WIN__'], parts['__PL_DISP__']
 
 
 def acquire_uia(controller, serial, config, diagnostics):
@@ -277,10 +318,10 @@ def capture_png(controller, serial, observation_id, display_id, diagnostics, sec
             controller._frame_stream = stream = None
         not_before = getattr(controller, '_frame_not_before', started)
         # Prefer Route A hardware H.264 stream (zero MediaProjection prompt, adaptive idle fps).
-        if stream is None and started >= getattr(controller, '_hw_stream_retry_after', 0) and (0 < started - previous < 60 or post_action):
+        if stream is None and started >= getattr(controller, '_hw_stream_retry_after', 0) and (0 < started - previous < 300 or post_action):
             try:
                 from screen_timeline import HardwareScreenTimeline
-                hw = HardwareScreenTimeline(controller.adb.path, serial, idle_timeout=45.0)
+                hw = HardwareScreenTimeline(controller.adb.path, serial, idle_timeout=120.0)
                 if post_action:
                     png, stamp, captured = hw.wait_for_change_or_stable(
                         not_before,
@@ -327,10 +368,10 @@ def capture_png(controller, serial, observation_id, display_id, diagnostics, sec
                     else:
                         controller._stream_retry_after = time.monotonic() + 30.0
                     diagnostics.append(dict(source=source_tag, status='unavailable', code=type(error).__name__, elapsedMs=round((time.monotonic()-started)*1000, 3)))
-        elif started >= controller._stream_retry_after and (0 < started - previous < 60 or post_action):
+        elif started >= controller._stream_retry_after and (0 < started - previous < 300 or post_action):
             try:
                 from frame_stream import FrameStream
-                controller._frame_stream = stream = FrameStream(controller.adb.path, serial, idle_timeout=45.0)
+                controller._frame_stream = stream = FrameStream(controller.adb.path, serial, idle_timeout=120.0)
                 if post_action:
                     png, stamp, captured = stream.wait_for_change_or_stable(
                         not_before,
@@ -431,21 +472,17 @@ def observe(controller, serial, include_screenshot=False, additional=None, allow
     observation_id = 'obs-' + uuid.uuid4().hex
     production_adb = isinstance(controller.adb, Adb) and controller.adb.runner is android_controller.subprocess.run
     permitted = controller.sensitive | (additional or set()) if free_roam else allowed_sensitive
+    batched_win_raw = None
+    batched_disp_raw = None
     if production_adb:
-        from concurrent.futures import ThreadPoolExecutor
-
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            f_ensure = pool.submit(controller.ensure, serial)
-            f_unlock = pool.submit(controller.require_unlocked, serial)
-            f_fg = pool.submit(controller.foreground, serial)
-            try:
-                f_ensure.result()
-                f_unlock.result()
-                initial = f_fg.result()
-            except ControllerError as err:
-                if err.code in {'LOCKED_SCREEN', 'LOCK_STATE_UNKNOWN', 'SENSITIVE_SCREEN', 'DEVICE_NOT_CONNECTED'}:
-                    controller.stop_frames()
+        try:
+            initial, batched_win_raw, batched_disp_raw = _batch_device_state(controller, serial)
+        except ControllerError as err:
+            if err.code in {'LOCKED_SCREEN', 'LOCK_STATE_UNKNOWN', 'SENSITIVE_SCREEN', 'DEVICE_NOT_CONNECTED'}:
+                controller.stop_frames()
                 raise
+            controller.ensure(serial)
+            initial = controller._allowed_foreground(serial, additional, permitted)
         if initial in (controller.sensitive | (additional or set())) - (permitted or set()):
             controller.stop_frames()
             raise ControllerError('SENSITIVE_SCREEN', 'Observation denied for sensitive foreground package')
@@ -471,7 +508,20 @@ def observe(controller, serial, include_screenshot=False, additional=None, allow
     ui_total_started = time.perf_counter()
     native, ui, source = {}, None, 'none'
     native_started = time.monotonic()
-    if production_adb:
+    if production_adb and batched_win_raw is not None:
+        secure, secure_known, system_fingerprint = _parse_system_protection(
+            batched_win_raw, batched_disp_raw, details=True, windows_out=system_windows
+        )
+        try:
+            native = controller._device_bridge(serial, 'ui_snapshot', {'observationId': observation_id, 'expectedPackage': initial, 'maxNodes': 600}, 2)
+            ui = native_nodes(native, observation_id, initial, allow_password=free_roam)
+            if ui is not None:
+                source = 'accessibility' if all(k in native for k in ('width', 'height', 'rotation', 'displayId', 'windowFingerprint')) else 'none'
+        except ControllerError as error:
+            if error.code not in {'PHONE_BRIDGE_UNAVAILABLE', 'PHONE_BRIDGE_UPDATE_REQUIRED', 'PHONE_BRIDGE_RESULT_UNAVAILABLE', 'ADB_FAILED', 'ADB_TIMEOUT'}:
+                raise
+            diagnostics.append(dict(source='accessibility', status='unavailable', code=error.code, elapsedMs=round((time.monotonic()-native_started)*1000, 3)))
+    elif production_adb:
         from concurrent.futures import ThreadPoolExecutor
 
         def _fetch_protection():
@@ -596,7 +646,11 @@ def observe(controller, serial, include_screenshot=False, additional=None, allow
             diagnostics.append(dict(source='screenshot', status='unavailable', code=error.code, elapsedMs=round((time.monotonic()-image_started)*1000, 3)))
         capture_ms = (time.perf_counter()-capture_started)*1000
         # The final foreground/unlock check below covers both capture and metadata.
-        if free_roam:
+        # When freeRoam reads an instant frame (<50ms) from the non-secure hardware timeline
+        # right after batched system_protection already succeeded, skip the redundant second dumpsys.
+        if free_roam and image_source == 'adb-hw-stream' and capture_ms < 50.0 and secure_known and not secure:
+            after_secure, after_known, after_fingerprint = False, True, system_fingerprint
+        elif free_roam:
             after_secure, after_known = system_protection(controller, serial, details=False)
             after_fingerprint = ''
         else:
@@ -610,28 +664,86 @@ def observe(controller, serial, include_screenshot=False, additional=None, allow
         diagnostics.append(dict(source='screenshot', status='protected' if sensitive else 'unavailable', code='PROTECTED' if sensitive else 'DATA_CONSENT_REQUIRED' if data_consent is False else 'SECURITY_UNKNOWN', elapsedMs=0))
     # Slow battery/package metadata is deliberately after screenshot acquisition.
     metadata_started = time.perf_counter()
+    device_senses = None
     if source == 'accessibility':
-        battery_cache = getattr(controller, '_battery_cache', None)
-        if battery_cache is None:
-            battery_cache = {}
-            controller._battery_cache = battery_cache
-        cached_bat = battery_cache.get(serial)
+        senses_cache = getattr(controller, '_senses_cache', None)
+        if senses_cache is None:
+            senses_cache = {}
+            controller._senses_cache = senses_cache
         now_mono = time.monotonic()
-        if production_adb and cached_bat and now_mono - cached_bat[0] < 30.0:
-            bat_level, bat_temp = cached_bat[1], cached_bat[2]
+        cached_senses = senses_cache.get(serial)
+        if production_adb and cached_senses and now_mono - cached_senses[0] < 25.0:
+            device_senses = cached_senses[1]
+        elif production_adb:
+            try:
+                raw_senses = controller._device_bridge(serial, 'device_senses', {}, 1.5)
+                if isinstance(raw_senses, dict) and raw_senses.get('status') == 'completed':
+                    active_media_pkgs = []
+                    if raw_senses.get('musicActive') is True:
+                        ms_cache = getattr(controller, '_media_session_cache', None)
+                        if ms_cache is None:
+                            ms_cache = {}
+                            controller._media_session_cache = ms_cache
+                        cached_ms = ms_cache.get(serial)
+                        if cached_ms and now_mono - cached_ms[0] < 20.0:
+                            active_media_pkgs = cached_ms[1]
+                        else:
+                            try:
+                                ms_out = controller.adb.text(serial, ['shell', 'dumpsys', 'media_session'], timeout=2.0)
+                                cur_pkg = None
+                                for line in ms_out.splitlines():
+                                    m_pkg = re.search(r'package=([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)', line)
+                                    if m_pkg:
+                                        cur_pkg = m_pkg.group(1)
+                                    if cur_pkg and ('state=3' in line or 'PLAYING' in line) and 'PlaybackState' in line:
+                                        if cur_pkg not in active_media_pkgs:
+                                            active_media_pkgs.append(cur_pkg)
+                            except Exception:
+                                pass
+                            ms_cache[serial] = (now_mono, active_media_pkgs[:4])
+                    device_senses = dict(
+                        mediaVolume=raw_senses.get('mediaVolume'),
+                        mediaMaxVolume=raw_senses.get('mediaMaxVolume'),
+                        mediaMuted=raw_senses.get('mediaMuted'),
+                        musicActive=raw_senses.get('musicActive'),
+                        audioOutput=raw_senses.get('audioOutput'),
+                        orientation=raw_senses.get('orientation'),
+                        rotation=raw_senses.get('rotation'),
+                        charging=raw_senses.get('charging'),
+                        plugType=raw_senses.get('plugType'),
+                        activeMediaPackages=active_media_pkgs[:4],
+                        battery=raw_senses.get('battery'),
+                        temperature=raw_senses.get('temperature'),
+                    )
+                    senses_cache[serial] = (now_mono, device_senses)
+            except Exception:
+                device_senses = None
+        if device_senses and device_senses.get('battery') is not None:
+            bat_level = device_senses.get('battery')
+            bat_temp = device_senses.get('temperature')
         else:
-            battery = controller.adb.text(serial, ['shell', 'dumpsys', 'battery'])
-            level = re.search(r'^\s*level:\s*(\d+)', battery, re.M)
-            temperature = re.search(r'^\s*temperature:\s*(-?\d+)', battery, re.M)
-            bat_level = int(level.group(1)) if level else None
-            bat_temp = int(temperature.group(1))/10 if temperature else None
-            if production_adb:
-                battery_cache[serial] = (now_mono, bat_level, bat_temp)
+            battery_cache = getattr(controller, '_battery_cache', None)
+            if battery_cache is None:
+                battery_cache = {}
+                controller._battery_cache = battery_cache
+            cached_bat = battery_cache.get(serial)
+            if production_adb and cached_bat and now_mono - cached_bat[0] < 30.0:
+                bat_level, bat_temp = cached_bat[1], cached_bat[2]
+            else:
+                battery = controller.adb.text(serial, ['shell', 'dumpsys', 'battery'])
+                level = re.search(r'^\s*level:\s*(\d+)', battery, re.M)
+                temperature = re.search(r'^\s*temperature:\s*(-?\d+)', battery, re.M)
+                bat_level = int(level.group(1)) if level else None
+                bat_temp = int(temperature.group(1))/10 if temperature else None
+                if production_adb:
+                    battery_cache[serial] = (now_mono, bat_level, bat_temp)
         state = dict(serial=serial, connected=True, package=initial,
                      battery=bat_level,
                      temperature=bat_temp,
                      width=native['width'], height=native['height'], rotation=native['rotation']*90,
                      gestureControl=dict(installed=True, enabled=True))
+        if device_senses:
+            state['deviceSenses'] = {k: v for k, v in device_senses.items() if k not in {'battery', 'temperature'} and v is not None}
     else:
         state = controller.status(serial)
     metadata_ms = (time.perf_counter()-metadata_started)*1000
@@ -645,6 +757,7 @@ def observe(controller, serial, include_screenshot=False, additional=None, allow
     stable_ui = semantic_ui(state['ui'])
     state['fingerprint'] = state['uiFingerprint'] = digest({'package': initial, 'sensitive': True} if sensitive else {'package': initial, 'ui': stable_ui})
     encoding_ms = 0
+    full_png = png
     if png is not None:
         encoding_started = time.perf_counter()
         if production_adb:
@@ -728,7 +841,7 @@ def observe(controller, serial, include_screenshot=False, additional=None, allow
         state['timing']['timeline'] = active_stream.stats()
     # Copies prevent caller mutation from turning a returned snapshot into authority.
     cached = copy.deepcopy(dict(serial=serial, state=state, native=native if source == 'accessibility' else {}, config=config,
-                                allowed=permitted, additional=additional, png=png, created=time.monotonic(), imageStarted=image_started,
+                                allowed=permitted, additional=additional, png=png, fullPng=full_png, created=time.monotonic(), imageStarted=image_started,
                                 uiStarted=ui_started, evidenceStarted=min(ui_started, image_started), systemFingerprint=system_fingerprint, cancelled=False, freeRoam=free_roam))
     cached['state'].pop('screenshot', None)
     for old_id, old in list(controller._screen_cache.items()):
@@ -817,3 +930,74 @@ def cached_observation(controller, serial, observation_id, screenshot_id=None):
     if screenshot_id is not None and (not isinstance(screenshot_id, str) or screen.get('image', {}).get('id') != screenshot_id):
         raise ControllerError('SCREEN_STALE', 'Screenshot does not belong to this observation')
     return entry
+
+
+def crop_region(controller, serial, params):
+    import io
+    from PIL import Image
+    entry = cached_observation(controller, serial, params.get('observationId'), params.get('screenshotId'))
+    raw_png = entry.get('fullPng') or entry.get('png')
+    if not raw_png:
+        raise ControllerError('SCREEN_STALE', 'Observation has no screenshot pixels')
+    screen = entry['state']['screen']
+    if screen['protection']['secureWindow'] or (not entry.get('freeRoam') and screen['protection']['passwordEvidence'] == 'positive'):
+        raise ControllerError('SCREEN_PROTECTED', 'Protected screen cannot be cropped')
+    region = params.get('region')
+    with Image.open(io.BytesIO(raw_png)) as img:
+        orig_w, orig_h = img.size
+        if region == 'auto' or region is None:
+            # Prefer dense text / chat image / content band from UI nodes, else middle reading zone.
+            ui_nodes = entry['state'].get('ui') or []
+            dev_w = max(1, screen['geometry']['width'])
+            dev_h = max(1, screen['geometry']['height'])
+            best_box = None
+            best_score = -1.0
+            for n in ui_nodes:
+                b = n.get('bounds')
+                if not isinstance(b, list) or len(b) != 4:
+                    continue
+                bw, bh = b[2] - b[0], b[3] - b[1]
+                if bw < dev_w * 0.12 or bh < dev_h * 0.06 or (bw > dev_w * 0.96 and bh > dev_h * 0.85):
+                    continue
+                cls = str(n.get('className') or '')
+                txt = str(n.get('text') or n.get('description') or '')
+                is_img = 'ImageView' in cls or 'Photo' in cls or 'Sticker' in cls or 'Image' in str(n.get('resourceId') or '')
+                score = (len(txt) * 1.5) + (180.0 if is_img and bw >= dev_w * 0.18 and bh >= dev_h * 0.08 else 0.0)
+                if score > best_score:
+                    best_score = score
+                    best_box = [b[0] / dev_w, b[1] / dev_h, b[2] / dev_w, b[3] / dev_h]
+            if best_box is not None and best_score >= 30:
+                pad = 0.05
+                nx1 = max(0.0, best_box[0] - pad)
+                ny1 = max(0.0, best_box[1] - pad)
+                nx2 = min(1.0, best_box[2] + pad)
+                ny2 = min(1.0, best_box[3] + pad)
+            else:
+                nx1, ny1, nx2, ny2 = 0.05, 0.18, 0.95, 0.78
+        else:
+            if not isinstance(region, list) or len(region) != 4 or any(not isinstance(v, (int, float)) or isinstance(v, bool) for v in region):
+                raise ControllerError('INVALID_PARAMS', 'region must be "auto" or [x1,y1,x2,y2] in 0..1000')
+            nx1, ny1, nx2, ny2 = [max(0.0, min(1000.0, float(v))) / 1000.0 for v in region]
+            if nx2 <= nx1 + 0.02 or ny2 <= ny1 + 0.02:
+                raise ControllerError('INVALID_PARAMS', 'region must have positive width and height')
+        x1 = max(0, min(orig_w - 1, int(round(nx1 * orig_w))))
+        y1 = max(0, min(orig_h - 1, int(round(ny1 * orig_h))))
+        x2 = max(x1 + 16, min(orig_w, int(round(nx2 * orig_w))))
+        y2 = max(y1 + 16, min(orig_h, int(round(ny2 * orig_h))))
+        cropped = img.crop((x1, y1, x2, y2)).convert('RGB')
+        if cropped.width > 960:
+            ratio = 960.0 / cropped.width
+            cropped = cropped.resize((960, max(1, int(round(cropped.height * ratio)))), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        cropped.save(buf, format='PNG', compress_level=1)
+        crop_w, crop_h = cropped.size
+        cropped.close()
+    return dict(
+        png=base64.b64encode(buf.getvalue()).decode('ascii'),
+        cropPx=[x1, y1, x2, y2],
+        cropNormalized=[round(x1 * 1000 / orig_w), round(y1 * 1000 / orig_h), round(x2 * 1000 / orig_w), round(y2 * 1000 / orig_h)],
+        originalSize=[orig_w, orig_h],
+        cropSize=[crop_w, crop_h],
+        observationId=screen['observationId'],
+        package=entry['state'].get('package', ''),
+    )

@@ -62,11 +62,24 @@ export interface UiNode {
   actions?: Array<string | number>;
   observationId?: string;
 }
+export interface DeviceSenses {
+  mediaVolume?: number;
+  mediaMaxVolume?: number;
+  mediaMuted?: boolean;
+  musicActive?: boolean;
+  audioOutput?: 'speaker' | 'wired_headset' | 'bluetooth' | 'usb' | 'earpiece' | string;
+  orientation?: 'portrait' | 'landscape' | string;
+  rotation?: number;
+  charging?: boolean;
+  plugType?: 'none' | 'ac' | 'usb' | 'wireless' | string;
+  activeMediaPackages?: string[];
+}
 export interface Observation {
   traceId?: string;
   screen?: ScreenSnapshot;
   ocr?: ScreenOcr;
   timing?: ObservationTiming;
+  deviceSenses?: DeviceSenses;
   serial: string;
   connected: boolean;
   package: string;
@@ -204,7 +217,81 @@ export type Action =
   | { kind: 'voice_convert'; sourceId: string; referenceId?: string; mode: 'speech' | 'singing' }
   | { kind: 'inspect' }
   | { kind: 'restore_accessibility' }
-  | { kind: 'recall'; query: string };
+  | { kind: 'recall'; query: string }
+  | {
+      kind: 'pinch_zoom';
+      scale: number;
+      x?: number;
+      y?: number;
+      duration?: number;
+      coordinateSpace?: 'device-px' | 'image-px' | 'normalized-1000';
+    }
+  | {
+      kind: 'drag_slider';
+      fromX: number;
+      fromY: number;
+      toX: number;
+      toY: number;
+      holdMs?: number;
+      duration?: number;
+      coordinateSpace?: 'device-px' | 'image-px' | 'normalized-1000';
+    }
+  | {
+      kind: 'zoom_region';
+      region: 'auto' | [number, number, number, number];
+      reason?: string;
+    }
+  | {
+      kind: 'tap_and_type';
+      text: string;
+      nodeId?: string;
+      x?: number;
+      y?: number;
+      coordinateSpace?: 'device-px' | 'image-px' | 'normalized-1000';
+      submit?: boolean;
+      clearFirst?: boolean;
+    }
+  | {
+      kind: 'scroll_until_text';
+      query: string;
+      direction?: 'down' | 'up';
+      maxSwipes?: number;
+    }
+  | {
+      kind: 'double_tap';
+      nodeId?: string;
+      x?: number;
+      y?: number;
+      coordinateSpace?: 'device-px' | 'image-px' | 'normalized-1000';
+      intervalMs?: number;
+    }
+  | {
+      kind: 'wait';
+      duration?: number;
+      reason?: string;
+    }
+  | {
+      kind: 'scroll';
+      direction: 'down' | 'up' | 'left' | 'right';
+      distance?: 'small' | 'medium' | 'large';
+      area?: 'full' | 'upper' | 'lower';
+    }
+  | {
+      kind: 'clear_text';
+      nodeId?: string;
+      focus?: { x: number; y: number };
+      coordinateSpace?: 'device-px' | 'image-px' | 'normalized-1000';
+    }
+  | {
+      kind: 'replace_text';
+      text: string;
+      nodeId?: string;
+      focus?: { x: number; y: number };
+      coordinateSpace?: 'device-px' | 'image-px' | 'normalized-1000';
+      submit?: boolean;
+    }
+  | { kind: 'hide_keyboard' }
+  | { kind: 'relaunch'; package?: string };
 export type DailyJournalTarget = 'phone-notes' | 'local' | 'both' | 'off';
 export interface Config {
   serial: string;

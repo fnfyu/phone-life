@@ -6,6 +6,8 @@ export interface JsonPostResult {
   status: number;
   body: string;
   proxyUsed: boolean;
+  contentType?: string;
+  firstChunkMs?: number;
 }
 
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -69,19 +71,24 @@ function proxyAuthHeader(proxy: URL): string | undefined {
 function readNodeResponse(
   res: http.IncomingMessage,
   signal: AbortSignal,
-): Promise<{ status: number; body: string }> {
+  startedAt: number,
+  onChunk?: (text: string) => void,
+): Promise<{ status: number; body: string; contentType?: string; firstChunkMs?: number }> {
   return new Promise((resolve, reject) => {
     const status = res.statusCode ?? 0;
+    const rawCt = res.headers['content-type'];
+    const contentType = Array.isArray(rawCt) ? rawCt[0] : rawCt;
     const limit = status >= 200 && status < 300 ? MAX_RESPONSE_BYTES : MAX_ERROR_BYTES;
     const chunks: Buffer[] = [];
     let size = 0;
+    let firstChunkMs: number | undefined;
     let settled = false;
     const finish = (err?: Error) => {
       if (settled) return;
       settled = true;
       signal.removeEventListener('abort', onAbort);
       if (err) reject(err);
-      else resolve({ status, body: Buffer.concat(chunks).toString('utf8') });
+      else resolve({ status, body: Buffer.concat(chunks).toString('utf8'), contentType, firstChunkMs });
     };
     const onAbort = () => {
       res.destroy();
@@ -94,6 +101,7 @@ function readNodeResponse(
     signal.addEventListener('abort', onAbort, { once: true });
     res.on('data', (chunk: Buffer | string) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (firstChunkMs === undefined && buf.length > 0) firstChunkMs = performance.now() - startedAt;
       size += buf.length;
       if (size > limit) {
         if (status >= 200 && status < 300) {
@@ -107,6 +115,7 @@ function readNodeResponse(
         return;
       }
       chunks.push(buf);
+      if (onChunk && status >= 200 && status < 300) onChunk(buf.toString('utf8'));
     });
     res.on('end', () => finish());
     res.on('error', (err) => finish(err));
@@ -119,6 +128,8 @@ async function postViaProxy(
   headers: Record<string, string>,
   body: string,
   signal: AbortSignal,
+  startedAt: number,
+  onChunk?: (text: string) => void,
 ): Promise<JsonPostResult> {
   const payload = Buffer.from(body, 'utf8');
   const proxyPort = Number(proxy.port) || (proxy.protocol === 'https:' ? 443 : 80);
@@ -150,7 +161,7 @@ async function postViaProxy(
           },
         },
         (res) => {
-          readNodeResponse(res, signal).then(
+          readNodeResponse(res, signal, startedAt, onChunk).then(
             (r) => done(undefined, { ...r, proxyUsed: true }),
             (err) => done(err),
           );
@@ -230,7 +241,7 @@ async function postViaProxy(
           },
         },
         (httpRes) => {
-          readNodeResponse(httpRes, signal).then(
+          readNodeResponse(httpRes, signal, startedAt, onChunk).then(
             (r) => done(undefined, { ...r, proxyUsed: true }),
             (err) => done(err),
           );
@@ -250,9 +261,11 @@ export async function postJson(
   body: string,
   signal: AbortSignal,
   explicitProxyUrl?: string,
+  onChunk?: (text: string) => void,
 ): Promise<JsonPostResult> {
+  const startedAt = performance.now();
   const proxy = resolveProxyUrl(target, explicitProxyUrl);
-  if (proxy) return postViaProxy(target, proxy, headers, body, signal);
+  if (proxy) return postViaProxy(target, proxy, headers, body, signal, startedAt, onChunk);
 
   const response = await fetch(target.href, {
     method: 'POST',
@@ -261,15 +274,20 @@ export async function postJson(
     headers,
     body,
   });
+  const contentType = response.headers.get('content-type') ?? undefined;
   const limit = response.ok ? MAX_RESPONSE_BYTES : MAX_ERROR_BYTES;
   const reader = response.body?.getReader();
-  if (!reader) return { status: response.status, body: '', proxyUsed: false };
+  if (!reader) return { status: response.status, body: '', proxyUsed: false, contentType };
   const chunks: Uint8Array[] = [];
+  const decoder = onChunk ? new TextDecoder() : undefined;
   let size = 0;
+  let firstChunkMs: number | undefined;
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
+      if (firstChunkMs === undefined && value.length > 0)
+        firstChunkMs = performance.now() - startedAt;
       size += value.length;
       if (size > limit) {
         if (response.ok)
@@ -278,11 +296,14 @@ export async function postJson(
         break;
       }
       chunks.push(value);
+      if (onChunk && decoder && response.ok) onChunk(decoder.decode(value, { stream: true }));
     }
     return {
       status: response.status,
       body: Buffer.concat(chunks).toString('utf8'),
       proxyUsed: false,
+      contentType,
+      firstChunkMs,
     };
   } finally {
     await reader.cancel().catch(() => {});

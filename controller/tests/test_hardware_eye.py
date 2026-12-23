@@ -186,6 +186,37 @@ class HardwareEyeTests(unittest.TestCase):
             client.close()
             t.join(2.0)
 
+    def test_batch_device_state_parses_single_shell_roundtrip(self):
+        from screen_observation import _batch_device_state, _parse_system_protection
+        payload = (
+            "__PL_POLICY__\n"
+            "  showing=false mIsShowing=false isStatusBarKeyguard=false\n"
+            "__PL_ACT__\n"
+            "  mResumedActivity: ActivityRecord{abc u0 com.example.music/.MainActivity t12}\n"
+            "__PL_WIN__\n"
+            "Window #0 Window{w1 u0 com.example.music/.MainActivity}:\n"
+            "  mAttrs= type=BASE_APPLICATION fl=0x0\n"
+            "  mFrame=[0,0][1080,2400]\n"
+            "  mHasSurface=true\n"
+            "__PL_DISP__\n"
+            "Display: mDisplayId=0\n"
+            "  mCurrentFocus=Window{w1 u0 com.example.music/.MainActivity}\n"
+        )
+        ctrl = SimpleNamespace(
+            adb=SimpleNamespace(text=lambda serial, args, timeout=3: payload),
+            _foreground_activity={},
+        )
+        pkg, win_raw, disp_raw = _batch_device_state(ctrl, 'FIXTURE')
+        self.assertEqual(pkg, 'com.example.music')
+        self.assertEqual(ctrl._foreground_activity['FIXTURE'], 'com.example.music/.MainActivity')
+        windows = []
+        secure, known, fp = _parse_system_protection(win_raw, disp_raw, details=True, windows_out=windows)
+        self.assertFalse(secure)
+        self.assertTrue(known)
+        self.assertTrue(bool(fp))
+        self.assertEqual(len(windows), 1)
+        self.assertTrue(windows[0]['focused'])
+
 
 if __name__ == '__main__':
     unittest.main()

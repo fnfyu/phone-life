@@ -223,3 +223,115 @@ test('direct API marks exhausted upstream quota for automatic pause without trea
     rmSync(data, { recursive: true, force: true });
   }
 });
+
+test('direct API surfaces SSE/200 error payloads and explicit incomplete finish reasons', async () => {
+  const data = mkdtempSync(join(tmpdir(), 'phone-direct-sse-err-'));
+  const store = new Store(data);
+  const settings = new ProviderSettings(store);
+  const model = new DirectModel(settings);
+  let contentType = 'text/event-stream';
+  let responseBody = '';
+  const server = createServer((_req, res) => {
+    res.statusCode = 200;
+    res.setHeader('Content-Type', contentType);
+    res.end(responseBody);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  try {
+    settings.save([
+      {
+        id: 'sse-fixture',
+        name: 'SSE fixture',
+        endpoint: `http://127.0.0.1:${address.port}/v1`,
+        model: 'test',
+        supportsImages: false,
+        apiKeyEnv: '',
+        timeoutMs: 2000,
+      },
+    ]);
+    const streamInput = {
+      selection: { provider: 'sse-fixture', model: 'test' },
+      prompt: 'decide',
+      jsonOnly: true,
+      stream: true,
+      maxOutputTokens: 80,
+      signal: new AbortController().signal,
+    };
+
+    // 1. SSE stream carrying a quota error payload maps to QUOTA_EXCEEDED with redacted detail.
+    responseBody =
+      'data: {"error":{"code":"quota_exhausted","message":"账号额度已用尽 sk-secret1234567890abcdef"}}\n\ndata: [DONE]\n\n';
+    await assert.rejects(
+      () => model.generate(streamInput),
+      (err: any) =>
+        err.code === 'QUOTA_EXCEEDED' &&
+        /额度不足或已达上限/.test(err.message) &&
+        /账号额度已用尽/.test(err.message) &&
+        !/sk-secret1234567890abcdef/.test(err.message),
+    );
+
+    // 2. SSE stream carrying a generic upstream error surfaces detail instead of INCOMPLETE_RESPONSE.
+    responseBody = 'event: error\ndata: {"error":{"message":"upstream gateway unavailable"}}\n\n';
+    await assert.rejects(
+      () => model.generate(streamInput),
+      (err: any) =>
+        err.code === 'MODEL_STREAM_ERROR' &&
+        /upstream gateway unavailable/.test(err.message),
+    );
+
+    // 3. Plain-text SSE error event is also surfaced.
+    responseBody = 'event: error\ndata: backend reset stream\n\n';
+    await assert.rejects(
+      () => model.generate(streamInput),
+      (err: any) =>
+        err.code === 'MODEL_STREAM_ERROR' &&
+        /backend reset stream/.test(err.message),
+    );
+
+    // 4. HTTP 200 JSON containing an error object surfaces the real error rather than INCOMPLETE_RESPONSE.
+    contentType = 'application/json';
+    responseBody = JSON.stringify({ error: { message: 'model overloaded, please switch' } });
+    await assert.rejects(
+      () => model.generate({ ...streamInput, stream: false }),
+      (err: any) =>
+        err.code === 'MODEL_RESPONSE_ERROR' &&
+        /model overloaded, please switch/.test(err.message),
+    );
+
+    // 5. Explicit non-stop finish_reason and missing finish_reason produce clear diagnostics.
+    contentType = 'text/event-stream';
+    responseBody =
+      'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"content_filter"}]}\n\ndata: [DONE]\n\n';
+    await assert.rejects(
+      () => model.generate(streamInput),
+      (err: any) =>
+        err.code === 'INCOMPLETE_RESPONSE' &&
+        /content_filter/.test(err.message),
+    );
+
+    responseBody = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n';
+    await assert.rejects(
+      () => model.generate(streamInput),
+      (err: any) =>
+        err.code === 'INCOMPLETE_RESPONSE' &&
+        /提前中断/.test(err.message),
+    );
+
+    responseBody = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\ndata: [DONE]\n\n';
+    await assert.rejects(
+      () => model.generate(streamInput),
+      (err: any) =>
+        err.code === 'INCOMPLETE_RESPONSE' &&
+        /缺少 finish_reason/.test(err.message),
+    );
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+    store.close();
+    rmSync(data, { recursive: true, force: true });
+  }
+});

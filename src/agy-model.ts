@@ -10,6 +10,7 @@ import { isQuotaExhaustedText } from './model-errors.js';
 import {
   JSON_DECISION_SYSTEM,
   ModelCallError,
+  generationAudioClips,
   generationImages,
   type GenerationInput,
   type GenerationResult,
@@ -94,6 +95,7 @@ export class AgySubscriptionModel {
   private events = new EventEmitter();
   private models: ModelEntry[] = [];
   private imageSupported = true;
+  private audioSupported = false;
   private serverVersion: string | null = null;
   private prewarmed?: { modelId: string; createdAt: number; promise: Promise<string> };
 
@@ -239,6 +241,7 @@ export class AgySubscriptionModel {
         clientInfo: { name: 'phone-life', version: '0.8.0' },
       });
       this.imageSupported = init?.agentCapabilities?.promptCapabilities?.image !== false;
+      this.audioSupported = init?.agentCapabilities?.promptCapabilities?.audio === true;
       this.serverVersion =
         typeof init?.agentInfo?.version === 'string' ? init.agentInfo.version : null;
     })();
@@ -266,8 +269,13 @@ export class AgySubscriptionModel {
         provider: AGY_PROVIDER_ID,
         model: modelId,
         name: displayName,
-        inputModalities: this.imageSupported ? ['text', 'image'] : ['text'],
+        inputModalities: [
+          'text',
+          ...(this.imageSupported ? ['image'] : []),
+          ...(this.audioSupported ? ['audio'] : []),
+        ],
         vision: this.imageSupported ? 'supported' : 'unsupported',
+        audio: this.audioSupported ? 'supported' : 'unsupported',
       });
     }
     return entries;
@@ -326,6 +334,15 @@ export class AgySubscriptionModel {
     if (!s) return false;
     try {
       return (await this.resolve(s)).vision === 'supported';
+    } catch {
+      return false;
+    }
+  }
+
+  async audioReady(s: Selection | null): Promise<boolean> {
+    if (!s) return false;
+    try {
+      return (await this.resolve(s)).audio === 'supported';
     } catch {
       return false;
     }
@@ -428,6 +445,7 @@ export class AgySubscriptionModel {
       const images = generationImages(input);
       if (images.length && model.vision !== 'supported')
         throw new ModelCallError('所选 Antigravity 模型不支持图片', 'VISION_UNSUPPORTED');
+      const audioClips = model.audio === 'supported' ? generationAudioClips(input) : [];
 
       const instructionHeader = input.jsonOnly
         ? JSON_DECISION_SYSTEM +
@@ -454,7 +472,18 @@ export class AgySubscriptionModel {
           },
         );
       }
+      for (const clip of audioClips) {
+        promptBlocks.push(
+          { type: 'text', text: clip.label },
+          {
+            type: 'audio',
+            mimeType: 'audio/wav',
+            data: clip.wavBase64,
+          },
+        );
+      }
       timing.imageCount = images.length;
+      timing.audioClipCount = audioClips.length;
 
       const sessionStarted = performance.now();
       const acquired = await this.acquireSession(input.selection.model);

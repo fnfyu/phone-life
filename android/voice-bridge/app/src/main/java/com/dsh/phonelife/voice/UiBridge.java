@@ -3,11 +3,19 @@ package com.dsh.phonelife.voice;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageInfo;
+import android.content.res.Configuration;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.util.Base64;
+import android.view.Surface;
+import android.view.WindowManager;
 import android.view.accessibility.AccessibilityManager;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -19,7 +27,8 @@ import java.util.concurrent.atomic.AtomicReference;
 /** Fixed read/click surface. Called only after the provider's shell UID / manifest INJECT_EVENTS gate. */
 final class UiBridge {
     static boolean handles(String method){return "ui_capabilities".equals(method)||"ui_snapshot".equals(method)||"ui_click".equals(method)
-        ||"ui_cancel".equals(method)||"ui_screenshot".equals(method)||"ui_screenshot_read".equals(method)||"ui_socket_info".equals(method);}
+        ||"ui_cancel".equals(method)||"ui_screenshot".equals(method)||"ui_screenshot_read".equals(method)||"ui_socket_info".equals(method)
+        ||"device_senses".equals(method)||"ui_pinch".equals(method)||"ui_drag".equals(method);}
     static JSONObject status(String status){try{return new JSONObject().put("status",status).put("uiProtocolVersion",1);}catch(JSONException impossible){throw new AssertionError(impossible);}}
     static Bundle envelope(JSONObject data){Bundle out=new Bundle();out.putString("result_b64",Base64.encodeToString(data.toString().getBytes(StandardCharsets.UTF_8),Base64.URL_SAFE|Base64.NO_WRAP));return out;}
     static Bundle call(Context context,String method,String arg){
@@ -36,10 +45,33 @@ final class UiBridge {
         try{
             if("ui_click".equals(method)||"ui_cancel".equals(method))requestId=string(req,"requestId");
             if("ui_capabilities".equals(method))return capabilities(context);
+            if("device_senses".equals(method))return deviceSenses(context);
             if("ui_socket_info".equals(method))return UiLocalSocketServer.ensureStarted(context);
             if("ui_screenshot_read".equals(method))return UiScreenshot.read(req);
             PhoneLifeAccessibilityService service=PhoneLifeAccessibilityService.connected();
             if(service==null)return failure(method,requestId,"accessibility-disconnected");
+            if("ui_pinch".equals(method)){
+                int cx=integer(req,"cx"),cy=integer(req,"cy"),startSpan=integer(req,"startSpan"),endSpan=integer(req,"endSpan"),duration=integer(req,"duration");
+                if(cx<0||cy<0||cx>20000||cy>20000||startSpan<20||startSpan>20000||endSpan<20||endSpan>20000||duration<100||duration>3000)return status("invalid-request");
+                UiActionSession.Ticket ticket=new UiActionSession.Ticket(SystemClock.elapsedRealtime()+duration+5000L);
+                CountDownLatch finished=new CountDownLatch(1);AtomicReference<String> st=new AtomicReference<>("uncertain");
+                boolean queued=PhoneLifeAccessibilityService.dispatchPinch(cx,cy,startSpan,endSpan,duration,ticket,value->{st.set(value);finished.countDown();});
+                if(!queued)return status("accessibility-disconnected");
+                if(!finished.await(duration+5000L,TimeUnit.MILLISECONDS)){ticket.timeout();return status("uncertain");}
+                return status(st.get());
+            }
+            if("ui_drag".equals(method)){
+                int fx=integer(req,"fromX"),fy=integer(req,"fromY"),tx=integer(req,"toX"),ty=integer(req,"toY");
+                int holdMs=req.has("holdMs")?integer(req,"holdMs"):150;
+                int duration=req.has("duration")?integer(req,"duration"):500;
+                if(fx<0||fy<0||tx<0||ty<0||fx>20000||fy>20000||tx>20000||ty>20000||holdMs<0||holdMs>1500||duration<100||duration>3000)return status("invalid-request");
+                UiActionSession.Ticket ticket=new UiActionSession.Ticket(SystemClock.elapsedRealtime()+holdMs+duration+5000L);
+                CountDownLatch finished=new CountDownLatch(1);AtomicReference<String> st=new AtomicReference<>("uncertain");
+                boolean queued=PhoneLifeAccessibilityService.dispatchDrag(fx,fy,tx,ty,holdMs,duration,ticket,value->{st.set(value);finished.countDown();});
+                if(!queued)return status("accessibility-disconnected");
+                if(!finished.await(holdMs+duration+5000L,TimeUnit.MILLISECONDS)){ticket.timeout();return status("uncertain");}
+                return status(st.get());
+            }
             if("ui_click".equals(method)){
                 long now=SystemClock.elapsedRealtime();
                 long deadline=req.has("deadlineElapsedMs")?number(req,"deadlineElapsedMs"):0;
@@ -91,6 +123,51 @@ final class UiBridge {
         return status(reply.status).put("requestId",id).put("stage",reply.stage).put("evidenceStage",evidence).put("attempted",reply.attempted)
             .put("cancelled","cancelled".equals(reply.status)).put("dispatched",reply.dispatched==null?JSONObject.NULL:reply.dispatched)
             .put("acknowledged",reply.acknowledged).put("ack",reply.acknowledged).put("verified",false).put("deliveryVerified",false);
+    }
+    private static JSONObject deviceSenses(Context context)throws Exception {
+        JSONObject out=status("completed");
+        AudioManager audio=context.getSystemService(AudioManager.class);
+        if(audio!=null){
+            int vol=audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+            int maxVol=audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            boolean muted=audio.isStreamMute(AudioManager.STREAM_MUSIC) || vol==0;
+            out.put("mediaVolume",vol).put("mediaMaxVolume",maxVol).put("mediaMuted",muted).put("musicActive",audio.isMusicActive());
+            String output="speaker";
+            try{
+                AudioDeviceInfo[] devs=audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+                for(AudioDeviceInfo d:devs){
+                    int t=d.getType();
+                    if(t==AudioDeviceInfo.TYPE_BLUETOOTH_A2DP||t==AudioDeviceInfo.TYPE_BLUETOOTH_SCO||t==AudioDeviceInfo.TYPE_BLE_HEADSET){output="bluetooth";break;}
+                    if(t==AudioDeviceInfo.TYPE_WIRED_HEADSET||t==AudioDeviceInfo.TYPE_WIRED_HEADPHONES){output="wired_headset";}
+                    else if((t==AudioDeviceInfo.TYPE_USB_HEADSET||t==AudioDeviceInfo.TYPE_USB_DEVICE)&&"speaker".equals(output)){output="usb";}
+                }
+            }catch(RuntimeException ignored){}
+            out.put("audioOutput",output);
+            try{
+                out.put("activePlaybackCount",audio.getActivePlaybackConfigurations().size());
+            }catch(RuntimeException ignored){}
+        }
+        Intent bat=context.registerReceiver(null,new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if(bat!=null){
+            int level=bat.getIntExtra(BatteryManager.EXTRA_LEVEL,-1);
+            int scale=bat.getIntExtra(BatteryManager.EXTRA_SCALE,100);
+            int temp=bat.getIntExtra(BatteryManager.EXTRA_TEMPERATURE,-1);
+            int plugged=bat.getIntExtra(BatteryManager.EXTRA_PLUGGED,0);
+            int statusVal=bat.getIntExtra(BatteryManager.EXTRA_STATUS,-1);
+            boolean charging=plugged!=0||statusVal==BatteryManager.BATTERY_STATUS_CHARGING||statusVal==BatteryManager.BATTERY_STATUS_FULL;
+            String plugType=plugged==BatteryManager.BATTERY_PLUGGED_AC?"ac":plugged==BatteryManager.BATTERY_PLUGGED_USB?"usb":plugged==BatteryManager.BATTERY_PLUGGED_WIRELESS?"wireless":"none";
+            if(level>=0 && scale>0)out.put("battery",Math.round(level*100f/scale));
+            if(temp>0)out.put("temperature",temp/10.0);
+            out.put("charging",charging).put("plugType",plugType);
+        }
+        int orient=context.getResources().getConfiguration().orientation;
+        out.put("orientation",orient==Configuration.ORIENTATION_LANDSCAPE?"landscape":"portrait");
+        try{
+            WindowManager wm=context.getSystemService(WindowManager.class);
+            int rot=wm!=null && wm.getDefaultDisplay()!=null?wm.getDefaultDisplay().getRotation():Surface.ROTATION_0;
+            out.put("rotation",rot*90);
+        }catch(RuntimeException ignored){}
+        return out;
     }
     /** Pure PackageManager + AccessibilityManager + connected service memory. No preferences/DB/audio init. */
     private static JSONObject capabilities(Context context)throws Exception {

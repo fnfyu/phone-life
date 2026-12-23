@@ -1,45 +1,62 @@
 # Troubleshooting — fail honestly, do not retry blind
 
-## adb CreateProcess error2 on this Windows host
+## adb CreateProcess error 2 on Windows (legacy System32 adb)
 
-Read-only evidence: current PATH resolves a 1,009,664-byte unsigned 32-bit x86 adb under Windows System32. Download ADS says ZOL `adb1.0.32.zip`; old 2014 PE timestamp and companion DLLs/marker. ANDROID_HOME/PATH contain now-missing D:\Android SDK path. SysWOW64 lacks counterpart.
+If a Windows machine has an old third-party 32-bit `adb.exe` under `C:\Windows\System32` without a matching binary in `SysWOW64` (for example, an old `adb 1.0.32` drop while `ANDROID_HOME` points to a removed SDK path), AOSP's old `launch_server` (`GetModuleFileName` → `CreateProcess`) can hit the [Microsoft WOW64 file system redirector](https://learn.microsoft.com/en-us/windows/win32/winprog64/file-system-redirector) and fail with `CreateProcess error 2`.
 
-AOSP old launch_server calls GetModuleFileName then CreateProcess using same executable path; [Microsoft WOW64 redirector](https://learn.microsoft.com/en-us/windows/win32/winprog64/file-system-redirector) says 32-bit System32 accesses normally redirect to SysWOW64. This strongly supports, but **does not experimentally prove**, self-spawn redirection causing file-not-found. No repeated start-server, copying binaries into Windows, elevated repair, or global PATH edit is justified. Select official platform-tools absolute path in settings; download only with opt-in. Full scans were not exhaustive due timeout/protected WindowsApps; do not claim no adb installed anywhere. Detailed provenance and sources in [controller research](<../controller/README.md>).
+Do not repeatedly run `start-server`, copy binaries into Windows system folders, or blindly edit global `PATH`. Select an official `platform-tools\adb.exe` absolute path in **Settings → Device Connection → Tool paths (ADB / Python)** (or use the workspace `tools\google-platform-tools\platform-tools\adb.exe`).
 
-[diagnose script](<../scripts/diagnose.ps1>) reports executable paths, SHA256/provenance and version commands without keys/config contents; excludes System32/SysWOW64 adb **even for version**. It never runs devices/start-server, screenshots or Portal requests. If output is shared, review file paths/source URLs for personal information.
+[scripts/diagnose.ps1](<../scripts/diagnose.ps1>) reports candidate executable paths, SHA-256/Zone.Identifier provenance, and version output without printing keys or config contents; it excludes `System32`/`SysWOW64` `adb` **even for version checks**, and never runs `devices`, `start-server`, screenshots, or Portal requests. Review file paths/URLs for personal info before sharing its output.
 
-## Port already in use / browser page not updating
+## Port already in use / desktop window or browser page not updating
 
-The local service listens on `http://127.0.0.1:19878` by default (configurable via `--port` or `PHONE_LIFE_PORT`). If another Phone Life instance is already running with a different `--data` directory, startup refuses to attach; stop the other instance or choose another port. After modifying source code, run `pnpm build` and restart the server before refreshing the browser.
+The local service listens on `http://127.0.0.1:19878` by default (configurable via `--port` or `PHONE_LIFE_PORT`).
 
-## Offline/unauthorized phone
+- In a source checkout with Electron installed, `pnpm start` / `start.cmd` launches the **Electron desktop app** by default (closing the window can hide to the system tray instead of exiting); use `pnpm start:web` or `scripts/start.ps1 -Web` for browser-only mode.
+- To stop both the desktop app and any standalone CLI server cleanly, run `stop.cmd` or `pnpm stop` (or `node lib/cli.js --stop --port <port> --data <dir>`).
+- If another Phone Life instance is already running against a different `--data` directory, startup refuses to attach; stop the other instance or choose another port.
+- After modifying source code, run `pnpm build` and restart Phone Life before refreshing.
 
-Physical USB/cable/driver/RSA consent cannot be checked by offline tests. Owner must authorize debugging manually. Explicit device serial is required; never choose first phone opportunistically. Controller timeout/device failure means pause and inspect, not automatic actions on another device. Do not kill unrelated adb servers or revoke authorizations without consent.
+## Offline / unauthorized phone
+
+Physical USB cable/driver/RSA authorization cannot be checked by offline tests. The owner must authorize USB debugging manually. An explicit device serial is required; the controller never picks the first online phone opportunistically. Controller timeouts or device disconnects pause and report rather than acting on another device. Do not kill unrelated `adb` servers or revoke authorizations without consent.
 
 ## Unicode unavailable / input uncertain
 
-ASCII fallback intentionally strict; Chinese/emoji require installed, user-selected official Portal keyboard and local HTTP8080 enabled. Controller does not install/enable/select IME, start a server or log in to cloud. ContentProvider token query output and actual HTTP schema need live validation. Check official [Local API](https://github.com/droidrun/mobilerun-portal/blob/main/docs/local-api.md); correct authority is com.mobilerun.portal (not stale droidrun package assumptions).
+ASCII fallback is intentionally strict; Chinese/emoji input uses the manually selected `PhoneLifeInputMethodService` (`ime_compose`) or official Mobilerun Portal keyboard (`com.mobilerun.portal`, local HTTP 8080). The controller does not auto-install/enable/select an IME, start Portal's server, or log in to any cloud. Check official [Local API](https://github.com/droidrun/mobilerun-portal/blob/main/docs/local-api.md); the correct authority is `com.mobilerun.portal`.
 
-`PORTAL_INPUT_UNCERTAIN`: request may have reached phone but acknowledgement failed. Do not retry automatically; inspect focused field manually. Empty `content insert` output is not semantic success. Preserve previous IME and restore manually when done. Clipboard paste can leak secrets to apps; not an acceptable universal password strategy.
+- `PORTAL_INPUT_UNCERTAIN`: the request may already have reached the phone before acknowledgement failed. Never auto-retry or fall back to another transport; inspect the focused field manually.
+- In **Free Roam** (`freeRoam`) or direct `execute(kind="text")`, if Portal explicitly fails *before* sending text (`False` / `PORTAL_INPUT_FAILED`), the controller may fall back once to Accessibility `ACTION_SET_TEXT` on an eligible non-password editable node. Standard mode `_compose` returns `portal-ime-unavailable` without falling back. Custom canvas editors (QQ/WeChat) without editable nodes still require an active IME.
+- Clipboard paste can leak secrets to apps and is not used as a password strategy.
 
 ## Screenshot blocked / incomplete UI
 
-Sensitive foreground package or password field fails closed; explicit activity exception does not authorize model export of secrets. Foreground unknown/race returns error. UIAutomator/accessibility tree can omit custom canvas/game/WebView/OEM nodes. Geometry from wm/display parsing is best-effort. No tree does not mean blank screen. The new `gesture` action is a single-finger continuous path, not multi-finger choreography; it requires the bundled AccessibilityService to be enabled. OEM surfaces, cutouts, custom renderers, and gestures cancelled by user touch may behave differently; callback completion does not prove the app's semantic result.
+Sensitive foreground packages or password fields fail closed; explicit activity exceptions do not authorize exporting secrets to models. Unknown/racing foreground returns an error. Accessibility/UIAutomator trees can omit custom canvas/game/WebView/OEM nodes; no tree does not mean a blank screen. `gesture` executes a single-finger continuous path (with separate `pinch_zoom` and `drag_slider` support) through the bundled **Phone Life Gestures and Focused Input** AccessibilityService. Callback completion does not prove semantic app success.
 
-Foreground denylist is not complete protection against overlays/multiwindow/notifications. Keep primary private data off phone; do not override protections merely to make a test pass.
+Foreground denylists are not complete protection against overlays, multi-window, or notifications. Keep primary private data off the companion phone.
 
-## Vision unknown / missing key / budget paused
+## Vision unknown / missing key / budget or quota paused
 
-Verify model connection base URL, model ID, and API key (either saved in `provider-keys.json` via Settings or provided through the configured environment variable / `.env`). Metadata can be absent/wrong; run synthetic-image probe, not private-phone screenshot. Failure/unknown is not supported. Models/prices/usage missing triggers conservative accounting/pauses; configure valid real price and budget, never report fictitious zero cost. Restart the server after environment changes.
+Check model settings under **Settings → Model & Quota**:
+
+- Custom Chat Completions keys and cloud character-voice keys are stored in `<data>/provider-keys.json`; **API Subscription** keys are stored separately in `<data>/api-subscription-key.json`. Both are local plaintext files never sent back to the browser.
+- `.env` is loaded from the **current working directory** at CLI startup (`start.cmd` / `scripts/launch.mjs` / Electron set CWD to the repo root; running `node <path>/lib/cli.js` from another directory reads that directory's `.env`). Restart after changing environment variables.
+- Model image capability metadata can be absent or wrong; run the synthetic-image probe rather than a private screenshot.
+- When an upstream provider (Antigravity / Codex / API) reports quota exhaustion (`QUOTA_EXCEEDED`), autonomous activity pauses immediately and does not retry automatically. Note that enabling `freeRoam` bypasses the local daily request/token/cost cap check, while upstream `QUOTA_EXCEEDED` still pauses execution.
 
 ## 微信消息与审批
 
-审批和错误在 Phone Life 浏览器管理页查看。要让伙伴使用手机微信，请自行在专用设备登录独立账号。启用 QQ/微信普通消息后，普通文字在所有私聊/群聊不逐条询问；付款、转账、红包及金额输入仍逐次审批，密码与验证码字段不可自动填写。若微信 App 不可操作，确认 `com.tencent.mm` 未加入显式禁止/敏感应用，并检查非空应用白名单中包含它。
+审批与错误可在 Phone Life 管理界面（桌面端或浏览器）查看。要让伙伴使用手机微信，请自行在专用设备登录独立账号。启用 QQ/微信普通消息后，普通文字在私聊/群聊不逐条询问；普通模式下付款、转账、红包及金额输入仍逐次审批，密码与验证码字段不可自动填写（开启 `freeRoam` 自由生活模式后应用层策略门禁全部放开，仅保留系统级密码/指纹/安装确认弹窗）。若普通模式下微信 App 不可操作，确认 `com.tencent.mm` 未加入禁止/敏感应用列表，且非空应用白名单中包含它。
 
 ## Cancellation / leftover dump or forward
 
-Parent kills controller process to cancel; abrupt kill may bypass finally and leave random /data/local/tmp UI XML or a per-operation loopback ADB forward. Do not claim guaranteed cleanup. After explicit consent, inspect and remove only the identified operation resources; do not remove all forwards/phone data. Record uncertainty before resuming and do not replay ambiguous action.
+Cancelling an in-flight controller call terminates the Python process; abrupt termination may bypass `finally` and leave a temporary `/data/local/tmp` UI XML file or a per-operation loopback ADB forward. Do not assume guaranteed cleanup. After explicit consent, inspect and remove only the identified operation resources; record uncertainty before resuming and never replay ambiguous non-idempotent actions.
 
-## Backup recovery
+## Backup & recovery
 
-Stop Phone Life before raw file copies; pass `-AppStopped` to the offline backup script. Restore only to a NEW absolute directory; no in-place replacement of active SQLite/WAL. Back up current data before pointing `--data` / `PHONE_LIFE_HOME` to a restored directory, start paused, and verify state/config/budgets. Do not load untrusted backups or publish DB/credentials. [Backup](<../scripts/backup.ps1>) and [restore](<../scripts/restore.ps1>) require explicit confirmation and never delete original data.
+Stop Phone Life before raw file copies (`stop.cmd` or `pnpm stop`).
+
+- **Offline backup** ([scripts/backup.ps1](<../scripts/backup.ps1>)) requires **both** `-AppStopped` and `-ConfirmBackup`, plus an absolute `-Destination` path.
+- **Offline restore** ([scripts/restore.ps1](<../scripts/restore.ps1>)) requires **both** `-AppStopped` and `-ConfirmRestore`, plus absolute `-Backup` and **new** `-Destination` paths (no in-place overwrite of active SQLite/WAL).
+
+Back up current data before pointing `--data` / `PHONE_LIFE_HOME` to a restored directory, start paused, and verify state, config, and budgets. Do not load untrusted backups or publish databases or key files (`provider-keys.json`, `api-subscription-key.json`).

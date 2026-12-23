@@ -4,26 +4,41 @@ import {
   Home,
   ImagePlus,
   MessageCircle,
+  Mic,
+  MicOff,
   Send,
+  Sparkles,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
+import {
+  DesktopVoiceLoop,
+  speakDesktopReply,
+  stopDesktopSpeech,
+  type DesktopVoicePhase,
+} from './desktop-voice-client.js';
+import type { ProactiveShareItem } from './proactive-share.js';
 
 type RpcFn = (method: string, payload?: any) => Promise<any>;
 const AVATAR_STORAGE_KEY = 'phone-life-pet-avatar-v1';
 
-function speakText(text: string, prosody?: { rate?: number; pitch?: number }) {
-  try {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    window.speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(text);
-    u.lang = 'zh-CN';
-    u.rate = prosody?.rate ?? 1.02;
-    u.pitch = prosody?.pitch ?? 1.06;
-    window.speechSynthesis.speak(u);
-  } catch {}
-}
+const SHARE_KIND_LABEL: Record<ProactiveShareItem['kind'], string> = {
+  'media-highlight': '刷到好玩视频',
+  scrapbook: '新剪贴分享',
+  curiosity: '突发奇想',
+  surprise: '新鲜发现',
+  'owner-contact': '想找你聊聊',
+};
+
+const VOICE_PHASE_LABEL: Record<DesktopVoicePhase, string> = {
+  idle: '',
+  listening: '全双工语音待命中（开口可随时打断）',
+  'user-speaking': '正在听你说话…',
+  transcribing: '本地听写中…',
+  thinking: '让我想想…',
+  'companion-speaking': '正在回应你（开口可插话）',
+};
 
 function moodAccent(mood: string): { ring: string; glow: string; badge: string } {
   if (/开心|兴奋|乐呵|好奇|雀跃/.test(mood)) {
@@ -113,6 +128,15 @@ export function PetOverlay({ rpc }: { rpc: RpcFn }) {
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [voiceOn, setVoiceOn] = useState(true);
+  const [liveVoicePhase, setLiveVoicePhase] = useState<DesktopVoicePhase>('idle');
+  const [activeShare, setActiveShare] = useState<ProactiveShareItem | null>(null);
+  const [replyingShareId, setReplyingShareId] = useState<string | undefined>(undefined);
+  const seenShareIdsRef = useRef<Set<string>>(new Set());
+  const voiceLoopRef = useRef<DesktopVoiceLoop | null>(null);
+  const voiceOnRef = useRef(voiceOn);
+  voiceOnRef.current = voiceOn;
+  const activeShareRef = useRef<ProactiveShareItem | null>(activeShare);
+  activeShareRef.current = activeShare;
   const [customAvatar, setCustomAvatar] = useState<string>(() => {
     try {
       return window.localStorage.getItem(AVATAR_STORAGE_KEY) || '';
@@ -129,11 +153,23 @@ export function PetOverlay({ rpc }: { rpc: RpcFn }) {
       const st = await rpc('state');
       setState(st);
       if (st?.life?.mood) setMood(st.life.mood);
-      if (st?.life?.thought && !busy) {
+      const incomingShare: ProactiveShareItem | null = st?.proactiveShare ?? null;
+      if (incomingShare && !seenShareIdsRef.current.has(incomingShare.id)) {
+        seenShareIdsRef.current.add(incomingShare.id);
+        setActiveShare(incomingShare);
+        setBubbleVisible(true);
+        if (incomingShare.mood) setMood(incomingShare.mood);
+        if (voiceOnRef.current && liveVoicePhase === 'idle') {
+          speakDesktopReply(incomingShare.message);
+        }
+      } else if (!incomingShare && activeShare && activeShare.status !== 'unread') {
+        setActiveShare(null);
+      }
+      if (st?.life?.thought && !busy && !incomingShare && liveVoicePhase === 'idle') {
         setBubble(st.life.thought);
       }
     } catch {}
-  }, [rpc, busy]);
+  }, [rpc, busy, activeShare, liveVoicePhase]);
 
   useEffect(() => {
     for (const el of [document.documentElement, document.body, document.getElementById('root')]) {
@@ -143,9 +179,80 @@ export function PetOverlay({ rpc }: { rpc: RpcFn }) {
       }
     }
     void refresh();
-    const timer = setInterval(() => void refresh(), 8000);
-    return () => clearInterval(timer);
+    const timer = setInterval(() => void refresh(), 6000);
+    return () => {
+      clearInterval(timer);
+    };
   }, [refresh]);
+
+  useEffect(() => {
+    return () => {
+      voiceLoopRef.current?.stop();
+    };
+  }, []);
+
+  const dismissShare = async (share: ProactiveShareItem) => {
+    setActiveShare(null);
+    if (replyingShareId === share.id) setReplyingShareId(undefined);
+    try {
+      await rpc('proactive-share-ack', { id: share.id, status: 'dismissed' });
+    } catch {}
+  };
+
+  const toggleLiveVoice = async () => {
+    if (voiceLoopRef.current?.isRunning()) {
+      voiceLoopRef.current.stop();
+      voiceLoopRef.current = null;
+      setLiveVoicePhase('idle');
+      return;
+    }
+    setBubbleVisible(true);
+    const loop = new DesktopVoiceLoop({
+      rpc,
+      onPhase: (phase) => {
+        setLiveVoicePhase(phase);
+        if (phase === 'user-speaking') setBubble('嗯，我在听你说…');
+        else if (phase === 'transcribing') setBubble('听清啦，稍等一秒…');
+      },
+      onBargeIn: () => {
+        setBubble('我在听，你说~');
+      },
+      onUtterance: async (utterance, gen) => {
+        setBubble(`「${utterance.text.slice(0, 42)}」`);
+        const currentShare = activeShareRef.current;
+        const res = await rpc('desktop-chat', {
+          text: utterance.text,
+          channel: 'desktop-voice',
+          ...(utterance.emotion ? { ownerEmotion: utterance.emotion } : {}),
+          ...(currentShare ? { proactiveShareId: currentShare.id } : {}),
+        });
+        if (!loop.isRunning() || gen !== loop.currentGeneration()) return;
+        if (currentShare) setActiveShare(null);
+        setBubble(res.reply);
+        if (res.mood) setMood(res.mood);
+        if (voiceOnRef.current && res.reply) {
+          speakDesktopReply(
+            res.reply,
+            res.prosody,
+            () => loop.setCompanionSpeaking(true),
+            () => loop.setCompanionSpeaking(false),
+          );
+        }
+      },
+      onError: (msg) => {
+        setBubble('语音对讲遇到点小问题：' + msg.slice(0, 56));
+      },
+    });
+    voiceLoopRef.current = loop;
+    try {
+      await loop.start();
+      setBubble('我在听呢，随时直接说就行~');
+    } catch (err) {
+      voiceLoopRef.current = null;
+      setLiveVoicePhase('idle');
+      setBubble('没打开麦克风：' + String(err instanceof Error ? err.message : err).slice(0, 56));
+    }
+  };
 
   const handlePickAvatar = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -183,15 +290,24 @@ export function PetOverlay({ rpc }: { rpc: RpcFn }) {
     e.preventDefault();
     if (!input.trim() || busy) return;
     const text = input.trim();
+    const shareId = replyingShareId ?? activeShare?.id;
     setInput('');
     setBusy(true);
     setBubbleVisible(true);
     setBubble('让我想想…');
     try {
-      const res = await rpc('desktop-chat', { text, channel: 'desktop-chat' });
+      const res = await rpc('desktop-chat', {
+        text,
+        channel: 'desktop-chat',
+        ...(shareId ? { proactiveShareId: shareId } : {}),
+      });
+      if (shareId) {
+        setActiveShare(null);
+        setReplyingShareId(undefined);
+      }
       setBubble(res.reply);
       if (res.mood) setMood(res.mood);
-      if (voiceOn && res.reply) speakText(res.reply, res.prosody);
+      if (voiceOn && res.reply) speakDesktopReply(res.reply, res.prosody);
     } catch (err) {
       setBubble('没连上模型：' + String(err instanceof Error ? err.message : err).slice(0, 56));
     } finally {
@@ -216,7 +332,7 @@ export function PetOverlay({ rpc }: { rpc: RpcFn }) {
       });
       setBubble(res.comment);
       if (res.mood) setMood(res.mood);
-      if (voiceOn && res.comment) speakText(res.comment, res.prosody);
+      if (voiceOn && res.comment) speakDesktopReply(res.comment, res.prosody);
     } catch (err) {
       setBubble('没看清：' + String(err instanceof Error ? err.message : err).slice(0, 56));
     } finally {
@@ -310,7 +426,22 @@ export function PetOverlay({ rpc }: { rpc: RpcFn }) {
         .pet-tool-btn:hover{
           background:rgba(255,255,255,.12);color:var(--pet-badge);transform:scale(1.08);
         }
+        .pet-tool-btn.active{background:rgba(52,245,197,.22);color:#6dfce0}
         .pet-tool-btn.danger:hover{color:#fda4af}
+        .pet-share-thumb{
+          width:100%;max-height:112px;object-fit:cover;border-radius:10px;margin:6px 0;
+          border:1px solid rgba(255,255,255,.14);display:block;-webkit-app-region:no-drag;
+        }
+        .pet-share-actions{
+          display:flex;gap:6px;margin-top:7px;-webkit-app-region:no-drag;
+        }
+        .pet-share-btn{
+          flex:1;border:1px solid rgba(255,255,255,.16);border-radius:999px;
+          background:rgba(255,255,255,.08);color:#e2e8f0;padding:4px 9px;
+          font-size:11px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:4px;
+        }
+        .pet-share-btn.primary{background:var(--pet-ring);color:#041e19;border-color:transparent;font-weight:600}
+        .pet-voice-tag{font-size:10.5px;color:#6dfce0;margin-top:4px;opacity:.92}
         .pet-orb-wrap{
           position:relative;width:72px;height:72px;flex-shrink:0;
           cursor:grab;-webkit-app-region:drag;
@@ -351,24 +482,64 @@ export function PetOverlay({ rpc }: { rpc: RpcFn }) {
           <div className="pet-cloud-top">
             <span>
               <i className="pet-cloud-dot" />
-              {companionName} · {mood}
+              {activeShare
+                ? `${companionName} · ${SHARE_KIND_LABEL[activeShare.kind]}`
+                : `${companionName} · ${mood}`}
             </span>
             <button
               type="button"
               className="pet-tool-btn"
               style={{ width: 18, height: 18, WebkitAppRegion: 'no-drag' } as React.CSSProperties}
               title="收起气泡"
-              onClick={() => setBubbleVisible(false)}
+              onClick={() => {
+                if (activeShare) void dismissShare(activeShare);
+                setBubbleVisible(false);
+              }}
             >
               <X size={11} />
             </button>
           </div>
-          <p>{bubble}</p>
+          {activeShare ? (
+            <>
+              {activeShare.thumbnailDataUrl && (
+                <img
+                  src={activeShare.thumbnailDataUrl}
+                  alt={activeShare.title}
+                  className="pet-share-thumb"
+                />
+              )}
+              <p>{activeShare.message}</p>
+              <div className="pet-share-actions">
+                <button
+                  type="button"
+                  className="pet-share-btn primary"
+                  onClick={() => {
+                    setReplyingShareId(activeShare.id);
+                    setChatOpen(true);
+                  }}
+                >
+                  <Sparkles size={11} /> 一起聊聊
+                </button>
+                <button
+                  type="button"
+                  className="pet-share-btn"
+                  onClick={() => void dismissShare(activeShare)}
+                >
+                  知道了
+                </button>
+              </div>
+            </>
+          ) : (
+            <p>{bubble}</p>
+          )}
+          {liveVoicePhase !== 'idle' && (
+            <div className="pet-voice-tag">{VOICE_PHASE_LABEL[liveVoicePhase]}</div>
+          )}
           {chatOpen && (
             <form className="pet-chat-bar" onSubmit={sendQuickChat}>
               <input
                 type="text"
-                placeholder="说句话…"
+                placeholder={replyingShareId ? '聊聊这个画面…' : '说句话…'}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 disabled={busy}
@@ -383,6 +554,14 @@ export function PetOverlay({ rpc }: { rpc: RpcFn }) {
 
       <div className="pet-dock">
         <div className="pet-toolbar" aria-label="快捷操作">
+          <button
+            type="button"
+            className={'pet-tool-btn' + (liveVoicePhase !== 'idle' ? ' active' : '')}
+            title={liveVoicePhase !== 'idle' ? '关闭实时语音对讲' : '开启实时语音对讲（随时插话）'}
+            onClick={() => void toggleLiveVoice()}
+          >
+            {liveVoicePhase !== 'idle' ? <MicOff size={14} /> : <Mic size={14} />}
+          </button>
           <button
             type="button"
             className="pet-tool-btn"
@@ -415,7 +594,12 @@ export function PetOverlay({ rpc }: { rpc: RpcFn }) {
             type="button"
             className="pet-tool-btn"
             title={voiceOn ? '关闭语音朗读' : '开启语音朗读'}
-            onClick={() => setVoiceOn((v) => !v)}
+            onClick={() => {
+              setVoiceOn((v) => {
+                if (v) stopDesktopSpeech();
+                return !v;
+              });
+            }}
           >
             {voiceOn ? <Volume2 size={14} /> : <VolumeX size={14} />}
           </button>

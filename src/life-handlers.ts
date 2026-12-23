@@ -153,7 +153,55 @@ export function createLifeHandlers({
     },
     'desktop-chat': async (payload, signal) => {
       const channel = payload?.channel === 'desktop-voice' ? 'desktop-voice' : 'desktop-chat';
-      return runtime.desktopChat(payload?.text, channel, signal);
+      return runtime.desktopChat(payload?.text, channel, signal, {
+        ...(typeof payload?.ownerEmotion === 'string' ? { ownerEmotion: payload.ownerEmotion } : {}),
+        ...(typeof payload?.proactiveShareId === 'string'
+          ? { proactiveShareId: payload.proactiveShareId }
+          : {}),
+      });
+    },
+    'desktop-voice-transcribe': async (payload, signal) => {
+      return runtime.transcribeDesktopVoice(payload?.pcmBase64, signal);
+    },
+    'desktop-colisten-ingest': async (payload, signal) => {
+      return runtime.ingestDesktopCoListen(payload?.pcmBase64, signal);
+    },
+    'desktop-colisten-status': async () => {
+      return { snippets: runtime.desktopCoListenContext() };
+    },
+    'desktop-colisten-clear': async () => {
+      runtime.clearDesktopCoListen();
+      return { ok: true };
+    },
+    'visual-memories': async (payload, signal) => {
+      const limit = Number.isInteger(payload?.limit) ? Math.min(60, Math.max(1, payload.limit)) : 24;
+      const query = typeof payload?.query === 'string' ? payload.query.trim() : '';
+      if (query) {
+        return runtime.visualMemory.search(query, {
+          package: typeof payload?.package === 'string' ? payload.package : undefined,
+          limit,
+          signal,
+        });
+      }
+      return runtime.visualMemory.list(limit, true);
+    },
+    'visual-memory-delete': async (payload) => {
+      if (typeof payload?.id !== 'string' || !payload.id) throw new Error('视觉记忆 id 无效');
+      return { deleted: runtime.visualMemory.delete(payload.id) };
+    },
+    'ui-state-graph': async (payload) => {
+      const limit = Number.isInteger(payload?.limit) ? Math.min(20, Math.max(1, payload.limit)) : 8;
+      return runtime.uiStateGraph.summary(limit);
+    },
+    'proactive-shares': async (payload) => {
+      const limit = Number.isInteger(payload?.limit) ? Math.min(12, Math.max(1, payload.limit)) : 12;
+      return runtime.proactiveShares.list(limit);
+    },
+    'proactive-share-ack': async (payload) => {
+      if (typeof payload?.id !== 'string' || typeof payload?.status !== 'string')
+        throw new Error('分享确认参数无效');
+      const updated = runtime.proactiveShares.ack(payload.id, payload.status as any);
+      return { ok: Boolean(updated), item: updated };
     },
     'desktop-copresence': async (payload, signal) => {
       return runtime.desktopCoPresence(

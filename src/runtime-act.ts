@@ -230,6 +230,8 @@ export async function actOnDecision(deps: ActDeps, input: ActInput): Promise<Act
     fresh.screenshot.length > 0 &&
     (finalAction.kind === 'swipe' ||
       finalAction.kind === 'gesture' ||
+      finalAction.kind === 'pinch_zoom' ||
+      finalAction.kind === 'drag_slider' ||
       ((finalAction.kind === 'tap' || finalAction.kind === 'long_press') && 'x' in finalAction));
   const assessmentStrategy = executionResolution
     ? 'resolved-target'

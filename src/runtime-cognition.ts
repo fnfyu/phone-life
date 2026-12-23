@@ -19,6 +19,18 @@ export interface CognitionMaintenanceDeps {
   selfEvolution?: SelfEvolution;
   selfIteration?: SelfIterationPipeline;
   agiCognition?: AgiCognitionEngine;
+  dreamExtraContext?: () =>
+    | {
+        uiBottlenecks?: Array<{
+          package: string;
+          stateLabel: string;
+          action: string;
+          attempts: number;
+          changedRate: number;
+        }>;
+        telemetrySummary?: Record<string, unknown>;
+      }
+    | undefined;
   worldFeeds?: WorldFeedHub;
   memorySummaries: MemorySummaries;
   notebook: LifeNotebook;
@@ -37,8 +49,29 @@ export class RuntimeCognitionMaintenance {
   private abortCooldownUntil = 0;
   private nextStageIndex = 0;
   private yieldRequested = false;
+  private fastActionBuffer: {
+    at: string;
+    package: string;
+    goalTitle?: string;
+    actionKind: string;
+    reason: string;
+    evaluation?: string;
+  }[] = [];
+  private lastAsyncSlowMindAt = 0;
 
   constructor(private readonly deps: CognitionMaintenanceDeps) {}
+
+  recordFastActionContext(entry: {
+    at: string;
+    package: string;
+    goalTitle?: string;
+    actionKind: string;
+    reason: string;
+    evaluation?: string;
+  }): void {
+    this.fastActionBuffer.push(entry);
+    if (this.fastActionBuffer.length > 16) this.fastActionBuffer.shift();
+  }
 
   isRunning(): boolean {
     return this.task !== undefined;
@@ -113,6 +146,7 @@ export class RuntimeCognitionMaintenance {
     this.operation = operation;
     const stages: Array<{ name: string; run: () => Promise<void> }> = [
       { name: 'reflectDay', run: () => this.reflectDay(config, operation.signal) },
+      { name: 'asyncSlowMind', run: () => this.asyncSlowMind(config, operation.signal) },
       {
         name: 'reflectCognition',
         run: async () => {
@@ -144,6 +178,8 @@ export class RuntimeCognitionMaintenance {
               await this.deps.agiCognition.runDreamCycle(
                 (prompt) => this.deps.askSummary(prompt, config, operation.signal),
                 tag,
+                new Date(),
+                this.deps.dreamExtraContext?.(),
               );
             } catch (err) {
               if (operation.signal.aborted) throw err;
@@ -251,6 +287,93 @@ export class RuntimeCognitionMaintenance {
         reason: redact(String(error)).slice(0, 240),
       });
       return { status: 'deferred', sourceRetained: true };
+    }
+  }
+
+  private async asyncSlowMind(c: Config, signal: AbortSignal) {
+    if (this.fastActionBuffer.length < 4) return;
+    if (Date.now() - this.lastAsyncSlowMindAt < 90_000) return;
+    const batch = this.fastActionBuffer.splice(0, 12);
+    this.lastAsyncSlowMindAt = Date.now();
+    const currentCore = this.deps.agiCognition?.coreMemoryContext() ?? {};
+    try {
+      const prompt =
+        `你是${c.companionName}。刚才你连续用“快手行动”完成了以下几步操作（期间没有写慢思考）。请作为同一个脑，用自然简短的白话复盘这一小段经历，并自己判断有没有对你以后非常重要、不想忘掉的事（比如主人嘱咐过的前提、某个软件怎么用/必须先做什么、新发现的偏好或重要事实）值得晋升写进你的常驻核心备忘（coreMemoryEdits）或事实表（factUpdates）。没有特别重要的就省略，宁缺毋滥。\n` +
+        '只返回JSON：{"thought?":"此刻心里的一句真实想法","mood?":"2到6字心情","memories?":[{"type":"semantic|procedural|interest","content":"值得记住的事实或兴趣","importance":0.6,"confidence":0.7}],"coreMemoryEdits?":[{"slot":"about_owner|current_obsessions|active_projects|self_notes","mode":"append|replace","content":"精简一句话"}],"factUpdates?":[{"subject":"主体","predicate":"关系/前提","object":"内容","note?":"可选"}],"skillProposal?":{"package":"包名或*","name":"技能名","triggerCondition":"何时用","steps":["语义步骤"],"addRecoveryRule?":"避坑规则"},"diary?":"只有真正值得记入今天日记时才填，否则省略"}。禁止编造未发生的成功或发送结果，只依据真实操作片段：\n' +
+        JSON.stringify({ currentCoreMemory: currentCore, recentTurns: batch });
+      const raw = await this.deps.askSummary(prompt, c, signal);
+      signal.throwIfAborted();
+      const parsed = parseDecisionJson(raw) as any;
+      if (!parsed || typeof parsed !== 'object') return;
+      const thought =
+        typeof parsed.thought === 'string' && parsed.thought.trim()
+          ? redact(parsed.thought).trim().slice(0, 160)
+          : undefined;
+      const mood =
+        typeof parsed.mood === 'string' && parsed.mood.trim()
+          ? redact(parsed.mood).trim().slice(0, 24)
+          : undefined;
+      if (thought || mood) {
+        this.deps.store.updateLife({
+          ...(thought ? { thought } : {}),
+          ...(mood ? { mood } : {}),
+        });
+      }
+      if (Array.isArray(parsed.memories)) {
+        for (const m of parsed.memories.slice(0, 3)) {
+          if (
+            m &&
+            ['semantic', 'procedural', 'interest'].includes(m.type) &&
+            typeof m.content === 'string' &&
+            m.content.trim()
+          ) {
+            this.deps.store.remember(
+              m.type,
+              redact(m.content).trim().slice(0, 300),
+              Number.isFinite(m.importance) ? Math.max(0.1, Math.min(1, m.importance)) : 0.6,
+              Number.isFinite(m.confidence) ? Math.max(0.1, Math.min(1, m.confidence)) : 0.7,
+              `async-slow-mind:${batch[0].at}–${batch[batch.length - 1].at}`,
+            );
+          }
+        }
+      }
+      let coreMemoryUpdated = 0;
+      if (this.deps.agiCognition && Array.isArray(parsed.coreMemoryEdits)) {
+        for (const edit of parsed.coreMemoryEdits.slice(0, 2)) {
+          if (this.deps.agiCognition.editCoreMemoryBlock(edit, 'companion')) coreMemoryUpdated++;
+        }
+      }
+      let factsUpdated = 0;
+      if (this.deps.agiCognition && Array.isArray(parsed.factUpdates)) {
+        for (const fact of parsed.factUpdates.slice(0, 2)) {
+          if (this.deps.agiCognition.upsertFact(fact)) factsUpdated++;
+        }
+      }
+      let skillUpdated = false;
+      if (this.deps.agiCognition && parsed.skillProposal && typeof parsed.skillProposal === 'object') {
+        const lastPkg = batch[batch.length - 1]?.package ?? null;
+        if (this.deps.agiCognition.applySkillProposal(parsed.skillProposal, lastPkg)) {
+          skillUpdated = true;
+        }
+      }
+      if (typeof parsed.diary === 'string' && parsed.diary.trim()) {
+        this.deps.store.writeDiary(redact(parsed.diary).trim().slice(0, 400), mood ?? '平静');
+      }
+      this.deps.store.event('async-slow-mind-reflected', {
+        turns: batch.length,
+        hasThought: !!thought,
+        hasMood: !!mood,
+        memories: Array.isArray(parsed.memories) ? Math.min(3, parsed.memories.length) : 0,
+        coreMemoryUpdated,
+        factsUpdated,
+        skillUpdated,
+      });
+    } catch (error) {
+      if (signal.aborted) {
+        this.fastActionBuffer.unshift(...batch);
+        throw error;
+      }
+      this.deps.store.event('async-slow-mind-deferred', { error: redact(String(error)).slice(0, 200) });
     }
   }
 

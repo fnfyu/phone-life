@@ -13,6 +13,7 @@ export interface ModelPort {
   resolve(selection: Selection): unknown;
   catalog(): unknown;
   visionReady?(selection: Selection | null): boolean | Promise<boolean>;
+  audioReady?(selection: Selection | null): boolean | Promise<boolean>;
 }
 export interface DevicePort {
   startVideo?(
@@ -32,6 +33,19 @@ export interface DevicePort {
     point: { x: number; y: number },
     signal?: AbortSignal,
   ): Promise<TapPreviewImage>;
+  cropRegion?(
+    o: Observation,
+    region: 'auto' | [number, number, number, number],
+    signal?: AbortSignal,
+  ): Promise<{
+    png: string;
+    cropPx: [number, number, number, number];
+    cropNormalized: [number, number, number, number];
+    originalSize: [number, number];
+    cropSize: [number, number];
+    observationId: string;
+    package: string;
+  }>;
   stopFrames?(): Promise<void>;
   restoreAccessibility?(signal?: AbortSignal): Promise<any>;
   perceptionStatus?(signal?: AbortSignal): Promise<any>;

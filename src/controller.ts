@@ -438,6 +438,30 @@ export class Controller {
       signal,
     );
   }
+  cropRegion(
+    o: Observation,
+    region: 'auto' | [number, number, number, number],
+    signal?: AbortSignal,
+  ) {
+    return this.call<{
+      png: string;
+      cropPx: [number, number, number, number];
+      cropNormalized: [number, number, number, number];
+      originalSize: [number, number];
+      cropSize: [number, number];
+      observationId: string;
+      package: string;
+    }>(
+      'crop-region',
+      {
+        serial: o.serial,
+        observationId: o.screen!.observationId,
+        screenshotId: o.screen!.image!.id,
+        region,
+      },
+      signal,
+    );
+  }
   captureVideo(
     duration: number,
     sensitivePackages: string[],

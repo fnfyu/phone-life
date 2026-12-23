@@ -7,9 +7,10 @@ export interface TimedFrame {
   at: string;
   screenshot: string;
   sampleCount?: number;
+  audioCaption?: string;
 }
 export interface CapturedVideo {
-  source: 'adb-screenrecord-h264';
+  source: 'adb-screenrecord-h264' | 'screen-timeline-slice' | 'adb-hw-timeline';
   package: string;
   startedAt: string;
   endedAt: string;
@@ -239,7 +240,9 @@ export class MediaJournal {
         ? `连续采集后的关键帧；已呈现${session.presentedPages ?? 0}/${session.pageSampleCounts?.length ?? 0}页，丢弃${session.capture?.droppedFrames ?? 0}个变化帧；原视频呈现时间不可得，时间标签为解码接收时间。`
         : '仅依据离散帧和可见文字。') +
       (session.audio === 'internal-sample'
-        ? '仅有单次内部音轨样本，自动转写可能有误。'
+        ? session.audioEvidence?.mode === 'continuous-hearing'
+          ? '已对齐连续内部音轨自动转写（含情绪/声音事件线索），自动转写可能有误。'
+          : '仅有单次内部音轨样本，自动转写可能有误。'
         : '未采集音轨或未获得有效音轨信号。') +
       (typeof uncertainty === 'string' ? redact(uncertainty).slice(0, 800) : '其余内容未知。');
     session.reflectionAt = new Date().toISOString();

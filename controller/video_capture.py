@@ -28,20 +28,48 @@ def decode_chunks(chunks):
 
 
 class Keyframes:
-    def __init__(self, limit):
+    def __init__(self, limit, min_interval_ms=0):
         self.limit = limit
+        self.min_interval_ms = min_interval_ms
         self.samples = []
         self.thumbnails = []
+        self.diffs = []  # cached visual diff between thumbnails[i] and thumbnails[i+1]
         self.previous = None
         self.decoded = self.duplicates = self.dropped = self.bytes = 0
         self.last_time = None
+        self.last_kept_time = None
         self.max_gap = 0
 
+    @staticmethod
+    def _thumb_diff(a, b):
+        histogram = ImageChops.difference(a, b).histogram()
+        return sum(value * count for value, count in enumerate(histogram)) / 16384
+
     def add(self, image, offset_ms, at):
+        if (
+            self.min_interval_ms > 0
+            and self.decoded >= 24
+            and self.last_kept_time is not None
+            and offset_ms - self.last_kept_time < self.min_interval_ms
+        ):
+            self.decoded += 1
+            self.dropped += 1
+            self.last_time = offset_ms
+            return
         small = image.convert('L').resize((128, 128), Image.Resampling.BILINEAR)
         self._add(lambda: image, small, offset_ms, at)
 
     def add_frame(self, frame, offset_ms, at):
+        if (
+            self.min_interval_ms > 0
+            and self.decoded >= 24
+            and self.last_kept_time is not None
+            and offset_ms - self.last_kept_time < self.min_interval_ms
+        ):
+            self.decoded += 1
+            self.dropped += 1
+            self.last_time = offset_ms
+            return
         small = frame.reformat(width=128, height=128, format='gray').to_image().convert('L')
         self._add(frame.to_image, small, offset_ms, at)
 
@@ -54,32 +82,53 @@ class Keyframes:
             self.duplicates += 1
             return
         self.previous = small
-        output = io.BytesIO()
-        image_factory().save(output, format='PNG', compress_level=3)
-        png = output.getvalue()
-        if len(png) > 32*1024*1024:
+        self.last_kept_time = offset_ms
+        image = image_factory()
+        if image.mode != 'RGB':
+            image = image.convert('RGB')
+        raw_bytes = image.width * image.height * 3
+        if raw_bytes > 32*1024*1024:
+            image.close()
             self.dropped += 1
             return
-        self.bytes += len(png)
-        self.samples.append({'png': png, 'at': at, 'offsetMs': round(offset_ms, 3), 'index': self.decoded-1})
+        self.bytes += raw_bytes
+        self.samples.append({'img': image, 'bytes': raw_bytes, 'at': at, 'offsetMs': round(offset_ms, 3), 'index': self.decoded-1})
+        if self.thumbnails:
+            self.diffs.append(self._thumb_diff(self.thumbnails[-1], small))
         self.thumbnails.append(small)
         # Retain the opening and newest scene. Compact the least informative
         # interior sample, balancing visual novelty and decoded-frame spacing.
         # A full budget must not turn into an opening-only recording.
-        while len(self.samples) > self.limit or self.bytes > 32*1024*1024:
-            def importance(index):
-                gaps = [self.samples[index]['index']-self.samples[index-1]['index'], self.samples[index+1]['index']-self.samples[index]['index']]
-                changes = []
-                for neighbor in (index-1, index+1):
-                    histogram = ImageChops.difference(self.thumbnails[index], self.thumbnails[neighbor]).histogram()
-                    changes.append(sum(value*count for value, count in enumerate(histogram))/16384)
-                return gaps[0]*gaps[1]*(1+min(changes)/255)
-            index = min(range(1, len(self.samples)-1), key=importance) if len(self.samples)>2 else 0
-            self.bytes -= len(self.samples.pop(index)['png'])
+        while len(self.samples) > self.limit or self.bytes > 192*1024*1024:
+            if len(self.samples) > 2:
+                best_idx = 1
+                best_score = float('inf')
+                for idx in range(1, len(self.samples) - 1):
+                    g0 = self.samples[idx]['index'] - self.samples[idx - 1]['index']
+                    g1 = self.samples[idx + 1]['index'] - self.samples[idx]['index']
+                    score = g0 * g1 * (1.0 + min(self.diffs[idx - 1], self.diffs[idx]) / 255.0)
+                    if score < best_score:
+                        best_score = score
+                        best_idx = idx
+                index = best_idx
+            else:
+                index = 0
+            removed = self.samples.pop(index)
+            self.bytes -= removed['bytes']
+            removed['img'].close()
             self.thumbnails.pop(index).close()
+            if len(self.samples) < 2:
+                self.diffs.clear()
+            elif index == 0:
+                self.diffs.pop(0)
+            elif index == len(self.samples):
+                self.diffs.pop()
+            else:
+                self.diffs[index - 1] = self._thumb_diff(self.thumbnails[index - 1], self.thumbnails[index])
+                self.diffs.pop(index)
             self.dropped += 1
 
-    def storyboards(self):
+    def storyboards(self, compress_level=1):
         pages = []
         font = ImageFont.load_default(size=22)
         start = 0
@@ -87,7 +136,7 @@ class Keyframes:
             count = min(4, len(self.samples)-start)
             while True:
                 group = self.samples[start:start+count]
-                images = [Image.open(io.BytesIO(s['png'])).convert('RGB') for s in group]
+                images = [s['img'] for s in group]
                 width, height = max(i.width for i in images), max(i.height for i in images)
                 cols = min(2, len(images))
                 page = Image.new('RGB', (width*cols, (height+36)*math.ceil(len(images)/cols)), 'white')
@@ -98,10 +147,8 @@ class Keyframes:
                     draw.text((x+8, y+5), '#%02d  ~%.3fs (decoded)' % (start+index+1, sample['offsetMs']/1000), font=font, fill='white')
                     page.paste(image, (x, y+36))
                 output = io.BytesIO()
-                page.save(output, format='PNG', compress_level=3)
+                page.save(output, format='PNG', compress_level=compress_level)
                 fits = len(output.getvalue()) <= 12*1024*1024 and page.width*page.height <= 40000000
-                for image in images:
-                    image.close()
                 page.close()
                 if fits:
                     break
@@ -117,13 +164,14 @@ class Keyframes:
 def _capture_from_timeline(controller, serial, stream, package, params, duration, maximum):
     from android_controller import ControllerError
     lookback_ms = params.get('lookbackMs')
+    frame_cap = min(maximum, 20)
     now_mono = time.monotonic()
     wall = time.time()
     if isinstance(lookback_ms, int) and 500 <= lookback_ms <= 30000:
         since_mono = now_mono - (lookback_ms / 1000.0)
-        sliced = stream.slice(since_mono, now_mono, max_frames=maximum)
+        sliced = stream.slice(since_mono, now_mono, max_frames=frame_cap)
         if sliced:
-            selected = Keyframes(maximum)
+            selected = Keyframes(frame_cap)
             first_mono = sliced[0][1]
             for png, mono, iso, _sha in sliced:
                 with Image.open(io.BytesIO(png)) as img:
@@ -140,29 +188,38 @@ def _capture_from_timeline(controller, serial, stream, package, params, duration
                     'droppedFrames': selected.dropped,
                     'encodedBytes': sum(len(s[0]) for s in sliced),
                     'maxDecodeGapMs': round(selected.max_gap, 3),
-                    'frames': selected.storyboards(),
-                    'samples': [{k: v for k, v in s.items() if k != 'png'} | {'text': ''} for s in selected.samples],
+                    'frames': selected.storyboards(compress_level=1),
+                    'samples': [{k: v for k, v in s.items() if k not in {'img', 'bytes'}} | {'text': ''} for s in selected.samples],
                 }
     # Live continuous-timeline forward window without tearing down the hardware stream.
     started_mono = now_mono
     print(json.dumps({'event': 'video-ready', 'serial': serial, 'traceId': params.get('traceId'), 'basis': 'live-hardware-timeline'}), flush=True)
     deadline = started_mono + (duration / 1000.0)
-    while time.monotonic() < deadline:
-        if stream.stopped:
-            return None
-        time.sleep(min(0.4, max(0.05, deadline - time.monotonic())))
-        controller.require_unlocked(serial)
-        if controller.foreground(serial) != package:
-            raise ControllerError('VIDEO_FOREGROUND_CHANGED', 'Foreground changed during video capture; discarded')
+    next_check = started_mono + 1.2
+    while True:
+        now_loop = time.monotonic()
+        if now_loop >= deadline or stream.stopped:
+            break
+        sleep_s = min(0.3, deadline - now_loop)
+        if sleep_s > 0:
+            time.sleep(sleep_s)
+        now_after = time.monotonic()
+        if now_after >= next_check and now_after < deadline:
+            next_check = now_after + 1.2
+            controller.require_unlocked(serial)
+            if controller.foreground(serial) != package:
+                raise ControllerError('VIDEO_FOREGROUND_CHANGED', 'Foreground changed during video capture; discarded')
+    if stream.stopped:
+        return None
     ended_mono = time.monotonic()
     ended_wall = time.time()
-    sliced = stream.slice(started_mono, ended_mono, max_frames=maximum)
+    sliced = stream.slice(started_mono, ended_mono, max_frames=frame_cap)
     if not sliced and stream.latest is not None:
         png, mono, iso = stream.latest
         sliced = [(png, mono, iso, '')]
     if not sliced:
         return None
-    selected = Keyframes(maximum)
+    selected = Keyframes(frame_cap)
     for png, mono, iso, _sha in sliced:
         with Image.open(io.BytesIO(png)) as img:
             selected.add(img.convert('RGB'), max(0.0, (mono - started_mono) * 1000.0), iso)
@@ -179,8 +236,8 @@ def _capture_from_timeline(controller, serial, stream, package, params, duration
         'droppedFrames': selected.dropped,
         'encodedBytes': sum(len(s[0]) for s in sliced),
         'maxDecodeGapMs': round(selected.max_gap, 3),
-        'frames': selected.storyboards(),
-        'samples': [{k: v for k, v in s.items() if k != 'png'} | {'text': ''} for s in selected.samples],
+        'frames': selected.storyboards(compress_level=1),
+        'samples': [{k: v for k, v in s.items() if k not in {'img', 'bytes'}} | {'text': ''} for s in selected.samples],
     }
 
 
@@ -238,7 +295,7 @@ def capture(controller, serial, params):
             process.kill()
 
     def monitor():
-        while not stopped.wait(.5):
+        while not stopped.wait(1.5):
             try:
                 controller.require_unlocked(serial)
                 if controller.foreground(serial) != package:
@@ -252,7 +309,7 @@ def capture(controller, serial, params):
     timer = threading.Timer(duration/1000+4, stop)
     timer.daemon = True
     timer.start()
-    selected, encoded_bytes = Keyframes(maximum), 0
+    selected, encoded_bytes = Keyframes(maximum, min_interval_ms=160), 0
     pending = queue.SimpleQueue()
     read_errors = []
     recording_ended = None
@@ -325,8 +382,8 @@ def capture(controller, serial, params):
         return {'source': 'adb-screenrecord-h264', 'package': package, 'startedAt': dt.datetime.fromtimestamp(wall, dt.timezone.utc).isoformat(),
                 'endedAt': dt.datetime.fromtimestamp(ended, dt.timezone.utc).isoformat(), 'timeBasis': 'host-decoded-frame-arrival; phone presentation timestamps unavailable',
                 'decodedFrames': selected.decoded, 'duplicateFrames': selected.duplicates, 'droppedFrames': selected.dropped, 'encodedBytes': encoded_bytes,
-                'maxDecodeGapMs': round(selected.max_gap, 3), 'frames': selected.storyboards(),
-                'samples': [{k: v for k, v in s.items() if k != 'png'} | {'text': ''} for s in selected.samples]}
+                'maxDecodeGapMs': round(selected.max_gap, 3), 'frames': selected.storyboards(compress_level=1),
+                'samples': [{k: v for k, v in s.items() if k not in {'img', 'bytes'}} | {'text': ''} for s in selected.samples]}
     finally:
         stopped.set()
         timer.cancel()

@@ -176,18 +176,51 @@ export const humanActionText = (action: any): string => {
       const label = clipText(action.target?.text || action.target?.description, 28);
       return label ? `长按「${label}」` : '长按屏幕';
     }
+    case 'double_tap':
+      return '双击屏幕';
     case 'compose_text':
     case 'text': {
       const text = clipText(action.text, 48);
       return text ? `输入文字：「${text}」` : '输入文字';
     }
+    case 'clear_text':
+      return '清空输入框';
+    case 'replace_text': {
+      const text = clipText(action.text, 48);
+      return text ? `替换输入：「${text}」` : '替换输入文字';
+    }
+    case 'tap_and_type': {
+      const text = clipText(action.text, 48);
+      return text ? `点框并输入：「${text}」` : '点框输入文字';
+    }
+    case 'hide_keyboard':
+      return '收起软键盘';
+    case 'relaunch':
+      return `冷重启「${humanAppName(action.package) || '当前应用'}」`;
+    case 'scroll_until_text': {
+      const q = clipText(action.query, 28);
+      return q ? `翻找「${q}」` : '滚动查找文字';
+    }
+    case 'pinch_zoom':
+      return action.scale >= 1 ? '双指放大画面' : '双指缩小画面';
+    case 'drag_slider':
+      return '拖动滑块';
+    case 'zoom_region':
+      return '高清放大局部';
     case 'send_chat': {
       const text = clipText(action.expectedText || action.text, 48);
       return text ? `发送聊天消息：「${text}」` : '发送聊天消息';
     }
     case 'swipe':
-    case 'scroll':
-      return '滑动浏览页面';
+    case 'scroll': {
+      const dirs: Record<string, string> = {
+        down: '向下滚动页面',
+        up: '向上滚动页面',
+        left: '向左翻页',
+        right: '向右翻页',
+      };
+      return (action.kind === 'scroll' && dirs[action.direction]) || '滑动浏览页面';
+    }
     case 'key': {
       const keys: Record<string, string> = {
         back: '返回上一页',

@@ -2,10 +2,13 @@
 
 0.8.0 起 Phone Life 是独立应用（见 [README](README.md)）。以下为 0.8.0 之前作为 DeepSeek Harness（DSH）主机插件时期的记录，其中涉及 DSH 宿主、插件安装、捆绑 Python 与宿主模型的说明仅适用于旧版。
 
-## 0.8.0 独立应用
+## 0.8.0 独立应用与桌面伴侣演进
 
-- 本地 Node.js 服务 + 浏览器 GUI，不再需要 DeepSeek Harness、Cordis、宿主插件管理器或宿主模型服务；手机控制、持续生活、记忆、日记、素材和 Android 桥接沿用原实现。
-- 模型连接改为本机配置的 Chat Completions 兼容服务或 ChatGPT 订阅（本机 Codex）；默认数据目录 `~/.phone-life`，旧版数据格式兼容。
+- **独立架构与 Electron 桌面端**：从 DeepSeek Harness（DSH）插件迁移为独立本地 Node.js 服务 + Electron 桌面端 / 浏览器 GUI，完全移除 DSH、Cordis、宿主插件管理器与宿主模型依赖；默认数据目录 `~/.phone-life`（`PHONE_LIFE_HOME`），兼容旧版数据格式。新增系统托盘、悬浮伴侣挂件（`/pet`）、桌面文字/全双工语音直聊、双屏共处截屏、Windows WASAPI 系统音频回环共听、`stop.cmd` 优雅停止与 5 套外观主题 / `Ctrl+K` 命令面板。
+- **管理界面与设置重组**：主导航精简为 6 个页面（概览、日记、时间线、长期记忆、记忆星图、设置），设置页重整为 4 组（伙伴设定、设备连接、模型与配额、权限与社交）；新增小纸条信箱、好奇心种子、剪贴手账/每日明信片、外部世界感知源（天气/RSS/GitHub）与体感遥测面板（旧版认知检查、MCP 授权、屏幕诊断与素材面板保留后端 RPC 与源码，当前未挂载到主导航）。
+- **模型接入扩展**：支持自定义 Chat Completions 连接（含代理与快捷预设）、ChatGPT 订阅（本机 Codex）、Antigravity / Gemini 订阅（本机 `agy` CLI）、API 订阅（含本机 Get It For Free 网关，密钥存于 `api-subscription-key.json`）与独立视觉端点。注：开启 `freeRoam`（自由生活模式）现跳过本地每日请求/Token/费用上限，仍保留上游额度耗尽时的自动暂停。
+- **认知记忆、演进引擎与本地 MCP**：在 E5 语义认知记忆基础上，新增三阶段只读记忆查证员（`MemoryAgent` / `recall` 动作）、Cytoscape 记忆星图、L1 核心记忆块、双时间线事实、活体技能、夜间做梦与反事实复盘、视觉记忆相册、App 界面状态图、世界模型惊奇度校准、长期评测、自我演化与代码自迭代流水线，以及独立本地记忆 MCP 服务（`lib/memory-mcp.js` + `/memory-api/*`）。
+- **Android 0.9.0 桥接与媒体/声音能力**：手机端组件升级至 `0.9.0`（`versionCode 9`），新增本地 Unix Socket 观察长连接（`UiLocalSocketServer`）、硬件 H.264 屏幕流（`ScreenStreamDaemon`）、连续内部音轨租约（`ContinuousHearingSession`）、真实应用名查询（`AppCatalog`）、双指缩放/滑块拖动与语音条播放；本机 ASR 运行时优先 `sensevoice-small` 并回退 `faster-whisper-small`；新增云端角色说话（百炼 CosyVoice / MiniMax）与唱歌/本地翻唱（Seed-VC + HDemucs / kie.ai Suno / MiniMax Music）及点击落点预览复看。
 - 原 Harness 入口和专用测试归档于 `integrations/deepseek-harness/`。
 
 ## 统一屏幕感知与可信执行（0.7.0）

@@ -207,14 +207,12 @@ export function reanchorPreparedTap(
         normalizeTapText(node.resourceId) === normalizeTapText(origin.resourceId) &&
         normalizeTapText(node.className) === normalizeTapText(origin.className) &&
         normalizeTapText(node.text) === normalizeTapText(origin.text) &&
-        normalizeTapText(node.description) === normalizeTapText(origin.description) &&
-        (!origin.nodeRef || node.nodeRef === origin.nodeRef),
+        normalizeTapText(node.description) === normalizeTapText(origin.description),
     );
     if (candidates.length === 0) return { tap, matched: false, reason: 'native-target-missing' };
     if (candidates.length > 1) return { tap, matched: false, reason: 'native-target-ambiguous' };
     const identity = [
       origin.resourceId,
-      origin.nodeRef,
       origin.text,
       origin.description,
       origin.className,
@@ -618,7 +616,43 @@ export async function prepareRuntimeScreenAction(
     return imageRegionToDevice(s.image, s.geometry, undefined, imagePoint, freeRoam).pointPx;
   };
   if (
-    (action.kind === 'compose_text' || action.kind === 'send_chat') &&
+    (action.kind === 'pinch_zoom' || action.kind === 'tap_and_type' || action.kind === 'double_tap') &&
+    action.x !== undefined &&
+    action.y !== undefined &&
+    action.coordinateSpace &&
+    action.coordinateSpace !== 'device-px'
+  ) {
+    const converted = convertPoint({ x: action.x, y: action.y }, action.coordinateSpace);
+    if (!converted) return { action: undefined, observation: o, resolution: undefined, tapOrigin: undefined };
+    const { coordinateSpace: _dropped, ...rest } = action;
+    return {
+      action: { ...rest, x: converted.x, y: converted.y } as Action,
+      observation: o,
+      resolution: undefined,
+      tapOrigin: undefined,
+    };
+  }
+  if (
+    action.kind === 'drag_slider' &&
+    action.coordinateSpace &&
+    action.coordinateSpace !== 'device-px'
+  ) {
+    const from = convertPoint({ x: action.fromX, y: action.fromY }, action.coordinateSpace);
+    const to = convertPoint({ x: action.toX, y: action.toY }, action.coordinateSpace);
+    if (!from || !to) return { action: undefined, observation: o, resolution: undefined, tapOrigin: undefined };
+    const { coordinateSpace: _dropped, ...rest } = action;
+    return {
+      action: { ...rest, fromX: from.x, fromY: from.y, toX: to.x, toY: to.y } as Action,
+      observation: o,
+      resolution: undefined,
+      tapOrigin: undefined,
+    };
+  }
+  if (
+    (action.kind === 'compose_text' ||
+      action.kind === 'send_chat' ||
+      action.kind === 'clear_text' ||
+      action.kind === 'replace_text') &&
     action.focus &&
     action.coordinateSpace &&
     action.coordinateSpace !== 'device-px'

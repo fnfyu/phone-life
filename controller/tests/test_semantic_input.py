@@ -204,4 +204,25 @@ class SemanticSendTests(unittest.TestCase):
         c3.execute.side_effect=sent_center
         r3=self.call(c3,'semantic-send',expectedPackage=PKG,expectedText=long_text,expectedConversationTitle='alice')
         self.assertFalse(r3['execution']['verified'])
+
+    def test_free_roam_portal_rejected_falls_back_to_accessibility_set_text_but_uncertain_never_does(self):
+        c=Fixture()
+        c.current=frame([node('ui-19',text='',editable=True,focused=False)])
+        c._portal_input.side_effect=ControllerError('PORTAL_INPUT_FAILED','Portal rejected input')
+        def acc_input(serial, text, target):
+            c.current=frame([node('ui-19',text=text,editable=True,focused=True)])
+            return True
+        c._accessibility_input=unittest.mock.MagicMock(side_effect=acc_input)
+        r=self.call(c,'semantic-input',text='故乡的原风景',nodeId='ui-19',freeRoam=True)
+        self.assertEqual(r['status'],'text-visible')
+        self.assertTrue(r['execution']['inputAcknowledged'])
+        self.assertEqual(r['execution']['inputTransport'],'android-accessibility-set-text')
+        c._accessibility_input.assert_called_once()
+
+        c2=Fixture()
+        c2._portal_input.side_effect=ControllerError('PORTAL_INPUT_UNCERTAIN','timeout')
+        c2._accessibility_input=unittest.mock.MagicMock(return_value=True)
+        r2=self.call(c2,'semantic-input',text='故乡的原风景',nodeId='ui-0',freeRoam=True)
+        self.assertEqual(r2['status'],'input-outcome-unverified')
+        c2._accessibility_input.assert_not_called()
 if __name__=='__main__':unittest.main()

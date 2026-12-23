@@ -75,8 +75,9 @@ $null = $voice.Speak('PHRASE')
         result = results[1]
         self.assertTrue(result['ok'], result)
         text = ''.join(segment['text'] for segment in result['segments'])
-        for anchor in ('下午', '三点', '图书馆', '麦克风'):
+        for anchor in ('下午', '图书馆', '麦克风'):
             self.assertIn(anchor, text)
+        self.assertTrue('三点' in text or '3点' in text, text)
         self.assertFalse(results[0]['loaded'])
         self.assertTrue(results[2]['loaded'])
         self.assertTrue(all(segment['startMs'] >= 10000 for segment in result['segments']))

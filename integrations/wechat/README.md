@@ -1,4 +1,6 @@
-# Phone Life 严格微信 companion（显式替换包）
+# Phone Life 严格微信 companion（面向 DSH 宿主的遗留替换包）
+
+> **现行架构说明**：自 `0.8.0` 起，独立版 Phone Life 已完全移除 DSH / Cordis 依赖，**不再通过 `wechatStrictRecipients` 或宿主 `send_wechat` 发送微信消息**（独立版直接通过手机微信 App 界面交互，且启动时主动清除旧版 `notificationAuthorized` / `notificationRecipient` 字段）。本目录作为面向 DSH 宿主的独立严格替换包保留，其离线测试仍可通过 `pnpm test:wechat` 运行。
 
 ## 已核实事实 / 可行性
 
@@ -33,7 +35,7 @@
 
 - `vendor/dsh-wechat-0.9.6/` 是未经修改的完整已发布 dist 源码 + MIT LICENSE + 上游文档/package/bundle；SHA256.json 对每个 dist 文件记录哈希。
 - `companion/` 是修改后的可分发包，入口 `dist/index.js`，包名 `dsh-wechat`、版本 `0.9.6-phone-life.1`。
-- `build-companion.py` 可从明确的已审计本机安装路径复制发布源码再应用精确补丁，仅在此目录输出。它不安装插件、不读取用户数据、不执行真实网络。
+- `build-companion.py` 可从环境变量 `DSH_WECHAT_UPSTREAM`（默认回退本机 `~/.dsh/profiles/desktop/node_modules/dsh-wechat`）复制已审计的发布源码再应用精确补丁，仅在此目录输出（无本机 DSH 环境时需显式设置 `DSH_WECHAT_UPSTREAM`）。它不安装插件、不读取用户数据、不执行真实网络。
 - `strict-recipient.js` 是新增严格模块，构建复制到 companion。
 - `tests/strict.test.mjs` 运行真正 bridge 方法和 HTTP pipeline，但 `fetch` 永远替换为离线假响应，不构造 bridge、不触发登录/monitor，不打开真实用户 state/token。
 
@@ -41,10 +43,10 @@
 
 额外安装依赖准确为 **@deepseek-ai/cordis ~4.0.4**（peerDependencies；开发同版本 devDependency）。上游 host 运行时原先零 npm 依赖，本补丁为公开 Service 增加这一项。React require 是上游预构建 Web 客户端的宿主注入外部依赖，不额外安装 React。二维码库已在 vendor 内，Node >=20，DSH >=0.1.5-rc.1；不需要 TypeScript/Vitest/qrcode-generator 构建此发布 JS 补丁。测试仅 Node built-in。
 
-## 用户明确批准后的安装替换（本次未执行）
+## 用户明确批准后的安装替换（目录中已生成 `.tgz` 产物，宿主机安装需用户手动执行）
 
 1. 停止当前 profile 的 DSH；手动备份用户拥有的插件配置/数据（本次代理不读取）。确认愿意替换现有 `dsh-wechat`，不是并行添加第二插件。
-2. 在 `companion` 运行 `npm pack --ignore-scripts`，生成 `dsh-wechat-0.9.6-phone-life.1.tgz`；检查 tarball 包含 dist、resources、README、LICENSE、cordis.patch.yml。将包归档交付用户。
+2. 目录中已包含构建好的 `dsh-wechat-0.9.6-phone-life.1.tgz`；如需重新打包，可在 `companion` 运行 `npm pack --ignore-scripts` 并检查 tarball 包含 `dist`、`resources`、`README`、`LICENSE`、`cordis.patch.yml`。
 3. 用户用已安装 DSH CLI 的合法插件管理命令在目标 profile 安装该本地 tarball：`dsh plugin --profile desktop add <absolute-path-to-tgz>`。Desktop 必须使用安装目录的 `resources/runtime/cli/bin/dsh.cmd`；普通 npm/npx CLI 不允许管理保留的 desktop profile，不能作为替代。非 Desktop 自建 profile 才使用对应 CLI。保证只存在一个 dsh-wechat bundle。
 4. 若目标 DSH 插件 CLI不接受本地 tarball，**停止，不直接改 node_modules**；由用户在 profile 目录通过受支持 pnpm 本地包依赖替换，并按 DSH 文档确认 bundle 注册。不要偷偷修改宿主。
 5. 重启现有 DSH，刷新同一 GUI，检查公共 capability metadata 和工具 schema；用真实微信 `/session switch` 绑定专用 session。

@@ -7,6 +7,7 @@ import {
   Menu,
   nativeImage,
   screen,
+  session,
   shell,
   Tray,
 } from 'electron';
@@ -890,6 +891,26 @@ if (!gotLock) {
 
   app.whenReady().then(async () => {
     desktopPrefs = loadDesktopPrefs();
+    // Enable native Windows WASAPI system-audio loopback when user explicitly starts desktop co-listening.
+    session.defaultSession.setDisplayMediaRequestHandler(
+      async (request, callback) => {
+        try {
+          const sources = await desktopCapturer.getSources({ types: ['screen'] });
+          const primary = sources[0];
+          if (!primary) {
+            callback({});
+            return;
+          }
+          callback({
+            video: primary,
+            ...(request.audioRequested ? { audio: 'loopback' } : {}),
+          });
+        } catch {
+          callback({});
+        }
+      },
+      { useSystemPicker: false },
+    );
     try {
       const url = await ensureBackend();
       setupTray();
