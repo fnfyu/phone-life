@@ -1,8 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Award,
-  BookOpen,
-  Clock,
   Eye,
   Globe,
   Headphones,
@@ -23,13 +20,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import type {
-  BiTemporalFact,
-  CoreMemoryBlock,
-  DreamRecord,
-  EvalRunRecord,
-  LivingSkill,
-} from './agi-cognition.js';
+import type { DreamRecord, LivingSkill } from './agi-cognition.js';
 import type { ProactiveShareItem } from './proactive-share.js';
 import type { UiStateGraphSummary } from './ui-state-graph.js';
 import type { VisualMemoryEntry } from './visual-memory.js';
@@ -63,6 +54,60 @@ const STUDIO_SHARE_LABEL: Record<ProactiveShareItem['kind'], string> = {
   'owner-contact': '有事找你',
 };
 
+const AUTO_COPRESENCE_KEY = 'phone-life:auto-copresence';
+const SPEAK_REPLY_KEY = 'phone-life:speak-reply';
+const AUTO_COPRESENCE_INTERVAL_MS = 15 * 60_000;
+
+let autoCoPresenceTimer: ReturnType<typeof setInterval> | null = null;
+let autoCoPresenceInFlight = false;
+let autoCoPresenceRpc: RpcFn | null = null;
+let autoCoPresenceSpeak = true;
+let autoCoPresenceOnAfter: (() => void) | null = null;
+
+function readBoolPref(key: string, fallback: boolean): boolean {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw === '1') return true;
+    if (raw === '0') return false;
+  } catch {}
+  return fallback;
+}
+
+function writeBoolPref(key: string, value: boolean) {
+  try {
+    window.localStorage.setItem(key, value ? '1' : '0');
+  } catch {}
+}
+
+function syncAutoCoPresenceTimer(enabled: boolean) {
+  const desktop = typeof window !== 'undefined' ? (window as any).phoneLifeDesktop : null;
+  if (!enabled || !desktop?.captureDesktopScreen) {
+    if (autoCoPresenceTimer) {
+      clearInterval(autoCoPresenceTimer);
+      autoCoPresenceTimer = null;
+    }
+    return;
+  }
+  if (autoCoPresenceTimer) return;
+  autoCoPresenceTimer = setInterval(async () => {
+    if (autoCoPresenceInFlight || !autoCoPresenceRpc) return;
+    autoCoPresenceInFlight = true;
+    try {
+      const cap = await desktop.captureDesktopScreen();
+      const res = await autoCoPresenceRpc('desktop-copresence', {
+        screenshotBase64: cap.screenshotBase64,
+        windowHint: cap.name,
+      });
+      if (autoCoPresenceSpeak && res?.comment) speakWithEmotion(res.comment, res.prosody);
+      autoCoPresenceOnAfter?.();
+    } catch {
+      // Quietly skip transient desktop-capture errors; next 15m tick retries automatically.
+    } finally {
+      autoCoPresenceInFlight = false;
+    }
+  }, AUTO_COPRESENCE_INTERVAL_MS);
+}
+
 function speakWithEmotion(text: string, prosody?: { rate?: number; pitch?: number }) {
   speakDesktopReply(text, prosody);
 }
@@ -88,8 +133,10 @@ export function DesktopPresenceAndFeeds({
   const [desktopVoiceReady, setDesktopVoiceReady] = useState<boolean>(true);
   const [coListening, setCoListening] = useState(false);
   const [coListenSnippet, setCoListenSnippet] = useState<DesktopCoListenUpdate | null>(null);
-  const [speakReply, setSpeakReply] = useState(true);
-  const [autoCoPresence, setAutoCoPresence] = useState(false);
+  const [speakReply, setSpeakReply] = useState(() => readBoolPref(SPEAK_REPLY_KEY, true));
+  const [autoCoPresence, setAutoCoPresence] = useState(() =>
+    readBoolPref(AUTO_COPRESENCE_KEY, false),
+  );
   const [petOpen, setPetOpen] = useState(false);
   const [notice, setNotice] = useState('');
 
@@ -335,12 +382,15 @@ export function DesktopPresenceAndFeeds({
   }, [sending, desktop, rpc, speakReply, loadData]);
 
   useEffect(() => {
-    if (!autoCoPresence || !desktop?.captureDesktopScreen) return;
-    const timer = setInterval(() => {
-      void triggerCoPresence();
-    }, 15 * 60_000);
-    return () => clearInterval(timer);
-  }, [autoCoPresence, desktop, triggerCoPresence]);
+    autoCoPresenceRpc = rpc;
+    autoCoPresenceSpeak = speakReply;
+    autoCoPresenceOnAfter = () => void loadData();
+    syncAutoCoPresenceTimer(autoCoPresence);
+    return () => {
+      // Only detach UI refresh callback on tab unmount; keep the 15-min timer running across tab switches!
+      autoCoPresenceOnAfter = null;
+    };
+  }, [autoCoPresence, rpc, speakReply, loadData]);
 
   const handleTogglePet = async () => {
     if (desktop?.togglePetOverlay) {
@@ -399,8 +449,10 @@ export function DesktopPresenceAndFeeds({
               title={speakReply ? '关闭语音播报' : '开启语音播报'}
               onClick={() =>
                 setSpeakReply((v) => {
+                  const next = !v;
+                  writeBoolPref(SPEAK_REPLY_KEY, next);
                   if (v) stopDesktopSpeech();
-                  return !v;
+                  return next;
                 })
               }
             >
@@ -432,7 +484,12 @@ export function DesktopPresenceAndFeeds({
               <input
                 type="checkbox"
                 checked={autoCoPresence}
-                onChange={(e) => setAutoCoPresence(e.target.checked)}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  writeBoolPref(AUTO_COPRESENCE_KEY, next);
+                  setAutoCoPresence(next);
+                  syncAutoCoPresenceTimer(next);
+                }}
               />
               每 15 分钟安静瞄一眼陪我
             </label>
@@ -692,122 +749,33 @@ export function DesktopPresenceAndFeeds({
   );
 }
 
-/** 记忆星图页下方：4 大 AGI 演进工作台（L1 核心记忆块 / 活体技能包 / 双时间事实图谱 / 梦境复盘与个人评测） */
+/** 记忆星图页下方：认知与技能演进工作台（活体技能包 / 视觉记忆相册 / App 界面地图 / 夜间做梦复盘） */
 export function AgiEvolutionStudio({ rpc }: { rpc: RpcFn }) {
-  const [subTab, setSubTab] = useState<'core' | 'skills' | 'facts' | 'visual' | 'ui-graph' | 'dream-eval'>('core');
-  const [blocks, setBlocks] = useState<CoreMemoryBlock[]>([]);
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [subTab, setSubTab] = useState<'skills' | 'visual' | 'ui-graph' | 'dream'>('skills');
   const [skills, setSkills] = useState<LivingSkill[]>([]);
-  const [facts, setFacts] = useState<BiTemporalFact[]>([]);
-  const [showHistorical, setShowHistorical] = useState(false);
   const [visuals, setVisuals] = useState<VisualMemoryEntry[]>([]);
   const [visualQuery, setVisualQuery] = useState('');
   const [uiGraph, setUiGraph] = useState<UiStateGraphSummary | null>(null);
   const [dreams, setDreams] = useState<DreamRecord[]>([]);
-  const [evalRuns, setEvalRuns] = useState<EvalRunRecord[]>([]);
-  const [working, setWorking] = useState(false);
-  const [msg, setMsg] = useState('');
-
-  // 新建事实表单
-  const [factSubj, setFactSubj] = useState('');
-  const [factPred, setFactPred] = useState('');
-  const [factObj, setFactObj] = useState('');
 
   const loadAll = useCallback(async () => {
     try {
-      const [b, s, f, v, g, d, e] = await Promise.all([
-        rpc('core-memory-list'),
+      const [s, v, g, d] = await Promise.all([
         rpc('agi-skills'),
-        rpc('agi-facts', { includeHistorical: showHistorical }),
         rpc('visual-memories', { limit: 24, ...(visualQuery.trim() ? { query: visualQuery.trim() } : {}) }).catch(() => []),
         rpc('ui-state-graph', { limit: 10 }).catch(() => null),
         rpc('dreams-list'),
-        rpc('eval-runs'),
       ]);
-      if (Array.isArray(b)) {
-        setBlocks(b);
-        setDrafts((prev) => {
-          const next = { ...prev };
-          for (const item of b) if (next[item.slot] === undefined) next[item.slot] = item.content;
-          return next;
-        });
-      }
       if (Array.isArray(s)) setSkills(s);
-      if (Array.isArray(f)) setFacts(f);
       if (Array.isArray(v)) setVisuals(v);
       if (g && typeof g === 'object') setUiGraph(g);
       if (Array.isArray(d)) setDreams(d);
-      if (Array.isArray(e)) setEvalRuns(e);
     } catch {}
-  }, [rpc, showHistorical, visualQuery]);
+  }, [rpc, visualQuery]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
-
-  const saveBlock = async (slot: CoreMemoryBlock['slot']) => {
-    setWorking(true);
-    setMsg('');
-    try {
-      await rpc('core-memory-edit', { slot, mode: 'replace', content: drafts[slot] ?? '' });
-      setMsg(`核心记忆槽位「${slot}」已更新。`);
-      await loadAll();
-    } catch (err) {
-      setMsg(String(err instanceof Error ? err.message : err));
-    } finally {
-      setWorking(false);
-    }
-  };
-
-  const addFact = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!factSubj.trim() || !factPred.trim() || !factObj.trim()) return;
-    setWorking(true);
-    try {
-      await rpc('agi-fact-upsert', {
-        subject: factSubj.trim(),
-        predicate: factPred.trim(),
-        object: factObj.trim(),
-      });
-      setFactSubj('');
-      setFactPred('');
-      setFactObj('');
-      setMsg('双时间线事实已写入（同属性旧事实已自动归档历史，不覆盖）。');
-      await loadAll();
-    } finally {
-      setWorking(false);
-    }
-  };
-
-  const triggerDream = async () => {
-    setWorking(true);
-    setMsg('正在离线执行反事实复盘与梦境整理…');
-    try {
-      const rec = await rpc('dream-run');
-      setMsg(`复盘梦完成：提炼 ${rec.counterfactualLessons?.length ?? 0} 条反事实教训。`);
-      await loadAll();
-    } catch (err) {
-      setMsg('做梦复盘失败：' + String(err instanceof Error ? err.message : err));
-    } finally {
-      setWorking(false);
-    }
-  };
-
-  const triggerEval = async () => {
-    setWorking(true);
-    setMsg('正在基于真实历史经历自动出题并评测当前模型…');
-    try {
-      const run = await rpc('eval-run');
-      setMsg(
-        `基准评测完成（${run.modelTag}）：${run.passedQuestions}/${run.totalQuestions} 通过（${run.scorePct}%）。`,
-      );
-      await loadAll();
-    } catch (err) {
-      setMsg('评测失败：' + String(err instanceof Error ? err.message : err));
-    } finally {
-      setWorking(false);
-    }
-  };
 
   return (
     <section className="studio-card">
@@ -818,7 +786,7 @@ export function AgiEvolutionStudio({ rpc }: { rpc: RpcFn }) {
           </span>
           <div>
             <h2>认知与技能演进实验室</h2>
-            <small className="muted">L1 核心记忆块 · 活体技能包 · 双时间事实图谱 · 夜间做梦与个人基准评测</small>
+            <small className="muted">活体技能包 · 视觉记忆相册 · App 界面地图 · 夜间做梦复盘</small>
           </div>
         </div>
         <button type="button" className="ghost-btn small-btn" onClick={() => void loadAll()}>
@@ -829,12 +797,10 @@ export function AgiEvolutionStudio({ rpc }: { rpc: RpcFn }) {
       <div className="tl-filter-bar" role="tablist">
         {(
           [
-            ['core', 'L1 核心记忆块', BookOpen],
             ['skills', `活体技能包 (${skills.length})`, Wrench],
-            ['facts', `双时间事实图谱 (${facts.length})`, Clock],
             ['visual', `视觉记忆相册 (${visuals.length})`, ImageIcon],
             ['ui-graph', `App 界面地图 (${uiGraph?.totalStates ?? 0})`, MapIcon],
-            ['dream-eval', '做梦复盘 & 基准评测', Moon],
+            ['dream', `夜间做梦复盘 (${dreams.length})`, Moon],
           ] as const
         ).map(([id, label]) => (
           <button
@@ -847,41 +813,6 @@ export function AgiEvolutionStudio({ rpc }: { rpc: RpcFn }) {
           </button>
         ))}
       </div>
-
-      {msg && <p className="studio-notice">{msg}</p>}
-
-      {subTab === 'core' && (
-        <div className="core-blocks-grid">
-          {blocks.map((b) => (
-            <div key={b.slot} className="core-block-card">
-              <div className="seed-head">
-                <strong>{b.title}</strong>
-                <small className="muted">
-                  {(drafts[b.slot] ?? b.content).length}/{b.maxChars} 字 · 由 {b.updatedBy} 更新
-                </small>
-              </div>
-              <textarea
-                rows={4}
-                maxLength={b.maxChars}
-                value={drafts[b.slot] ?? b.content}
-                placeholder="她会在生活中自主维护这块核心记忆，你也可以直接补充…"
-                onChange={(e) => setDrafts((prev) => ({ ...prev, [b.slot]: e.target.value }))}
-              />
-              <div className="core-block-foot">
-                <span className="muted">{b.slot}</span>
-                <button
-                  type="button"
-                  className="ghost-btn small-btn"
-                  disabled={working}
-                  onClick={() => void saveBlock(b.slot)}
-                >
-                  保存槽位
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
 
       {subTab === 'skills' && (
         <div className="seed-list">
@@ -917,62 +848,6 @@ export function AgiEvolutionStudio({ rpc }: { rpc: RpcFn }) {
         </div>
       )}
 
-      {subTab === 'facts' && (
-        <div className="studio-stack">
-          <form className="fact-form" onSubmit={addFact}>
-            <input
-              type="text"
-              placeholder="主体（如：主人 / 小黑盒）"
-              value={factSubj}
-              onChange={(e) => setFactSubj(e.target.value)}
-            />
-            <input
-              type="text"
-              placeholder="关系（如：最近在玩 / 喜欢的歌）"
-              value={factPred}
-              onChange={(e) => setFactPred(e.target.value)}
-            />
-            <input
-              type="text"
-              placeholder="最新事实值"
-              value={factObj}
-              onChange={(e) => setFactObj(e.target.value)}
-            />
-            <button type="submit" className="primary small-btn" disabled={working}>
-              录入/更新事实
-            </button>
-            <label className="inline-check">
-              <input
-                type="checkbox"
-                checked={showHistorical}
-                onChange={(e) => setShowHistorical(e.target.checked)}
-              />
-              显示历史失效事实
-            </label>
-          </form>
-
-          <div className="seed-list">
-            {facts.length === 0 ? (
-              <p className="muted">还没有双时间线事实记录。</p>
-            ) : (
-              facts.map((f) => (
-                <div key={f.id} className="seed-item">
-                  <div className="seed-head">
-                    <strong>
-                      {f.subject} · {f.predicate} → {f.object}
-                    </strong>
-                    <span className={'studio-pill ' + (f.validTo ? 'dormant' : 'harvested')}>
-                      {f.validTo ? `已过期 (${f.validTo.slice(0, 10)})` : `生效自 ${f.validFrom.slice(0, 10)}`}
-                    </span>
-                  </div>
-                  {f.note && <p className="muted">{f.note}</p>}
-                </div>
-              ))
-            )}
-          </div>
-        </div>
-      )}
-
       {subTab === 'visual' && (
         <div className="studio-stack">
           <form
@@ -988,7 +863,7 @@ export function AgiEvolutionStudio({ rpc }: { rpc: RpcFn }) {
               value={visualQuery}
               onChange={(e) => setVisualQuery(e.target.value)}
             />
-            <button type="submit" className="primary small-btn" disabled={working}>
+            <button type="submit" className="primary small-btn">
               <Search size={13} /> 检索
             </button>
             {visualQuery && (
@@ -1093,84 +968,27 @@ export function AgiEvolutionStudio({ rpc }: { rpc: RpcFn }) {
         </div>
       )}
 
-      {subTab === 'dream-eval' && (
-        <div className="studio-duo-grid" style={{ marginTop: 0 }}>
-          <div className="seed-item">
-            <div className="seed-head">
-              <strong>
-                <Moon size={14} /> 夜间做梦与反事实复盘
-              </strong>
-              <button
-                type="button"
-                className="primary small-btn"
-                disabled={working}
-                onClick={() => void triggerDream()}
-              >
-                立即做一场复盘梦
-              </button>
-            </div>
-            <div className="seed-list" style={{ marginTop: 10 }}>
-              {dreams.length === 0 ? (
-                <p className="muted">还没有梦境记录，点击右上角可立即基于近期意外轨迹做一次离线复盘。</p>
-              ) : (
-                dreams.slice(0, 5).map((d) => (
-                  <article key={d.id} className="scrap-item">
-                    <div className="seed-head">
-                      <strong>{d.day} 的梦</strong>
-                      <small className="muted">{d.modelTag}</small>
-                    </div>
-                    <p>{d.dreamNarrative}</p>
-                    <blockquote className="scrap-quote">晨间念头：{d.morningSpark}</blockquote>
-                    {d.counterfactualLessons.map((l, i) => (
-                      <div key={i} className="muted" style={{ fontSize: 12 }}>
-                        • [{humanAppName(l.package)}] {l.mistake} → {l.betterPath}
-                      </div>
-                    ))}
-                  </article>
-                ))
-              )}
-            </div>
-          </div>
-
-          <div className="seed-item">
-            <div className="seed-head">
-              <strong>
-                <Award size={14} /> 个人长期智能基准集
-              </strong>
-              <button
-                type="button"
-                className="primary small-btn"
-                disabled={working}
-                onClick={() => void triggerEval()}
-              >
-                评测当前模型
-              </button>
-            </div>
-            <div className="seed-list" style={{ marginTop: 10 }}>
-              {evalRuns.length === 0 ? (
-                <p className="muted">
-                  点击“评测当前模型”将自动基于她的真实日记、双时间事实、核心记忆与技能出题打分，方便未来换新模型时纵向对比。
-                </p>
-              ) : (
-                evalRuns.slice(0, 6).map((r) => (
-                  <article key={r.id} className="scrap-item">
-                    <div className="seed-head">
-                      <strong>{r.modelTag}</strong>
-                      <span className="studio-pill harvested">
-                        {r.scorePct}% ({r.passedQuestions}/{r.totalQuestions})
-                      </span>
-                    </div>
-                    <small className="muted">{humanDateTime(r.at)}</small>
-                    {r.details.slice(0, 3).map((item) => (
-                      <div key={item.id} className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                        {item.passed ? '✔' : '✖'} {item.question.slice(0, 34)}… → {item.answer.slice(0, 42)}
-                      </div>
-                    ))}
-                  </article>
-                ))
-              )}
-            </div>
-          </div>
+      {subTab === 'dream' && (
+        <div className="seed-list">
+          {dreams.length === 0 ? (
+            <p className="muted">还没有梦境记录，她在后台整理复盘后会自动沉淀到这里。</p>
+          ) : (
+            dreams.slice(0, 8).map((d) => (
+              <article key={d.id} className="scrap-item">
+                <div className="seed-head">
+                  <strong>{d.day} 的梦</strong>
+                  <small className="muted">{d.modelTag}</small>
+                </div>
+                <p>{d.dreamNarrative}</p>
+                <blockquote className="scrap-quote">晨间念头：{d.morningSpark}</blockquote>
+                {d.counterfactualLessons.map((l, i) => (
+                  <div key={i} className="muted" style={{ fontSize: 12 }}>
+                    • [{humanAppName(l.package)}] {l.mistake} → {l.betterPath}
+                  </div>
+                ))}
+              </article>
+            ))
+          )}
         </div>
       )}
     </section>

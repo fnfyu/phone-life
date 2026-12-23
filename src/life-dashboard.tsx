@@ -22,7 +22,6 @@ import {
   type HourBin,
 } from './visualizations.js';
 import { CompanionInteractionRow } from './companion-studio.js';
-import { DesktopPresenceAndFeeds } from './agi-workspace.js';
 
 export const modeNames: Record<string, string> = {
   running: '正在生活',
@@ -229,9 +228,6 @@ export function LifeDashboard({
             {typeof state.activeCuriosityCount === 'number' && state.activeCuriosityCount > 0 && (
               <span className="meta-chip">好奇心课题 · {state.activeCuriosityCount}</span>
             )}
-            {typeof state.pendingOwnerNotesCount === 'number' && state.pendingOwnerNotesCount > 0 && (
-              <span className="meta-chip">待读纸条 · {state.pendingOwnerNotesCount}</span>
-            )}
             <span className="meta-chip">
               {state.life?.updatedAt ? '记录于 ' + shortDate(state.life.updatedAt) : '暂无记录'}
             </span>
@@ -398,7 +394,6 @@ export function LifeDashboard({
       </div>
 
       <CompanionInteractionRow rpc={rpc} rhythm={state.lifeRhythm} busy={busy} />
-      <DesktopPresenceAndFeeds rpc={rpc} busy={busy} companionName={state.config?.companionName} />
     </div>
   );
 }

@@ -15,10 +15,8 @@ import {
   Minus,
   Moon,
   Network,
-  OctagonAlert,
   Palette,
   Pause,
-  PenLine,
   Pin,
   Play,
   Power,
@@ -45,10 +43,7 @@ import {
   type KeyTimelineCategory,
 } from './client-format.js';
 import { clientCss } from './client-styles.js';
-import {
-  IntelligenceEvolutionPanel,
-  JournalStudioSection,
-} from './companion-studio.js';
+import { JournalStudioSection } from './companion-studio.js';
 import { AgiEvolutionStudio } from './agi-workspace.js';
 import { LifeDashboard, modeNames } from './life-dashboard.js';
 import { MemoryGraph } from './memory-graph.js';
@@ -244,9 +239,6 @@ export function PhoneLife({ rpc }: { rpc: Rpc }) {
   const [pendingApprovals, setPendingApprovals] = useState<any[]>([]);
   const [models, setModels] = useState<ModelEntry[]>([]);
   const [notice, setNotice] = useState('');
-  const [journalComposing, setJournalComposing] = useState(false);
-  const [journalContent, setJournalContent] = useState('');
-  const [journalMood, setJournalMood] = useState('');
   const [journalLimit, setJournalLimit] = useState(100);
 
   const desktop = getDesktopBridge();
@@ -819,11 +811,6 @@ export function PhoneLife({ rpc }: { rpc: Rpc }) {
               </button>
             )}
 
-            <button className="emergency" onClick={() => control('emergency')}>
-              <OctagonAlert size={15} aria-hidden="true" />
-              紧急停止
-            </button>
-
             {desktop && (
               <div className="win-controls" aria-label="窗口控制">
                 <button
@@ -981,7 +968,6 @@ export function PhoneLife({ rpc }: { rpc: Rpc }) {
                     revision={state?.memoryGeneration}
                     erasedIds={cognitionErasedIds}
                   />
-                  <IntelligenceEvolutionPanel rpc={rpc} />
                   <AgiEvolutionStudio rpc={rpc} />
                 </div>
               )}
@@ -1019,14 +1005,6 @@ export function PhoneLife({ rpc }: { rpc: Rpc }) {
                           type="button"
                           className="ghost-btn small-btn"
                           disabled={busy}
-                          onClick={() => setJournalComposing((prev) => !prev)}
-                        >
-                          <PenLine size={14} /> {journalComposing ? '收起' : '补记一篇'}
-                        </button>
-                        <button
-                          type="button"
-                          className="ghost-btn small-btn"
-                          disabled={busy}
                           onClick={() =>
                             run(async () => setRows(await rpc('journal', { limit: journalLimit })))
                           }
@@ -1035,56 +1013,6 @@ export function PhoneLife({ rpc }: { rpc: Rpc }) {
                         </button>
                       </div>
                     </div>
-
-                    {journalComposing && (
-                      <form
-                        className="journal-compose"
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          if (busy || !journalContent.trim()) return;
-                          void run(async () => {
-                            await rpc('write-diary', {
-                              content: journalContent,
-                              mood: journalMood,
-                            });
-                            setJournalContent('');
-                            setJournalMood('');
-                            setJournalComposing(false);
-                            setRows(await rpc('journal', { limit: journalLimit }));
-                            setNotice('日记已保存。');
-                          });
-                        }}
-                      >
-                        <label>
-                          内容
-                          <textarea
-                            disabled={busy}
-                            rows={5}
-                            maxLength={1800}
-                            required
-                            placeholder="写下想补充记录的内容…"
-                            value={journalContent}
-                            onChange={(e) => setJournalContent(e.target.value)}
-                          />
-                        </label>
-                        <div className="journal-compose-bar">
-                          <input
-                            disabled={busy}
-                            maxLength={80}
-                            placeholder="心情标签（可选，如：开心、平静）"
-                            value={journalMood}
-                            onChange={(e) => setJournalMood(e.target.value)}
-                          />
-                          <button
-                            className="primary small-btn"
-                            type="submit"
-                            disabled={busy || !journalContent.trim()}
-                          >
-                            保存
-                          </button>
-                        </div>
-                      </form>
-                    )}
 
                     {rows.length === 0 ? (
                       <p className="empty">

@@ -8,7 +8,6 @@ import {
   Film,
   Lightbulb,
   PenLine,
-  Plus,
   RefreshCw,
   Save,
   Search,
@@ -203,9 +202,6 @@ export function useNotebookWorkspace({
   const [noteContent, setNoteContent] = useState('');
   const [savedNoteContent, setSavedNoteContent] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
-  const [creating, setCreating] = useState(false);
-  const [newNoteTitle, setNewNoteTitle] = useState('');
-  const [newNoteBody, setNewNoteBody] = useState('');
 
   const notebookListRequest = useRef(0);
   const notebookReadRequest = useRef(0);
@@ -236,9 +232,8 @@ export function useNotebookWorkspace({
   };
 
   const openNote = (document: NotebookDocument) => {
-    if (busy || (note?.path === document.path && !creating) || !mayReplaceNote()) return;
+    if (busy || note?.path === document.path || !mayReplaceNote()) return;
     const request = ++notebookReadRequest.current;
-    setCreating(false);
     setEditing(false);
     void run(async () => {
       try {
@@ -286,31 +281,6 @@ export function useNotebookWorkspace({
       } catch {
         /* 保持已保存的正文状态 */
       }
-    });
-  };
-
-  const submitNewNote = (event: React.FormEvent) => {
-    event.preventDefault();
-    const title = newNoteTitle.trim();
-    if (busy || !title) return;
-    const content = `# ${title}\n\n${newNoteBody.trim()}`;
-    const path = `user/${Date.now()}-${crypto.randomUUID()}.md`;
-    const selection = ++notebookReadRequest.current;
-    const listRequest = notebookListRequest.current;
-    void run(async () => {
-      const saved = await rpc('notebook-save', { path, content });
-      if (selection === notebookReadRequest.current) {
-        setNote({ ...saved, content });
-        setNoteContent(content);
-        setSavedNoteContent(content);
-        setCreating(false);
-        setEditing(false);
-        setNewNoteTitle('');
-        setNewNoteBody('');
-        setNotebookError('');
-      }
-      setNotice('已新增这条长期记忆。');
-      if (listRequest === notebookListRequest.current) await loadNotebook(listedQuery);
     });
   };
 
@@ -406,18 +376,6 @@ export function useNotebookWorkspace({
                 </button>
               </form>
 
-              <button
-                type="button"
-                className="primary small-btn"
-                disabled={busy}
-                onClick={() => {
-                  if (!mayReplaceNote()) return;
-                  setCreating(true);
-                  setEditing(false);
-                }}
-              >
-                <Plus size={14} /> 记一条
-              </button>
               <button
                 type="button"
                 className="ghost-btn small-btn"
@@ -521,7 +479,7 @@ export function useNotebookWorkspace({
               <div className="nb-card-list">
                 {filteredDocuments.map((doc) => {
                   const meta = categoryMeta(doc.category);
-                  const isSelected = !creating && note?.path === doc.path;
+                  const isSelected = note?.path === doc.path;
                   return (
                     <button
                       key={doc.path}
@@ -548,56 +506,7 @@ export function useNotebookWorkspace({
           </aside>
 
           <section className="nb-stage" aria-label="记忆内容">
-            {creating ? (
-              <form className="nb-editor-form" onSubmit={submitNewNote}>
-                <div className="nb-stage-head">
-                  <div>
-                    <span className="nb-stage-tag" style={{ color: '#fb923c' }}>
-                      <PenLine size={13} /> 新增一条记忆
-                    </span>
-                    <h2>写下你想让她记住的事</h2>
-                  </div>
-                  <button
-                    type="button"
-                    className="ghost-btn small-btn"
-                    onClick={() => setCreating(false)}
-                  >
-                    <X size={14} /> 取消
-                  </button>
-                </div>
-                <label>
-                  标题
-                  <input
-                    required
-                    maxLength={160}
-                    placeholder="例如：周末想去吃火锅、我的作息习惯…"
-                    disabled={busy}
-                    value={newNoteTitle}
-                    onChange={(event) => setNewNoteTitle(event.target.value)}
-                  />
-                </label>
-                <label>
-                  内容（支持 Markdown）
-                  <textarea
-                    rows={12}
-                    maxLength={180000}
-                    placeholder="写下具体内容…"
-                    disabled={busy}
-                    value={newNoteBody}
-                    onChange={(event) => setNewNoteBody(event.target.value)}
-                  />
-                </label>
-                <div className="controls">
-                  <button
-                    type="submit"
-                    className="primary"
-                    disabled={busy || !newNoteTitle.trim()}
-                  >
-                    <Save size={14} /> 保存记忆
-                  </button>
-                </div>
-              </form>
-            ) : note ? (
+            {note ? (
               <div className="nb-article">
                 <div className="nb-stage-head">
                   <div className="nb-stage-title-wrap">

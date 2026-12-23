@@ -4,9 +4,7 @@ import {
   CheckCircle2,
   Compass,
   Download,
-  Mail,
   RefreshCw,
-  Send,
   Sparkles,
   Sprout,
   Sun,
@@ -17,21 +15,12 @@ import type {
   CuriositySeed,
   DailyPostcard,
   LifeRhythmSnapshot,
-  OwnerNote,
   ScrapbookEntry,
 } from './life-rhythm.js';
 import type { IntelligenceTelemetry } from './intelligence-substrate.js';
-import { humanAppName, humanDateTime } from './client-format.js';
+import { humanAppName } from './client-format.js';
 
 type RpcFn = (method: string, payload?: any) => Promise<any>;
-
-const NOTE_KIND_LABELS: Record<OwnerNote['kind'], string> = {
-  wish: '小愿望',
-  topic: '聊个话题',
-  song: '推首歌',
-  link: '发个链接',
-  chat: '悄悄话',
-};
 
 const ANGLE_LABELS: Record<string, string> = {
   read: '阅读',
@@ -51,217 +40,80 @@ const SEED_STATUS_LABELS: Record<CuriositySeed['status'], string> = {
 const BAR_COLORS = ['var(--accent)', 'var(--accent-2)', 'var(--accent-3)', 'var(--warn)', 'var(--danger)', 'var(--ok)'];
 
 export function CompanionInteractionRow({
-  rpc,
   rhythm,
-  busy,
 }: {
   rpc: RpcFn;
   rhythm?: LifeRhythmSnapshot | null;
   busy: boolean;
 }) {
-  const [notes, setNotes] = useState<OwnerNote[]>([]);
-  const [noteText, setNoteText] = useState('');
-  const [noteKind, setNoteKind] = useState<OwnerNote['kind']>('wish');
-  const [submitting, setSubmitting] = useState(false);
-  const [notice, setNotice] = useState('');
-
-  const loadNotes = useCallback(async () => {
-    try {
-      const list = await rpc('owner-notes', { limit: 12 });
-      if (Array.isArray(list)) setNotes(list);
-    } catch {}
-  }, [rpc]);
-
-  useEffect(() => {
-    void loadNotes();
-  }, [loadNotes]);
-
-  const handleDropNote = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!noteText.trim() || submitting || busy) return;
-    setSubmitting(true);
-    setNotice('');
-    try {
-      await rpc('owner-note-drop', { content: noteText.trim(), kind: noteKind });
-      setNoteText('');
-      setNotice('小纸条已放进信箱，她醒着时会看到。');
-      await loadNotes();
-    } catch (err) {
-      setNotice(String(err instanceof Error ? err.message : err));
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleArchive = async (id: string) => {
-    try {
-      await rpc('owner-note-archive', { id });
-      await loadNotes();
-    } catch {}
-  };
-
-  const visibleNotes = notes.filter((n) => n.status !== 'archived').slice(0, 4);
-
   return (
-    <div className="studio-duo-grid">
-      <section className="studio-card rhythm-card">
-        <div className="section-heading">
-          <div className="heading-with-icon">
-            <span className="icon-badge">
-              <Sun size={16} />
-            </span>
-            <div>
-              <h2>此刻节律与状态</h2>
-              <small className="muted">
-                {rhythm ? `${rhythm.phaseLabel} · 今日涉足 ${rhythm.todayDistinctApps} 个应用` : '读取中…'}
-              </small>
-            </div>
+    <section className="studio-card rhythm-card" style={{ marginTop: 18 }}>
+      <div className="section-heading">
+        <div className="heading-with-icon">
+          <span className="icon-badge">
+            <Sun size={16} />
+          </span>
+          <div>
+            <h2>此刻节律与状态</h2>
+            <small className="muted">
+              {rhythm ? `${rhythm.phaseLabel} · 今日涉足 ${rhythm.todayDistinctApps} 个应用` : '读取中…'}
+            </small>
           </div>
-          {rhythm && rhythm.monotonyScore >= 70 && (
-            <span className="studio-pill warn">活动偏单一</span>
-          )}
         </div>
-
-        {rhythm ? (
-          <>
-            <p className="studio-vibe">{rhythm.vibe}</p>
-            <div className="rhythm-meters">
-              <div className="rhythm-meter">
-                <span>精力</span>
-                <div className="meter-track">
-                  <div className="meter-fill" style={{ width: `${rhythm.energy}%`, background: 'var(--ok)' }} />
-                </div>
-                <strong>{rhythm.energy}</strong>
-              </div>
-              <div className="rhythm-meter">
-                <span>好奇心</span>
-                <div className="meter-track">
-                  <div className="meter-fill" style={{ width: `${rhythm.curiosityDrive}%`, background: 'var(--accent)' }} />
-                </div>
-                <strong>{rhythm.curiosityDrive}</strong>
-              </div>
-              <div className="rhythm-meter">
-                <span>创作欲</span>
-                <div className="meter-track">
-                  <div className="meter-fill" style={{ width: `${rhythm.creativeUrge}%`, background: 'var(--accent-3)' }} />
-                </div>
-                <strong>{rhythm.creativeUrge}</strong>
-              </div>
-            </div>
-            {rhythm.freshApps.length > 0 && (
-              <div className="fresh-apps-row">
-                <small className="muted">今天还没去过：</small>
-                {rhythm.freshApps.map((app) => (
-                  <span key={app.package} className="studio-chip">
-                    {app.label}
-                  </span>
-                ))}
-              </div>
-            )}
-          </>
-        ) : (
-          <p className="muted">正在计算当前昼夜节律…</p>
+        {rhythm && rhythm.monotonyScore >= 70 && (
+          <span className="studio-pill warn">活动偏单一</span>
         )}
-      </section>
+      </div>
 
-      <section className="studio-card notebox-card">
-        <div className="section-heading">
-          <div className="heading-with-icon">
-            <span className="icon-badge">
-              <Mail size={16} />
-            </span>
-            <div>
-              <h2>丢张小纸条</h2>
-              <small className="muted">异步投喂话题、歌名、链接或小愿望</small>
+      {rhythm ? (
+        <>
+          <p className="studio-vibe">{rhythm.vibe}</p>
+          <div className="rhythm-meters">
+            <div className="rhythm-meter">
+              <span>精力</span>
+              <div className="meter-track">
+                <div className="meter-fill" style={{ width: `${rhythm.energy}%`, background: 'var(--ok)' }} />
+              </div>
+              <strong>{rhythm.energy}</strong>
+            </div>
+            <div className="rhythm-meter">
+              <span>好奇心</span>
+              <div className="meter-track">
+                <div className="meter-fill" style={{ width: `${rhythm.curiosityDrive}%`, background: 'var(--accent)' }} />
+              </div>
+              <strong>{rhythm.curiosityDrive}</strong>
+            </div>
+            <div className="rhythm-meter">
+              <span>创作欲</span>
+              <div className="meter-track">
+                <div className="meter-fill" style={{ width: `${rhythm.creativeUrge}%`, background: 'var(--accent-3)' }} />
+              </div>
+              <strong>{rhythm.creativeUrge}</strong>
             </div>
           </div>
-          <button type="button" className="ghost-btn small-btn" onClick={() => void loadNotes()}>
-            <RefreshCw size={13} />
-          </button>
-        </div>
-
-        <form className="notebox-form" onSubmit={handleDropNote}>
-          <div className="notebox-kinds" role="group" aria-label="纸条类型">
-            {(Object.keys(NOTE_KIND_LABELS) as OwnerNote['kind'][]).map((k) => (
-              <button
-                key={k}
-                type="button"
-                className={'tl-filter-chip' + (noteKind === k ? ' active' : '')}
-                onClick={() => setNoteKind(k)}
-              >
-                {NOTE_KIND_LABELS[k]}
-              </button>
-            ))}
-          </div>
-          <div className="notebox-input-row">
-            <input
-              type="text"
-              maxLength={600}
-              disabled={busy || submitting}
-              placeholder="比如：去 B 站看看最近好玩的独立游戏，或者听首老歌写写感想…"
-              value={noteText}
-              onChange={(e) => setNoteText(e.target.value)}
-            />
-            <button
-              type="submit"
-              className="primary small-btn"
-              disabled={busy || submitting || !noteText.trim()}
-            >
-              <Send size={14} /> 投入
-            </button>
-          </div>
-        </form>
-        {notice && <p className="studio-notice">{notice}</p>}
-
-        <div className="notebox-list">
-          {visibleNotes.length === 0 ? (
-            <p className="muted">信箱空空的，随时可以给她留张纸条。</p>
-          ) : (
-            visibleNotes.map((n) => (
-              <div key={n.id} className={'notebox-item status-' + n.status}>
-                <div className="notebox-item-head">
-                  <span className="studio-chip">{NOTE_KIND_LABELS[n.kind] ?? n.kind}</span>
-                  <span className="muted">
-                    {n.status === 'pending'
-                      ? '待她查看'
-                      : n.status === 'seen'
-                        ? '已看过'
-                        : '已回应'}
-                    {' · '}
-                    {humanDateTime(n.createdAt)}
-                  </span>
-                  <button
-                    type="button"
-                    className="journal-del-btn"
-                    title="收起这条纸条"
-                    onClick={() => void handleArchive(n.id)}
-                  >
-                    <Trash2 size={12} />
-                  </button>
-                </div>
-                <p className="notebox-content">{n.content}</p>
-                {n.reply && (
-                  <div className="notebox-reply">
-                    <Sparkles size={12} />
-                    <span>{n.reply}</span>
-                  </div>
-                )}
-              </div>
-            ))
+          {rhythm.freshApps.length > 0 && (
+            <div className="fresh-apps-row">
+              <small className="muted">今天还没去过：</small>
+              {rhythm.freshApps.map((app) => (
+                <span key={app.package} className="studio-chip">
+                  {app.label}
+                </span>
+              ))}
+            </div>
           )}
-        </div>
-      </section>
-    </div>
+        </>
+      ) : (
+        <p className="muted">正在计算当前昼夜节律…</p>
+      )}
+    </section>
   );
 }
 
-export function JournalStudioSection({ rpc, busy }: { rpc: RpcFn; busy: boolean }) {
+export function JournalStudioSection({ rpc }: { rpc: RpcFn; busy: boolean }) {
   const [postcard, setPostcard] = useState<DailyPostcard | null>(null);
   const [day, setDay] = useState('');
   const [scrapbook, setScrapbook] = useState<ScrapbookEntry[]>([]);
   const [seeds, setSeeds] = useState<CuriositySeed[]>([]);
-  const [seedTopic, setSeedTopic] = useState('');
-  const [seedReason, setSeedReason] = useState('');
   const [loading, setLoading] = useState(false);
 
   const loadAll = useCallback(
@@ -288,18 +140,6 @@ export function JournalStudioSection({ rpc, busy }: { rpc: RpcFn; busy: boolean 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
-
-  const handleAddSeed = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!seedTopic.trim() || busy) return;
-    await rpc('curiosity-add', {
-      topic: seedTopic.trim(),
-      sparkReason: seedReason.trim() || '一起种下的跨应用探索课题',
-    });
-    setSeedTopic('');
-    setSeedReason('');
-    await loadAll(day || undefined);
-  };
 
   return (
     <div className="studio-stack">
@@ -419,29 +259,9 @@ export function JournalStudioSection({ rpc, busy }: { rpc: RpcFn; busy: boolean 
             </div>
           </div>
 
-          <form className="seed-form" onSubmit={handleAddSeed}>
-            <input
-              type="text"
-              maxLength={100}
-              placeholder="种一颗好奇心种子（如：敦煌奇趣文书 / 独立游戏音乐）"
-              value={seedTopic}
-              onChange={(e) => setSeedTopic(e.target.value)}
-            />
-            <input
-              type="text"
-              maxLength={160}
-              placeholder="为什么想探索它？（可选）"
-              value={seedReason}
-              onChange={(e) => setSeedReason(e.target.value)}
-            />
-            <button type="submit" className="primary small-btn" disabled={!seedTopic.trim() || busy}>
-              种下种子
-            </button>
-          </form>
-
           <div className="seed-list">
             {seeds.length === 0 ? (
-              <p className="muted">还没有好奇心种子，她刷到喜欢的话题时也会自己种下。</p>
+              <p className="muted">还没有好奇心种子，她刷到喜欢的话题时会自己种下。</p>
             ) : (
               seeds.slice(0, 8).map((s) => (
                 <article key={s.id} className="seed-item">
