@@ -94,6 +94,9 @@ test('freeRoam keeps credential screens visible and does not stop for budget, lo
   assert.equal(rt.lastObservation?.sensitive,undefined);
   assert.equal(rt.lastObservation?.screenshot,'ZmFrZS1wbmc=');
   assert.equal(s.usage().requests,1,'usage is still recorded honestly');
+  assert.equal(seenPrompt.includes('"freshApps"'),false,'freeRoam omits app-switching freshApps nudges');
+  assert.equal(seenPrompt.includes('"monotonyScore"'),false,'freeRoam omits monotonyScore nudges');
+  assert.equal(seenPrompt.includes('"focusDrift"'),false,'freeRoam omits focusDrift nudges');
  }finally{
   await rt?.dispose();s.close();rmSync(d,{recursive:true,force:true});
  }

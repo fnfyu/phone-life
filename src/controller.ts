@@ -27,8 +27,10 @@ export class Controller {
   private counter = 0;
   private terminationUncertain = false;
   private noticePeer?: Controller;
+  private hearingPeer?: Controller;
   private audioPeer?: Controller;
   private readQueue: Promise<unknown> = Promise.resolve();
+  private hearingQueue: Promise<unknown> = Promise.resolve();
   private generation = 0;
   constructor(
     private configuration: () => Config,
@@ -156,8 +158,10 @@ export class Controller {
                             ? 120000
                           : method === 'capture-control'
                             ? 7000
-                            : method.startsWith('bridge-')
+                            : method.startsWith('hearing-')
                               ? 12000
+                              : method.startsWith('bridge-')
+                                ? 12000
                               : method === 'prepare-device'
                                 ? 25000
                                 : method.startsWith('install-')
@@ -280,7 +284,18 @@ export class Controller {
     args: Record<string, unknown>,
     signal?: AbortSignal,
   ) {
-    return this.readBridge<any>(command, args, signal);
+    const generation = this.generation;
+    const job = this.hearingQueue.then(() => {
+      if (generation !== this.generation) throw new Error('听觉通道已取消');
+      this.hearingPeer ??= new Controller(this.configuration, this.voiceBridgeApk, this.assetRoot);
+      return this.hearingPeer.call<any>(
+        command,
+        { serial: this.configuration().serial, ...args },
+        signal,
+      );
+    });
+    this.hearingQueue = job.catch(() => {});
+    return job;
   }
   async semanticInput(
     request: {
@@ -467,14 +482,22 @@ export class Controller {
     sensitivePackages: string[],
     signal?: AbortSignal,
     allowedSensitivePackages: string[] = [],
+    maxFramesOverride?: number,
   ) {
     const c = this.configuration();
+    const maxFrames = Math.max(
+      4,
+      Math.min(
+        c.perception.mediaCaptureMaxFrames,
+        maxFramesOverride ?? 12,
+      ),
+    );
     return this.call<CapturedVideo>(
       'capture-video',
       {
         serial: c.serial,
         duration,
-        maxFrames: c.perception.mediaCaptureMaxFrames,
+        maxFrames,
         bitRate: c.perception.mediaCaptureBitRate,
         dataConsent: c.dataConsent,
         freeRoam: c.freeRoam,
@@ -512,8 +535,10 @@ export class Controller {
         );
       resolveReady();
     };
+    // Pre-roll captures via standalone full-resolution screenrecord; cap to 8 frames (<=2 storyboards)
+    // so the post-action model request stays well within vision API latency budgets.
     const done = peer
-      .captureVideo(duration, sensitivePackages, signal, allowedSensitivePackages)
+      .captureVideo(duration, sensitivePackages, signal, allowedSensitivePackages, 8)
       .then(
         (result) => {
           if (!readySeen) {
@@ -670,6 +695,7 @@ export class Controller {
     this.videoPeer = undefined;
     video?.abort(reason);
     this.noticePeer?.abort(reason);
+    this.hearingPeer?.abort(reason);
     this.audioPeer?.abort(reason);
     const child = this.child;
     if (child?.pid) {

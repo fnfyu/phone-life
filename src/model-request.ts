@@ -8,6 +8,7 @@ import type { Config } from './types.js';
 
 export interface DecisionModelRequest {
   prompt: string;
+  conversationHistory?: GenerationInput['conversationHistory'];
   config: Config;
   signal: AbortSignal;
   formatCorrection?: string;
@@ -25,6 +26,7 @@ export async function requestDecisionModel(
   model: ModelPort,
   {
     prompt,
+    conversationHistory,
     config: c,
     signal,
     formatCorrection = '',
@@ -52,8 +54,13 @@ export async function requestDecisionModel(
         '。请只返回一个完整JSON对象，不输出工具协议、前后说明或截断内容；只能依据本轮新观察决策，不重放旧动作。'
       : prompt;
   const maxOutputTokens = previewCrop ? 4096 : 8000;
+  const historyBytes = (conversationHistory ?? []).reduce(
+    (sum, m) => sum + new TextEncoder().encode(m.content).length,
+    0,
+  );
   const reservation = store.reserve(
     new TextEncoder().encode(actualPrompt).length +
+      historyBytes +
       ((screenshot ? 1 : 0) +
         (frames?.length ?? 0) +
         (attachmentImages?.length ?? 0) +
@@ -68,6 +75,8 @@ export async function requestDecisionModel(
     selection,
     promptChars: actualPrompt.length,
     promptBytes: new TextEncoder().encode(actualPrompt).length,
+    historyTurns: conversationHistory?.length ?? 0,
+    historyBytes,
     currentImages: screenshot ? 1 : 0,
     historyFrames: frames?.length ?? 0,
     attachmentImages: attachmentImages?.length ?? 0,
@@ -80,6 +89,7 @@ export async function requestDecisionModel(
     const r = await model.generate({
       selection,
       prompt: actualPrompt,
+      ...(conversationHistory?.length ? { conversationHistory } : {}),
       screenshot,
       frames,
       attachmentImages,

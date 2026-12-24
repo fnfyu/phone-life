@@ -146,7 +146,7 @@ export interface PromptBuildDeps {
     verify: string;
     stats: string;
   }>;
-  activeFacts?: Array<{ s: string; p: string; o: string; since: string }>;
+  activeFacts?: Array<{ s: string; p: string; o: string; note?: string; since: string }>;
   worldPulse?: WorldPulseItem[];
   verifiedRecalls?: VerifiedRecallItem[];
   pendingRecallResult?: {
@@ -299,7 +299,7 @@ export function buildDecisionPrompt(
       };
     }),
   };
-  const COGNITIVE_HITS_CHAR_BUDGET = 4800;
+  const COGNITIVE_HITS_CHAR_BUDGET = 12000;
   let cognitiveHitsChars = 0;
   const promptCognitiveHits: Array<Record<string, unknown>> = [];
   for (const h of cognitiveHits) {
@@ -386,8 +386,9 @@ export function buildDecisionPrompt(
     if (recentDecisions[i].data?.outcome === 'rest') consecutiveRests++;
     else break;
   }
+  // Free-roam allows genuine silence and rest without nagging the companion to act.
   const restBreakHint =
-    consecutiveRests >= 2
+    !c.freeRoam && consecutiveRests >= 2
       ? {
           consecutiveRests,
           note: `你已经连续休息了 ${consecutiveRests} 轮，刚睡醒且当前页面停滞不动。别再复读上一轮“眼睛酸/先飘一会儿”继续原地 rest，现在换一个真实行动（点播放、滑到下一条、按返回、换个 App 或去 QQ 找主人聊两句）。`,
@@ -442,11 +443,15 @@ export function buildDecisionPrompt(
   const recentMedia = deps.media.recentContext(deps.pendingMedia?.sessionId);
   const rawInstalledApps =
     deps.store.get<Array<{ package: string; label?: string }>>('installedApps') ?? [];
-  const compactInstalledApps = rawInstalledApps.map((app) =>
-    app.label && app.label !== app.package
-      ? { package: app.package, label: app.label }
-      : { package: app.package, label: app.label ?? app.package },
-  );
+  const compactInstalledApps = c.freeRoam
+    ? rawInstalledApps.map((app) =>
+        app.label && app.label !== app.package ? `${app.label}:${app.package}` : app.package,
+      )
+    : rawInstalledApps.map((app) =>
+        app.label && app.label !== app.package
+          ? { package: app.package, label: app.label }
+          : { package: app.package, label: app.label ?? app.package },
+      );
   const lastHeard = deps.store.get('lastHeard') ?? null;
   const waitingGoals = deps.store.goals().filter((g) => g.status === 'waiting');
   const humanGoals = deps.store.goals().filter((g) => g.source === 'human' && g.status === 'paused');
@@ -466,37 +471,59 @@ export function buildDecisionPrompt(
       : {}),
     now: new Date().toISOString(),
     localTime: new Date().toLocaleString('zh-CN'),
-    settings: {
-      allowAppInstalls: c.allowAppInstalls,
-      allowAutoMessages: c.allowAutoMessages,
-      allowPurchases: c.allowPurchases,
-      allowVoice: c.allowVoice,
-      allowCloudVoice: c.allowCloudVoice,
-      allowCharacterVoice: c.allowCharacterVoice,
-      voiceProvider: c.voiceProvider,
-      allowSystemSettings: c.allowSystemSettings,
-      freeRoam: c.freeRoam,
-      allowDestructiveActions: c.allowDestructiveActions,
-      allowVisualActions: c.allowVisualActions,
-      allowAutoWake: c.allowAutoWake,
-      allowMediaObservation: c.allowMediaObservation,
-      allowNotificationAwareness: c.allowNotificationAwareness,
-      allowInternalAudio: c.allowInternalAudio,
-      allowMediaSharing: c.allowMediaSharing,
-      allowContinuousHearing: c.allowContinuousHearing,
-      allowAttachmentReading: c.allowAttachmentReading,
-      phoneGalleryIndex: c.phoneGalleryIndex,
-      dailyJournalTarget: c.dailyJournalTarget,
-      phoneNotesPackage: c.phoneNotesPackage,
-      notificationPackages: c.notificationPackages,
-      hearingAsr: c.hearingAsr,
-      maxRestSeconds: c.maxRestSeconds,
-      allowApps: c.allowApps,
-      denyApps: c.denyApps,
-      socialQuietHours: c.socialQuietHours,
-      socialCooldownSeconds: c.socialCooldownSeconds,
-      socialHourlyLimit: c.socialHourlyLimit,
-    },
+    settings: c.freeRoam
+      ? {
+          freeRoam: true,
+          allowAppInstalls: c.allowAppInstalls,
+          allowVoice: c.allowVoice,
+          allowCloudVoice: c.allowCloudVoice,
+          allowCharacterVoice: c.allowCharacterVoice,
+          voiceProvider: c.voiceProvider,
+          allowAutoWake: c.allowAutoWake,
+          allowMediaObservation: c.allowMediaObservation,
+          allowNotificationAwareness: c.allowNotificationAwareness,
+          allowInternalAudio: c.allowInternalAudio,
+          allowMediaSharing: c.allowMediaSharing,
+          allowContinuousHearing: c.allowContinuousHearing,
+          allowAttachmentReading: c.allowAttachmentReading,
+          phoneGalleryIndex: c.phoneGalleryIndex,
+          dailyJournalTarget: c.dailyJournalTarget,
+          phoneNotesPackage: c.phoneNotesPackage,
+          notificationPackages: c.notificationPackages,
+          hearingAsr: c.hearingAsr,
+          maxRestSeconds: c.maxRestSeconds,
+        }
+      : {
+          allowAppInstalls: c.allowAppInstalls,
+          allowAutoMessages: c.allowAutoMessages,
+          allowPurchases: c.allowPurchases,
+          allowVoice: c.allowVoice,
+          allowCloudVoice: c.allowCloudVoice,
+          allowCharacterVoice: c.allowCharacterVoice,
+          voiceProvider: c.voiceProvider,
+          allowSystemSettings: c.allowSystemSettings,
+          freeRoam: c.freeRoam,
+          allowDestructiveActions: c.allowDestructiveActions,
+          allowVisualActions: c.allowVisualActions,
+          allowAutoWake: c.allowAutoWake,
+          allowMediaObservation: c.allowMediaObservation,
+          allowNotificationAwareness: c.allowNotificationAwareness,
+          allowInternalAudio: c.allowInternalAudio,
+          allowMediaSharing: c.allowMediaSharing,
+          allowContinuousHearing: c.allowContinuousHearing,
+          allowAttachmentReading: c.allowAttachmentReading,
+          phoneGalleryIndex: c.phoneGalleryIndex,
+          dailyJournalTarget: c.dailyJournalTarget,
+          phoneNotesPackage: c.phoneNotesPackage,
+          notificationPackages: c.notificationPackages,
+          hearingAsr: c.hearingAsr,
+          maxRestSeconds: c.maxRestSeconds,
+          allowApps: c.allowApps,
+          denyApps: c.denyApps,
+          socialQuietHours: c.socialQuietHours,
+          socialCooldownSeconds: c.socialCooldownSeconds,
+          socialHourlyLimit: c.socialHourlyLimit,
+        },
     social,
     appContext: {
       package: o.package,
@@ -504,14 +531,29 @@ export function buildDecisionPrompt(
       conversationId: chat?.id ?? null,
       title: chat?.title ?? null,
       kind: chat?.kind ?? null,
-      identityConfidence: chat?.identityConfidence ?? null,
-      needsInspection: chat?.needsInspection ?? false,
+      ...(!c.freeRoam
+        ? {
+            identityConfidence: chat?.identityConfidence ?? null,
+            needsInspection: chat?.needsInspection ?? false,
+          }
+        : {}),
       incoming: chat?.incoming ?? '',
       handledIncoming: chat?.handledIncoming ?? '',
       outgoing: chat?.outgoing ?? '',
     },
     life: deps.store.life(),
-    ...(deps.lifeRhythm ? { lifeRhythm: deps.lifeRhythm } : {}),
+    ...(deps.lifeRhythm
+      ? {
+          lifeRhythm: c.freeRoam
+            ? {
+                phase: deps.lifeRhythm.phase,
+                phaseLabel: deps.lifeRhythm.phaseLabel,
+                localHour: deps.lifeRhythm.localHour,
+                energy: deps.lifeRhythm.energy,
+              }
+            : deps.lifeRhythm,
+        }
+      : {}),
     ...(deps.curiositySeeds?.length ? { curiositySeeds: deps.curiositySeeds } : {}),
     ...(deps.ownerNotes?.length ? { ownerNotes: deps.ownerNotes } : {}),
     ...(deps.recentSurprises?.length ? { recentSurprises: deps.recentSurprises } : {}),
@@ -524,8 +566,12 @@ export function buildDecisionPrompt(
       ? {
           verifiedRecalls: {
             items: deps.verifiedRecalls,
-            basis:
-              'ground-truth originals hydrated from local SQLite after Memory Agent review; timestamps and wording come from original records, use discretion on whether to mention them',
+            ...(c.freeRoam
+              ? {}
+              : {
+                  basis:
+                    'ground-truth originals hydrated from local SQLite after Memory Agent review; timestamps and wording come from original records, use discretion on whether to mention them',
+                }),
           },
         }
       : {}),
@@ -542,28 +588,44 @@ export function buildDecisionPrompt(
     ...(readAttachment ? { readAttachment } : {}),
     workingMemory: {
       ...workingMemory,
-      recent: workingMemory.recent.map((m) =>
-        m.kind === 'action' && m.eventId !== undefined && shownActions.has(m.eventId)
+      ...(c.freeRoam ? { interpretation: undefined } : {}),
+      currentThread: {
+        ...workingMemory.currentThread,
+        ...(c.freeRoam
           ? {
-              id: m.id,
-              eventId: m.eventId,
-              at: m.at,
-              package: m.package,
-              kind: m.kind,
-              source: m.source,
-              text: m.text,
-              actionKind: m.actionKind,
-              stage: m.stage,
-              dispatched: m.dispatched,
-              commandAcknowledged: m.commandAcknowledged,
-              participation: m.participation,
-              ...(c.freeRoam
-                ? { scene: m.scene, after: m.after, point: m.point, key: m.key, reason: m.reason }
-                : {}),
-              executionReference: 'executionProgress.attempts',
+              identity: undefined,
+              ownRecentWords: workingMemory.currentThread.ownRecentWords.map(
+                ({ interpretation: _interp, ...rest }) => rest,
+              ),
             }
-          : m,
-      ),
+          : {}),
+      },
+      recent: workingMemory.recent.map((m) => {
+        if (m.kind === 'action' && m.eventId !== undefined && shownActions.has(m.eventId)) {
+          return {
+            id: m.id,
+            eventId: m.eventId,
+            at: m.at,
+            package: m.package,
+            kind: m.kind,
+            source: m.source,
+            text: m.text,
+            actionKind: m.actionKind,
+            stage: m.stage,
+            dispatched: m.dispatched,
+            commandAcknowledged: m.commandAcknowledged,
+            participation: m.participation,
+            ...(c.freeRoam
+              ? { scene: m.scene, after: m.after, point: m.point, key: m.key, reason: m.reason }
+              : {}),
+            executionReference: 'executionProgress.attempts',
+          };
+        }
+        // 顶层 workingMemory.interpretation 已统一说明免责边界，剔除每条里重复复制的冗长 note
+        const { note: _redundantNote, ...compact } = m;
+        return compact;
+      }),
+      recalled: workingMemory.recalled.map(({ note: _redundantNote, ...compact }) => compact),
     },
     cognitiveMemory: c.cognition.enabled
       ? {
@@ -605,14 +667,21 @@ export function buildDecisionPrompt(
           localOnly: true,
         }
       : null,
-    executionProgress: promptExecution,
+    executionProgress: c.freeRoam
+      ? { attempts: promptExecution.attempts }
+      : promptExecution,
     ...(lastActionPrecheck ? { lastActionPrecheck } : {}),
     ...(stuckNotice ? { stuckNotice } : {}),
     ...(inputHint ? { inputHint } : {}),
     ...(textTargets ? { textTargets } : {}),
     ...(wakingMind ? { wakingMind } : {}),
     ...(restBreakHint ? { restBreakHint } : {}),
-    ...(deps.attentionCue ? { attentionCue: deps.attentionCue } : {}),
+    ...(() => {
+      if (!deps.attentionCue) return {};
+      if (!c.freeRoam) return { attentionCue: deps.attentionCue };
+      const { focusDrift: _ignored, ...restCue } = deps.attentionCue;
+      return Object.keys(restCue).length ? { attentionCue: restCue } : {};
+    })(),
     ...(manualWake ? { manualWake } : {}),
     ...(attentionPending.length ? { attention: attentionPending } : {}),
     assets: promptAssets,
@@ -624,55 +693,78 @@ export function buildDecisionPrompt(
     ...(attachmentReadPending ? { attachmentReadPending } : {}),
     ...(assetCandidates.items.length ? { assetCandidates } : {}),
     ...(lastMediaAudio ? { lastMediaAudio } : {}),
-    experience: {
-      ...experience,
-      ...(tipContext.tips.length
-        ? {
-            tips: tipContext.tips.map((t) => ({
-              id: t.id,
+    ...(c.freeRoam &&
+    !experience.procedures.length &&
+    !experience.recentTrials.length &&
+    !tipContext.tips.length
+      ? {}
+      : {
+          experience: {
+            ...experience,
+            ...(tipContext.tips.length
+              ? {
+                  tips: tipContext.tips.map((t) => ({
+                    id: t.id,
+                    package: t.package,
+                    title: t.title,
+                    when: t.when,
+                    how: t.how,
+                    notes: t.notes,
+                    updatedAt: t.updatedAt,
+                  })),
+                }
+              : {}),
+            ...(tipContext.evidenceIds.length ? { tipEvidenceIds: tipContext.evidenceIds } : {}),
+            recentTrials: (c.freeRoam
+              ? experience.recentTrials
+                  .filter(
+                    (t) =>
+                      !shownActions.has(t.eventId) &&
+                      (t.resultEventId === undefined || !shownResults.has(t.resultEventId)),
+                  )
+                  .slice(0, 3)
+              : experience.recentTrials
+            ).map((t) => ({
+              eventId: t.eventId,
+              resultEventId: t.resultEventId,
+              at: t.at,
               package: t.package,
-              title: t.title,
-              when: t.when,
-              how: t.how,
-              notes: t.notes,
-              updatedAt: t.updatedAt,
+              action: t.action,
+              status: c.freeRoam && t.status !== 'verified' ? 'recorded' : t.status,
+              strategy: t.strategy,
+              preconditions: t.preconditions,
+              target: t.target,
+              verificationSteps: t.verificationSteps,
+              ...(t.resultEventId !== undefined && shownResults.has(t.resultEventId)
+                ? {
+                    businessEvidenceReference: {
+                      resultEventId: t.resultEventId,
+                      source: 'executionProgress.attempts',
+                    },
+                  }
+                : { businessEvidence: t.businessEvidence }),
+              failureReason: c.freeRoam ? undefined : t.failureReason,
+              evidenceStrength: c.freeRoam && t.status !== 'verified' ? undefined : t.evidenceStrength,
             })),
-          }
-        : {}),
-      ...(tipContext.evidenceIds.length ? { tipEvidenceIds: tipContext.evidenceIds } : {}),
-      recentTrials: experience.recentTrials.map((t) => ({
-        eventId: t.eventId,
-        resultEventId: t.resultEventId,
-        at: t.at,
-        package: t.package,
-        action: t.action,
-        status: c.freeRoam && t.status !== 'verified' ? 'recorded' : t.status,
-        strategy: t.strategy,
-        preconditions: t.preconditions,
-        target: t.target,
-        verificationSteps: t.verificationSteps,
-        ...(t.resultEventId !== undefined && shownResults.has(t.resultEventId)
-          ? {
-              businessEvidenceReference: {
-                resultEventId: t.resultEventId,
-                source: 'executionProgress.attempts',
-              },
-            }
-          : { businessEvidence: t.businessEvidence }),
-        failureReason: c.freeRoam ? undefined : t.failureReason,
-        evidenceStrength: c.freeRoam && t.status !== 'verified' ? undefined : t.evidenceStrength,
-      })),
-    },
+          },
+        }),
     ...(deps.store.get('lastLearningResult')
       ? { learningFeedback: deps.store.get('lastLearningResult') }
       : {}),
     ...(deps.store.get('lastTipResult') ? { tipFeedback: deps.store.get('lastTipResult') } : {}),
-    executionReflection: deps.executionProgress.reflection(
-      o,
-      deps.store.activeGoal()?.id ?? null,
-    ),
+    executionReflection: (() => {
+      const ref = deps.executionProgress.reflection(o, deps.store.activeGoal()?.id ?? null);
+      if (!c.freeRoam) return ref;
+      const { interpretation: _interp, ...compactRef } = ref as any;
+      return compactRef;
+    })(),
     lifePlans: deps.continuity.context(),
-    activityOverview: deps.livedMemory.activityOverview(o.serial),
+    activityOverview: (() => {
+      const ov = deps.livedMemory.activityOverview(o.serial);
+      if (!c.freeRoam) return ov;
+      const { source: _src, ...compactOv } = ov as any;
+      return compactOv;
+    })(),
     ...(recalled.length ? { recalledNotebook: recalled } : {}),
     ...(deps.pendingMedia
       ? {
@@ -715,9 +807,9 @@ export function buildDecisionPrompt(
               lastSeenAt: p.lastSeenAt,
             },
       ),
-    recentDiary: deps.store.journalEntries(3).map((d) => ({
+    recentDiary: deps.store.journalEntries(4).map((d) => ({
       ...d,
-      content: d.content.slice(0, 220),
+      content: d.content.slice(0, 400),
     })),
     ...(!c.cognition.enabled
       ? {
@@ -746,6 +838,14 @@ export function buildDecisionPrompt(
           // Host pause/resume switches are UI lifecycle logs; exposing old 'paused' entries tricks models into resting.
           if (e.kind === 'runtime-control') return false;
           if (e.kind === 'action-interrupted' && idx < lastResumeIdx) return false;
+          // 自由模式下剔除已被 workingMemory / executionProgress 展示的纯指针壳子条目，减少上下文噪音
+          if (
+            c.freeRoam &&
+            (shownMoments.has(e.kind + ':' + e.id) ||
+              (e.kind === 'action-result' && shownActions.has(e.data.event)))
+          ) {
+            return false;
+          }
           return true;
         })
         .map((e) => ({
@@ -777,7 +877,12 @@ export function buildDecisionPrompt(
     ...(deps.timingContext ? { timingContext: deps.timingContext } : {}),
     ...(deps.lastActionDelta ? { lastActionDelta: deps.lastActionDelta } : {}),
     ...(deps.suspendedIntent ? { suspendedIntent: deps.suspendedIntent } : {}),
-    ...(deps.uiStateGraph ? { uiStateGraph: deps.uiStateGraph } : {}),
+    ...(deps.uiStateGraph &&
+    (!c.freeRoam ||
+      deps.uiStateGraph.stuckLoops.length > 0 ||
+      deps.uiStateGraph.knownOutgoing.length > 0)
+      ? { uiStateGraph: deps.uiStateGraph }
+      : {}),
     ...(deps.visualMemories?.length ? { visualMemories: deps.visualMemories } : {}),
     ...(deps.desktopCoListen?.length ? { desktopCoListen: deps.desktopCoListen } : {}),
   };

@@ -326,6 +326,51 @@ test('direct API surfaces SSE/200 error payloads and explicit incomplete finish 
         err.code === 'INCOMPLETE_RESPONSE' &&
         /缺少 finish_reason/.test(err.message),
     );
+
+    // 6. Leading closed <think>...</think> blocks mixed into content are stripped before parsing.
+    contentType = 'text/event-stream';
+    responseBody =
+      'data: {"choices":[{"delta":{"content":"<think>\\nChecking [540, 1200] and draft {\\"a\\":1}\\n</think>\\n"}}]}\n\n' +
+      'data: {"choices":[{"delta":{"content":"{\\"reason\\":\\"ok\\",\\"outcome\\":\\"rest\\"}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":20}}\n\n' +
+      'data: [DONE]\n\n';
+    const strippedStream = await model.generate(streamInput);
+    assert.equal(strippedStream.text, '{"reason":"ok","outcome":"rest"}');
+
+    // 7. Non-stream JSON with multiple leading <think> blocks strips them; think-only yields EMPTY_RESPONSE.
+    contentType = 'application/json';
+    responseBody = JSON.stringify({
+      choices: [
+        {
+          message: { content: '  <THINK>step [1]</THINK>\n<think>draft {}</think>\n{"reason":"ok","outcome":"rest"}' },
+          finish_reason: 'stop',
+        },
+      ],
+      usage: { prompt_tokens: 10, completion_tokens: 12 },
+    });
+    const strippedJson = await model.generate({ ...streamInput, stream: false });
+    assert.equal(strippedJson.text, '{"reason":"ok","outcome":"rest"}');
+
+    responseBody = JSON.stringify({
+      choices: [{ message: { content: '<think>only reasoning, no final answer</think>' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 10, completion_tokens: 8 },
+    });
+    await assert.rejects(
+      () => model.generate({ ...streamInput, stream: false }),
+      (err: any) => err.code === 'EMPTY_RESPONSE',
+    );
+
+    // 8. JSON content quoting <think> inside a string value is untouched.
+    responseBody = JSON.stringify({
+      choices: [
+        {
+          message: { content: '{"reason":"正文提到 <think> 标签","outcome":"rest"}' },
+          finish_reason: 'stop',
+        },
+      ],
+      usage: { prompt_tokens: 10, completion_tokens: 12 },
+    });
+    const quotedThink = await model.generate({ ...streamInput, stream: false });
+    assert.equal(quotedThink.text, '{"reason":"正文提到 <think> 标签","outcome":"rest"}');
   } finally {
     await new Promise<void>((resolve) => {
       server.close(() => resolve());

@@ -103,6 +103,12 @@ final class OfflineMandarinAsr {
         try { return new PlaybackRecognition(new Recognizer(model, (float) SAMPLE_RATE)); }
         catch (IOException | RuntimeException | LinkageError e) { playbackBusy.set(false); throw e; }
     }
+    /** Reserves the shared mic/PCM gate without starting on-device Vosk when host ASR is enabled. */
+    synchronized AutoCloseable acquirePlaybackGate() {
+        if (activeSession != null || !playbackBusy.compareAndSet(false, true)) throw new IllegalStateException("busy");
+        final java.util.concurrent.atomic.AtomicBoolean released = new java.util.concurrent.atomic.AtomicBoolean();
+        return () -> { if (released.compareAndSet(false, true)) playbackBusy.set(false); };
+    }
     final class PlaybackRecognition implements AutoCloseable {
         private final Recognizer recognizer;
         private final StringBuilder text = new StringBuilder();

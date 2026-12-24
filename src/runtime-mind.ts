@@ -139,7 +139,11 @@ export function parseTickDecision(
       try {
         d.action = parseAction(d.action, freeRoam);
       } catch {
-        throw new ModelResponseFormatError('invalid-action');
+        const rawKind =
+          d.action && typeof d.action === 'object' && typeof (d.action as any).kind === 'string'
+            ? String((d.action as any).kind)
+            : undefined;
+        throw new ModelResponseFormatError('invalid-action', rawKind);
       }
     }
     if (d.goal && (typeof d.goal.title !== 'string' || typeof d.goal.reason !== 'string'))

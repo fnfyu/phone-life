@@ -32,6 +32,8 @@ export interface TimingContextFact {
   lastActionPostObserveMs: number | null;
   screenStableMs: number | null;
   screenChangesSinceLastDecision: number;
+  recentTimelineFrames?: number;
+  liveMotionDetected?: boolean;
 }
 
 const cleanText = (value: string | undefined) =>
@@ -191,6 +193,19 @@ export function buildTimingContext(params: {
     params.screenStableSinceMs !== null
       ? Math.max(0, Math.round(params.nowMs - params.screenStableSinceMs))
       : null;
+  const changes = Math.max(0, params.screenChangesSinceLastDecision);
+  const timeline = params.observation.timing?.timeline;
+  const recentTimelineFrames =
+    timeline && Number.isFinite(timeline.timelineFrames) && timeline.timelineFrames >= 0
+      ? Math.round(timeline.timelineFrames)
+      : undefined;
+  const timelineActive =
+    timeline !== undefined &&
+    Number.isFinite(timeline.stableMs) &&
+    timeline.stableMs < 3000 &&
+    ((recentTimelineFrames ?? 0) >= 4 || changes >= 4);
+  const liveMotionDetected =
+    timelineActive || (changes >= 4 && (screenStableMs === null || screenStableMs < 3000));
   return {
     observationAgeMs,
     secondsSinceLastAction,
@@ -200,6 +215,8 @@ export function buildTimingContext(params: {
     lastActionPostObserveMs:
       params.lastActionPostObserveMs !== null ? Math.round(params.lastActionPostObserveMs) : null,
     screenStableMs,
-    screenChangesSinceLastDecision: Math.max(0, params.screenChangesSinceLastDecision),
+    screenChangesSinceLastDecision: changes,
+    ...(recentTimelineFrames !== undefined ? { recentTimelineFrames } : {}),
+    ...(liveMotionDetected ? { liveMotionDetected: true } : {}),
   };
 }

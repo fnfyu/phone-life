@@ -458,7 +458,7 @@ class Controller:
                        perception=perception, free_roam=free_roam, data_consent=data_consent,
                        post_action=post_action, baseline_visual_sha=baseline_visual_sha)
 
-    def _portal_input(self, serial: str, text: str) -> bool:
+    def _portal_input(self, serial: str, text: str, *, clear: bool = False) -> bool:
         # Anonymous transport recovery cannot safely pin an HTTP forward to the
         # checked device. Choose the existing guarded Accessibility path BEFORE
         # sending any text or reading a Portal token (not a retry/fallback after input).
@@ -480,7 +480,7 @@ class Controller:
         if not port_raw.isdigit() or not 1 <= int(port_raw) <= 65535:
             raise ControllerError("PORTAL_FORWARD_FAILED", "ADB did not allocate a valid loopback forward")
         try:
-            body = urllib.parse.urlencode({"base64_text": encoded, "clear": "false"}).encode("ascii")
+            body = urllib.parse.urlencode({"base64_text": encoded, "clear": "true" if clear else "false"}).encode("ascii")
             req = urllib.request.Request(f"http://127.0.0.1:{port_raw}/keyboard/input", data=body,
                 headers={"Authorization": "Bearer " + match.group(1), "Content-Type": "application/x-www-form-urlencoded"}, method="POST")
             # Disable ambient proxy settings and redirects: token stays on loopback.
@@ -741,6 +741,14 @@ class Controller:
                     transport = "android-accessibility-set-text"
             except Exception:
                 pass
+            if not cleared:
+                # Portal IME native InputConnection clear works reliably on WeChat/Flutter self-drawn editors.
+                try:
+                    if self._portal_input(serial, "", clear=True):
+                        cleared = True
+                        transport = "portal-http-clear"
+                except Exception:
+                    pass
             if not cleared:
                 # Universal fallback: Ctrl+A (KEYCODE_CTRL_LEFT=113 + KEYCODE_A=29) followed by DEL (67).
                 self.adb.run(serial, ["shell", "input keycombination 113 29; sleep 0.08; input keyevent 67"], timeout=8)

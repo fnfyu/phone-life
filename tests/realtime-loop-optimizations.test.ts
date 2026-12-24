@@ -206,6 +206,39 @@ test('computeScreenDelta and verifyScreenTarget report launch verification and s
   assert.equal(timing.observationAgeMs, 350);
   assert.equal(timing.secondsSinceLastAction, 2.4);
   assert.equal(timing.screenChangesSinceLastDecision, 2);
+  assert.equal(timing.liveMotionDetected, undefined);
+
+  const liveVideoObs = makeObs({
+    package: 'com.example.piliplus',
+    observedAt: after.observedAt,
+    timing: {
+      uiMs: 50,
+      captureAndTransferMs: 30,
+      imageEncodingMs: 2,
+      guardAndMetadataMs: 40,
+      totalMs: 122,
+      imageBytes: 300000,
+      timeline: {
+        timelineFrames: 16,
+        timelineBytes: 8000000,
+        changeCount: 15,
+        stableMs: 120,
+        latestAgeMs: 60,
+      },
+    },
+  });
+  const liveTiming = buildTimingContext({
+    nowMs: Date.parse(after.observedAt) + 100,
+    observation: liveVideoObs,
+    lastActionSettledAtMs: Date.parse(after.observedAt) - 2000,
+    lastThinkMs: 1500,
+    lastActionDispatchMs: 180,
+    lastActionPostObserveMs: 420,
+    screenStableSinceMs: Date.parse(after.observedAt) - 120,
+    screenChangesSinceLastDecision: 15,
+  });
+  assert.equal(liveTiming.recentTimelineFrames, 16);
+  assert.equal(liveTiming.liveMotionDetected, true);
 });
 
 test('snapModelCoordinateToTarget snaps compact unique controls and OCR boxes while rejecting CustomCanvas and semantic mismatches', () => {

@@ -872,7 +872,7 @@ export async function performRuntimeAction(
     serial: c.serial,
     package: result.session.package,
     frames: alignedFrames,
-    expiresAt: Date.now() + 120000,
+    expiresAt: Date.now() + 180000,
   });
   return {
     kind: 'watch',
@@ -1025,6 +1025,7 @@ export async function collectMediaPreRoll(
   signal.throwIfAborted();
   let alignedFrames = result.frames;
   if (c.allowInternalAudio && c.allowContinuousHearing && deps.hearing?.isActiveFor(clip.package)) {
+    await deps.hearing.poll().catch(() => {});
     const startedMs = Date.parse(result.session.startedAt);
     const endedMs = Date.parse(result.session.endedAt);
     const summary = deps.hearing.windowSummary(
@@ -1040,6 +1041,8 @@ export async function collectMediaPreRoll(
         result.session.endedAt,
         summary,
       );
+      deps.store.set('lastMediaAudio', summary);
+      deps.store.event('internal-audio-observed', summary, null, summary.package ?? null);
     }
   }
   deps.setPendingMedia({
@@ -1047,7 +1050,7 @@ export async function collectMediaPreRoll(
     serial: c.serial,
     package: clip.package,
     frames: alignedFrames,
-    expiresAt: Date.now() + 120000,
+    expiresAt: Date.now() + 180000,
   });
   traceStage('media-preroll', {
     status: 'queued',

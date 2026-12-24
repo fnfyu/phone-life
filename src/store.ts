@@ -302,11 +302,12 @@ export class Store {
     );
   }
   activityHistory(pkg: string) {
+    const crossCutoff = new Date(Date.now() - 15 * 60_000).toISOString();
     return this.db
       .prepare(
-        "SELECT * FROM events WHERE kind IN ('action-result','action-error','action-verification-deferred','action-interrupted','action-position-missing','decision','rest','goal-created','goal-updated') AND (package IS NULL OR package='' OR package=?) ORDER BY id DESC LIMIT 6",
+        "SELECT * FROM events WHERE kind IN ('action-result','action-error','action-verification-deferred','action-interrupted','action-position-missing','decision','rest','goal-created','goal-updated') AND (package IS NULL OR package='' OR package=? OR (at>=? AND kind IN ('decision','action-result'))) ORDER BY id DESC LIMIT 12",
       )
-      .all(pkg)
+      .all(pkg, crossCutoff)
       .map((r: any) => ({ ...r, data: JSON.parse(r.data) }));
   }
   socialSendCount(since: string) {

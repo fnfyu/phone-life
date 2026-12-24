@@ -164,7 +164,7 @@ class Keyframes:
 def _capture_from_timeline(controller, serial, stream, package, params, duration, maximum):
     from android_controller import ControllerError
     lookback_ms = params.get('lookbackMs')
-    frame_cap = min(maximum, 20)
+    frame_cap = min(maximum, 12)
     now_mono = time.monotonic()
     wall = time.time()
     if isinstance(lookback_ms, int) and 500 <= lookback_ms <= 30000:

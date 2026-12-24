@@ -26,6 +26,8 @@ export interface GenerationInput {
   };
   selection: Selection;
   prompt: string;
+  /** Sliding multi-turn text history (recent turns across apps, without re-sending old screenshots). */
+  conversationHistory?: Array<{ role: 'user' | 'assistant'; content: string }>;
   screenshot?: string;
   frames?: { at: string; screenshot: string; sampleCount?: number; audioCaption?: string }[];
   /** Imported material/page images, never phone-action coordinates or video frames. */

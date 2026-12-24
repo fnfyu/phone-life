@@ -6,6 +6,7 @@ import {
   JSON_DECISION_SYSTEM,
   type GenerationResult,
 } from './model.js';
+import { stripLeadingThinkBlocks } from './model-response.js';
 
 export interface VisionConfig {
   enabled: boolean;
@@ -363,7 +364,7 @@ export class VisionModel {
     const result: GenerationResult = {
       text:
         typeof json.choices?.[0]?.message?.content === 'string'
-          ? json.choices[0].message.content
+          ? stripLeadingThinkBlocks(json.choices[0].message.content)
           : '',
       inputTokens: usageKnown ? usage.prompt_tokens : 0,
       outputTokens: usageKnown ? usage.completion_tokens : 0,

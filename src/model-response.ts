@@ -8,7 +8,11 @@ const formatDetails={
 /** A format failure retains only a fixed diagnostic, never the model body or a raw preview. */
 export class ModelResponseFormatError extends Error {
  readonly code='MODEL_RESPONSE_FORMAT';
- constructor(readonly issue:keyof typeof formatDetails='invalid-json'){super(formatDetails[issue]);this.name='ModelResponseFormatError';}
+ constructor(readonly issue:keyof typeof formatDetails='invalid-json', readonly actionKind?:string){
+  const safeKind=typeof actionKind==='string'&&/^[a-z0-9_]{1,32}$/i.test(actionKind)?actionKind:undefined;
+  super(safeKind?`${formatDetails[issue]}（kind=${safeKind}）`:formatDetails[issue]);
+  this.name='ModelResponseFormatError';
+ }
 }
 
 /** Normal mode accepts a whole JSON object or one standard fence; free mode also
@@ -60,4 +64,19 @@ export function validateMemorySummary(value:unknown):string {
  const normalized=value.normalize('NFKC');
  if(UNTRUSTED_PROTOCOL_OR_UPSTREAM_WARNING.test(normalized))throw new ModelResponseFormatError();
  return value.trim();
+}
+
+/** 剥离部分 OpenAI 兼容网关混入正文开头、成对闭合的 <think>...</think> 思考块。 */
+export function stripLeadingThinkBlocks(value: string): string {
+  let rest = value;
+  let stripped = false;
+  while (true) {
+    const trimmed = rest.trimStart();
+    if (!/^<think>/i.test(trimmed)) break;
+    const close = trimmed.search(/<\/think>/i);
+    if (close < 0) break;
+    rest = trimmed.slice(close + '</think>'.length);
+    stripped = true;
+  }
+  return stripped ? rest.trimStart() : value;
 }

@@ -159,6 +159,7 @@ export interface HearingOptions {
   asrAdapter?: HearingAsrAdapter;
   clock?: HearingClock;
   pollMs?: number;
+  leaseMs?: number;
   windowMs?: number;
   overlapMs?: number;
   contextMs?: number;
@@ -174,6 +175,7 @@ const clock: HearingClock = {
 export class ContinuousHearing {
   private readonly clock: HearingClock;
   private readonly pollMs: number;
+  private readonly leaseMs: number;
   private readonly windowSamples: number;
   private readonly overlapSamples: number;
   private readonly contextMs: number;
@@ -220,11 +222,18 @@ export class ContinuousHearing {
     asrModelLoadMs: null,
   };
   constructor(private readonly options: HearingOptions) {
-    for (const value of [options.pollMs, options.windowMs, options.overlapMs, options.contextMs])
+    for (const value of [
+      options.pollMs,
+      options.leaseMs,
+      options.windowMs,
+      options.overlapMs,
+      options.contextMs,
+    ])
       if (value !== undefined && !Number.isFinite(value))
         throw new Error('Hearing timing options must be finite');
     this.clock = options.clock ?? clock;
     this.pollMs = Math.max(250, Math.min(options.pollMs ?? 2000, 4000));
+    this.leaseMs = Math.round(Math.max(5000, Math.min(options.leaseMs ?? 20000, 30000)));
     this.windowSamples = Math.round(
       Math.max(4000, Math.min(options.windowMs ?? 16000, 30000)) * 16,
     );
@@ -265,7 +274,7 @@ export class ContinuousHearing {
     try {
       const result = await this.options.device.hearing(
         'hearing-start',
-        { package: packageName, leaseMs: 20000, hostProcessing: this.hostProcessing() },
+        { package: packageName, leaseMs: this.leaseMs, hostProcessing: this.hostProcessing() },
         signal,
       );
       if (generation !== this.generation) {
@@ -571,12 +580,13 @@ export class ContinuousHearing {
   async tick(): Promise<void> {
     if (!this.hostProcessing()) this.disableHostProcessing();
     if (!this.status.active) return;
-    if (this.clock.now() - this.lastRenew >= 20000) {
+    if (this.clock.now() - this.lastRenew >= this.leaseMs) {
       await this.stop('lease-expired');
       return;
     }
     const jobs: Promise<void>[] = [];
-    if (this.clock.now() - this.lastRenew >= 8000 && !this.renewing) jobs.push(this.renew());
+    const renewInterval = Math.min(8000, Math.floor(this.leaseMs * 0.4));
+    if (this.clock.now() - this.lastRenew >= renewInterval && !this.renewing) jobs.push(this.renew());
     if (this.clock.now() - this.lastPoll >= this.pollMs && !this.polling) jobs.push(this.poll());
     await Promise.all(jobs);
   }
@@ -683,7 +693,7 @@ export class ContinuousHearing {
     try {
       const result = await this.options.device.hearing(
         'hearing-renew',
-        { sessionId: session, leaseMs: 20000, hostProcessing: this.hostProcessing() },
+        { sessionId: session, leaseMs: this.leaseMs, hostProcessing: this.hostProcessing() },
         this.controller.signal,
       );
       if (generation === this.generation && this.acceptResult(result, session))
@@ -691,7 +701,8 @@ export class ContinuousHearing {
     } catch (error) {
       if (generation === this.generation) {
         this.status.reason = 'lease-renew-failed: ' + this.error(error);
-        if (this.clock.now() - this.lastRenew >= 18000) void this.stop('lease-renew-failed');
+        if (this.clock.now() - this.lastRenew >= this.leaseMs - 2000)
+          void this.stop('lease-renew-failed');
       }
     } finally {
       if (generation === this.generation) this.renewing = false;

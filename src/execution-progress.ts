@@ -1030,7 +1030,7 @@ export class ExecutionProgress {
   }
   context() {
     return {
-      attempts: this.attempts().slice(0, 8),
+      attempts: this.attempts().slice(0, 12),
       blockedMethods: this.blockedMethods().slice(0, 8),
       interpretation:
         'blockedMethods是搁置清单：含failCount累计失败次数与retryAt到期时间，到期后允许再试一轮；NOT_DISPATCHED仅表示有未派发证据；DISPATCH_OUTCOME_UNKNOWN可能已执行；ACKNOWLEDGED_OUTCOME_UNKNOWN已确认命令返回但业务结果未知，不是没执行；VERIFIED仅验证所列操作结果，不等于整个目标达成。',
@@ -1039,7 +1039,7 @@ export class ExecutionProgress {
   freeContext() {
     return {
       attempts: this.attempts()
-        .slice(0, 5)
+        .slice(0, 12)
         .map((a) => ({
           id: a.id,
           event: a.event,

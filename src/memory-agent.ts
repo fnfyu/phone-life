@@ -862,8 +862,18 @@ export class MemoryAgent {
           );
         }
       })
-      .catch(() => {
-        /* Budget timeouts or reviewer errors degrade silently without blocking the main brain. */
+      .catch((err) => {
+        if (!finished) {
+          this.store.event(
+            'memory-agent-bg-failed',
+            {
+              error: redact(String(err)).slice(0, 180),
+              totalBudgetMs,
+            },
+            null,
+            input.package,
+          );
+        }
       })
       .finally(() => {
         this.inflightTasks.delete(backgroundTracker);

@@ -64,6 +64,8 @@ test('free-roam decision prompt keeps shared protocol boundaries without leaking
   assert.equal(prompt.includes('allowAutoMessages开启时仅授权发QQ/微信普通文字'), false);
   assert.equal(prompt.includes('金额输入逐次审批'), false);
   assert.equal(prompt.includes('低电量、高温与预算限制照常生效'), false);
+  assert.equal(prompt.includes('眼睛酸/先飘一会儿'), false);
+  assert.equal(prompt.includes('B站/PiliPlus'), false);
   assert.match(prompt, /restSeconds\?:number/);
   assert.match(prompt, /outcome:'continue'\|'completed'\|'failed'\|'abandoned'\|'rest'/);
 });

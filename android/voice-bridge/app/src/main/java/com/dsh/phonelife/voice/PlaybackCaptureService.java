@@ -34,6 +34,7 @@ public final class PlaybackCaptureService extends Service {
     private static final int NOTIFICATION_ID = 71, RATE = 16000;
     private static volatile PlaybackCaptureService current;
     private final AtomicBoolean busy = new AtomicBoolean();
+    private final Object busyLock = new Object();
     private volatile MediaProjection projection;
     private volatile RecordingWindow recordingWindow;
     private volatile ContinuousHearingSession hearing;
@@ -223,6 +224,24 @@ public final class PlaybackCaptureService extends Service {
         return () -> handler.removeCallbacks(action);
     }
 
+    private void awaitBusyRelease(long timeoutMs) {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        synchronized (busyLock) {
+            while (busy.get()) {
+                long remaining = deadline - SystemClock.elapsedRealtime();
+                if (remaining <= 0) break;
+                try { busyLock.wait(remaining); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
+            }
+        }
+    }
+    private void releaseBusy() {
+        synchronized (busyLock) {
+            busy.set(false);
+            busyLock.notifyAll();
+        }
+    }
+
     private void stopContinuous(String reason) {
         ContinuousHearingSession session = hearing;
         if (session != null) session.stop(reason);
@@ -262,6 +281,10 @@ public final class PlaybackCaptureService extends Service {
         synchronized (service) {
             // A changed target invalidates the old generation immediately. Never overlap old cleanup.
             if (service.hearing != null && service.hearing.active()) service.hearing.stop("replaced");
+        }
+        if (service.busy.get()) service.awaitBusyRelease(1500);
+        synchronized (service) {
+            if (service.hearing != null && service.hearing.active()) service.hearing.stop("replaced");
             denied = service.hearingPermissionFailure(context, grant, target, uid);
             if (denied != null) return hearingBase(denied);
             if (!service.busy.compareAndSet(false, true)) return hearingBase("busy");
@@ -275,7 +298,7 @@ public final class PlaybackCaptureService extends Service {
                 Thread worker = new Thread(() -> service.runContinuous(context.getApplicationContext(), grant, session), "phone-life-continuous-playback");
                 worker.setDaemon(true); worker.start();
             } catch (Exception | Error e) {
-                service.stopContinuous("startup_failed"); service.busy.set(false); return hearingBase("startup_failed");
+                service.stopContinuous("startup_failed"); service.releaseBusy(); return hearingBase("startup_failed");
             }
         }
         return accepted;
@@ -321,11 +344,13 @@ public final class PlaybackCaptureService extends Service {
     private void runContinuous(android.content.Context context, MediaProjection grant, ContinuousHearingSession session) {
         AudioRecord audio = null; RecordingWindow window = null;
         OfflineMandarinAsr.PlaybackRecognition recognition = null;
+        AutoCloseable playbackGate = null;
         Thread decoder = null;
         byte[] pcm = new byte[3200];
         try {
             if (!session.active()) return;
-            recognition = OfflineMandarinAsr.get(context).openPlaybackRecognition();
+            if (session.hostProcessing) playbackGate = OfflineMandarinAsr.get(context).acquirePlaybackGate();
+            else recognition = OfflineMandarinAsr.get(context).openPlaybackRecognition();
             if (!session.active()) return;
             int uid = session.uid;
             AudioPlaybackCaptureConfiguration configuration = new AudioPlaybackCaptureConfiguration.Builder(grant)
@@ -343,9 +368,11 @@ public final class PlaybackCaptureService extends Service {
             final RecordingWindow held = window;
             if (!session.bindHardware(held::closeLeased) || !session.startHardware(() -> held.startLeased(recording::startRecording))) return;
             if (audio.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) { session.stop("audio_start_failed"); return; }
-            final OfflineMandarinAsr.PlaybackRecognition streamRecognition = recognition;
-            decoder = new Thread(() -> decodeContinuous(session, streamRecognition), "phone-life-continuous-vosk");
-            decoder.setDaemon(true); decoder.start();
+            if (recognition != null) {
+                final OfflineMandarinAsr.PlaybackRecognition streamRecognition = recognition;
+                decoder = new Thread(() -> decodeContinuous(session, streamRecognition), "phone-life-continuous-vosk");
+                decoder.setDaemon(true); decoder.start();
+            }
             AudioManager volume = context.getSystemService(AudioManager.class);
             long samples = 0, lastRead = SystemClock.elapsedRealtime();
             while (session.active()) {
@@ -363,15 +390,15 @@ public final class PlaybackCaptureService extends Service {
                 if (count % 2 != 0) { session.stop("audio_format_invalid"); break; }
                 lastRead = now;
                 session.pcm(pcm, count, samples, volumeStart, mutedStart, volume.getStreamVolume(AudioManager.STREAM_MUSIC), volume.isStreamMute(AudioManager.STREAM_MUSIC));
-                session.offerDecode(pcm, count, samples / 16, (samples + count / 2) / 16);
+                if (recognition != null) session.offerDecode(pcm, count, samples / 16, (samples + count / 2) / 16);
                 samples += count / 2;
                 java.util.Arrays.fill(pcm, (byte)0);
             }
         } catch (SecurityException e) { session.stop("capture_denied"); }
         catch (IllegalStateException e) {
             OfflineMandarinAsr asr = OfflineMandarinAsr.get(context);
-            if (recognition == null && asr.getModelState() != OfflineMandarinAsr.ModelState.READY) session.stop(asr.getModelState() == OfflineMandarinAsr.ModelState.LOADING ? "asr_model_loading" : asr.getModelFailureStatus());
-            else session.stop(asr.isBusy() && recognition == null ? "busy" : "asr_or_capture_not_ready");
+            if (!session.hostProcessing && recognition == null && asr.getModelState() != OfflineMandarinAsr.ModelState.READY) session.stop(asr.getModelState() == OfflineMandarinAsr.ModelState.LOADING ? "asr_model_loading" : asr.getModelFailureStatus());
+            else session.stop(asr.isBusy() && recognition == null && playbackGate == null ? "busy" : "asr_or_capture_not_ready");
         }
         catch (Exception | LinkageError e) { session.stop("capture_failed"); }
         finally {
@@ -387,7 +414,8 @@ public final class PlaybackCaptureService extends Service {
                 try { decoder.join(); } catch (InterruptedException e) { interrupted = true; }
             }
             if (recognition != null) { try { recognition.close(); } catch (RuntimeException | LinkageError ignored) { } }
-            synchronized (this) { busy.set(false); }
+            if (playbackGate != null) { try { playbackGate.close(); } catch (Exception | LinkageError ignored) { } }
+            synchronized (this) { releaseBusy(); }
             if (interrupted) Thread.currentThread().interrupt();
         }
     }
@@ -524,7 +552,7 @@ public final class PlaybackCaptureService extends Service {
                     }
                 }
                 if (service.recordingWindow == window) service.recordingWindow = null;
-                service.busy.set(false);
+                service.releaseBusy();
             }
             if (result.has("captureStartedAt") && !result.has("captureFinishedAt")) result.put("captureFinishedAt", window != null && window.stoppedAt() != null ? window.stoppedAt() : Instant.now().toString());
             result.put("finishedAt", Instant.now().toString()).put("elapsedMs", SystemClock.elapsedRealtime() - start)

@@ -182,6 +182,8 @@ export class Runtime {
   private hearingSync: Promise<void> = Promise.resolve();
   private hearingConfigKey?: string;
   private hearingTargetPackage: string | null = null;
+  private hearingLastRetryAt = 0;
+  private captureControlReady: Promise<void> = Promise.resolve();
   private pendingFeedback?: { serial: string; package: string; frame: TimedFrame };
   private carryOverObservation?: {
     observation: Observation;
@@ -197,6 +199,7 @@ export class Runtime {
   private lastObservedFingerprint: string | null = null;
   private screenStableSinceMs: number | null = null;
   private screenChangesSinceLastDecision = 0;
+  private lastTimelineChangeCount: number | null = null;
   private inThinkingPhase = false;
   private suspendedIntent: {
     goalId?: string | null;
@@ -234,6 +237,7 @@ export class Runtime {
         ? new ContinuousHearing({
             device: { hearing: (command, args, signal) => device.hearing!(command, args, signal) },
             asrAdapter: dependencies.asrAdapter,
+            leaseMs: 30000,
             windowMs: 6000,
             overlapMs: 1500,
             hostProcessing: () => this.localHearingAllowed(),
@@ -270,6 +274,7 @@ export class Runtime {
     this.cognitionMaintenance = new RuntimeCognitionMaintenance({
       store,
       cognition: this.cognition,
+      continuity: this.continuity,
       livedMemory: this.livedMemory,
       experience: this.experience,
       selfEvolution: this.selfEvolution,
@@ -281,6 +286,7 @@ export class Runtime {
       notebook: this.notebook,
       askSummary: (prompt, config, signal) => this.ask(prompt, config, signal, undefined, true),
       backup: () => this.backup(),
+      backfillVisualMemory: () => this.visualMemory.backfillMissingVectors(12),
       mode: () => this.mode(),
       isDisposed: () => this.disposed,
     });
@@ -422,12 +428,31 @@ export class Runtime {
       if (this.hearingConfigKey !== undefined && this.hearingConfigKey !== key) {
         await hearing.target(null);
         this.hearingTargetPackage = null;
+        this.hearingLastRetryAt = 0;
       }
       this.hearingConfigKey = key;
-      if (target !== this.hearingTargetPackage) {
-        await hearing.target(target);
-        this.hearingTargetPackage = target;
+      if (target === null) {
+        if (this.hearingTargetPackage !== null || hearing.context().status.active) {
+          await hearing.target(null);
+        }
+        this.hearingTargetPackage = null;
+        this.hearingLastRetryAt = 0;
+        return;
       }
+      const targetChanged = target !== this.hearingTargetPackage;
+      if (!targetChanged && hearing.isActiveFor(target)) return;
+      if (!targetChanged) {
+        const now = Date.now();
+        if (now - this.hearingLastRetryAt < 5000) return;
+        this.hearingLastRetryAt = now;
+      } else {
+        this.hearingLastRetryAt = Date.now();
+      }
+      await this.captureControlReady;
+      if (this.mode() !== 'running' || this.disposed) return;
+      await hearing.target(target);
+      this.hearingTargetPackage = target;
+      if (hearing.isActiveFor(target)) this.hearingLastRetryAt = 0;
     });
     this.hearingSync = work.catch((error) => {
       if (!this.disposed)
@@ -449,9 +474,14 @@ export class Runtime {
       c.serial &&
       c.dedicatedDeviceConfirmed
     )
-      void this.device.captureControl?.('resume').catch((e) => {
-        if (!this.disposed) this.store.event('capture-control-error', { error: redact(String(e)) });
-      });
+      this.captureControlReady = Promise.resolve(
+        this.device.captureControl?.('resume'),
+      )
+        .then(() => {})
+        .catch((e) => {
+          if (!this.disposed)
+            this.store.event('capture-control-error', { error: redact(String(e)) });
+        });
     if (c.serial && c.dataConsent && c.allowNotificationAwareness)
       void this.device.bridgeConfigure?.(true).catch((e) => {
         if (!this.disposed)
@@ -469,6 +499,16 @@ export class Runtime {
     this.pollingAttention = true;
     try {
       const c = this.store.config();
+      if (
+        this.mode() === 'running' &&
+        c.allowContinuousHearing &&
+        c.allowInternalAudio &&
+        c.dataConsent &&
+        this.hearing &&
+        this.lastObservation &&
+        !this.hearing.context().status.active
+      )
+        this.syncHearing();
       if (
         !c.allowNotificationAwareness ||
         !c.dataConsent ||
@@ -525,12 +565,27 @@ export class Runtime {
   }
   private trackScreenStability(o: Observation, nowMs = Date.now()) {
     const combined = `${o.package}|${o.fingerprint}|${o.visualFingerprint ?? ''}`;
+    let discreteDelta = 0;
     if (this.lastObservedFingerprint === null || this.lastObservedFingerprint !== combined) {
-      if (this.lastObservedFingerprint !== null) this.screenChangesSinceLastDecision += 1;
+      if (this.lastObservedFingerprint !== null) discreteDelta = 1;
       this.lastObservedFingerprint = combined;
       this.screenStableSinceMs = nowMs;
     }
     const timeline = o.timing?.timeline;
+    let timelineDelta = 0;
+    if (timeline && Number.isFinite(timeline.changeCount) && timeline.changeCount >= 0) {
+      if (
+        this.lastTimelineChangeCount !== null &&
+        timeline.changeCount >= this.lastTimelineChangeCount
+      ) {
+        timelineDelta = timeline.changeCount - this.lastTimelineChangeCount;
+      } else {
+        // Stream freshly started or restarted: count changes already observed in this stream.
+        timelineDelta = timeline.changeCount;
+      }
+      this.lastTimelineChangeCount = timeline.changeCount;
+    }
+    this.screenChangesSinceLastDecision += Math.max(discreteDelta, timelineDelta);
     if (timeline && Number.isFinite(timeline.stableMs) && timeline.stableMs >= 0) {
       const derivedStableSince = nowMs - timeline.stableMs;
       if (this.screenStableSinceMs === null || derivedStableSince > this.screenStableSinceMs) {
@@ -609,8 +664,12 @@ export class Runtime {
     this.lastVisualTitle = undefined;
     this.lastVisualPackage = undefined;
     if (this.store.config().allowInternalAudio)
-      void this.device
-        .captureControl?.(mode === 'running' ? 'resume' : mode === 'emergency' ? 'revoke' : 'pause')
+      this.captureControlReady = Promise.resolve(
+        this.device.captureControl?.(
+          mode === 'running' ? 'resume' : mode === 'emergency' ? 'revoke' : 'pause',
+        ),
+      )
+        .then(() => {})
         .catch((e) => {
           if (!this.disposed)
             this.store.event('capture-control-error', { error: redact(String(e)) });
@@ -618,6 +677,7 @@ export class Runtime {
     const previousMode = this.mode();
     this.store.set('mode', mode);
     this.phase = mode;
+    this.hearingLastRetryAt = 0;
     this.syncHearing();
     this.reason = mode === 'running' ? '继续自己的手机生活' : '人工控制';
     this.store.event('runtime-control', { mode });
@@ -676,7 +736,7 @@ export class Runtime {
     }
     const seed = this.lifeStudio.activeCuriosityContext(1)[0];
     if (seed && parts.length < 3) {
-      parts.push('有个还在发芽的好奇心话题「' + seed.topic.slice(0, 32) + '」，说不定能换个应用继续挖');
+      parts.push('有个还在发芽的好奇心话题「' + seed.topic.slice(0, 32) + '」');
     }
     for (const b of this.executionProgress.blockedMethods()) {
       const rt = Date.parse(b.retryAt ?? '');
@@ -1058,6 +1118,7 @@ export class Runtime {
       hearing: this.hearing,
       resyncHearing: () => {
         this.hearingTargetPackage = null;
+        this.hearingLastRetryAt = 0;
         this.syncHearing();
       },
       perception: this.perception,
@@ -1350,8 +1411,11 @@ export class Runtime {
         }
       }
     }
+    const conversationHistory =
+      !summary && !previewCrop ? this.buildDecisionHistory(16, 18000) : undefined;
     return requestDecisionModel(this.store, this.model, {
       prompt,
+      ...(conversationHistory?.length ? { conversationHistory } : {}),
       config: c,
       signal,
       formatCorrection: this.modelFormatCorrection,
@@ -1363,6 +1427,145 @@ export class Runtime {
       previewCrop,
       zoomCrop,
     });
+  }
+  /**
+   * 从持久化事件表重建跨应用连续的滑动多轮对话历史（纯文本，不含旧截图），
+   * 让主决策模型像连续多轮对话一样自然记住刚才看过什么、说过什么、操作了什么以及结果。
+   */
+  private buildDecisionHistory(
+    maxTurns = 16,
+    maxChars = 18000,
+  ): Array<{ role: 'user' | 'assistant'; content: string }> {
+    const sinceIso = new Date(Date.now() - 24 * 3600_000).toISOString();
+    const rows = (
+      this.store.db
+        .prepare(
+          "SELECT id, at, kind, package, data FROM events WHERE at>=? AND kind IN ('decision','action-start','action-result','action-error','rest') ORDER BY id DESC LIMIT 180",
+        )
+        .all(sinceIso) as Array<{
+        id: number;
+        at: string;
+        kind: string;
+        package: string | null;
+        data: string;
+      }>
+    ).reverse();
+    if (!rows.length) return [];
+
+    const appLabels = new Map<string, string>();
+    for (const app of this.store.get<Array<{ package: string; label?: string }>>('installedApps') ??
+      []) {
+      if (app.package && app.label) appLabels.set(app.package, app.label);
+    }
+    const formatPkg = (pkg: string | null) => {
+      if (!pkg) return '手机';
+      const label = appLabels.get(pkg);
+      return label && label !== pkg ? `${label}(${pkg})` : pkg;
+    };
+    const compactAction = (action: any) => {
+      if (!action || typeof action !== 'object') return undefined;
+      const out: Record<string, unknown> = { kind: action.kind };
+      if (typeof action.package === 'string') out.package = action.package;
+      if (typeof action.text === 'string') out.text = redact(action.text).slice(0, 180);
+      if (typeof action.expectedText === 'string')
+        out.expectedText = redact(action.expectedText).slice(0, 100);
+      if (typeof action.conversationId === 'string') out.conversationId = action.conversationId;
+      if (typeof action.url === 'string') out.url = action.url.slice(0, 120);
+      if (typeof action.key === 'string') out.key = action.key;
+      if (typeof action.direction === 'string') out.direction = action.direction;
+      if (typeof action.query === 'string') out.query = action.query.slice(0, 80);
+      if (action.target && typeof action.target === 'object') {
+        const desc = action.target.text || action.target.description;
+        if (typeof desc === 'string' && desc.trim()) out.target = desc.trim().slice(0, 80);
+      }
+      return out;
+    };
+
+    interface TurnPair {
+      user: string;
+      assistant: string;
+    }
+    const turns: TurnPair[] = [];
+    let prevResultNote = '';
+
+    for (let i = 0; i < rows.length; i++) {
+      const ev = rows[i];
+      if (ev.kind !== 'decision') continue;
+      let dec: any;
+      try {
+        dec = JSON.parse(ev.data);
+      } catch {
+        continue;
+      }
+      const reason = typeof dec.reason === 'string' ? redact(dec.reason).trim().slice(0, 260) : '';
+      const evaluation =
+        typeof dec.evaluation === 'string' ? redact(dec.evaluation).trim().slice(0, 220) : '';
+      if (!reason && !evaluation) continue;
+
+      let actObj: Record<string, unknown> | undefined;
+      let outcomeNote = '';
+      // 向前关联紧随该 decision 的 action-start 与 action-result / action-error（直到下一条 decision）
+      for (let j = i + 1; j < rows.length && rows[j].kind !== 'decision'; j++) {
+        const next = rows[j];
+        let nd: any;
+        try {
+          nd = JSON.parse(next.data);
+        } catch {
+          continue;
+        }
+        if (next.kind === 'action-start' && !actObj) {
+          actObj = compactAction(nd.action);
+        } else if (next.kind === 'action-result') {
+          const stage = nd.commandStage ?? nd.stage ?? nd.result?.status ?? 'acknowledged';
+          const delta = nd.delta;
+          const deltaParts: string[] = [];
+          if (delta?.packageChanged && delta?.toPackage)
+            deltaParts.push(`切到 ${formatPkg(delta.toPackage)}`);
+          if (delta?.uiChanged === false && delta?.visualChanged === false)
+            deltaParts.push('画面无明显变化');
+          else if (delta?.uiChanged === true || delta?.visualChanged === true)
+            deltaParts.push('画面有变化');
+          outcomeNote = `上步动作回执：${stage}${deltaParts.length ? `（${deltaParts.join('，')}）` : ''}`;
+        } else if (next.kind === 'action-error') {
+          outcomeNote = `上步动作报错：${redact(String(nd.error ?? nd.code ?? 'error')).slice(0, 100)}`;
+        }
+      }
+
+      const localStamp = new Date(ev.at).toLocaleString('zh-CN', {
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      });
+      const userLine =
+        `[${localStamp} | ${formatPkg(ev.package)}] 历史画面轮次（纯文本回顾，无旧图）` +
+        (prevResultNote ? `。${prevResultNote}` : '');
+      const assistantObj: Record<string, unknown> = {
+        outcome: dec.outcome ?? 'continue',
+        reason,
+        ...(evaluation ? { evaluation } : {}),
+        ...(actObj ? { action: actObj } : {}),
+      };
+      turns.push({ user: userLine, assistant: JSON.stringify(assistantObj) });
+      prevResultNote = outcomeNote;
+    }
+
+    const recentTurns = turns.slice(-maxTurns);
+    const selected: TurnPair[] = [];
+    let usedChars = 0;
+    for (let i = recentTurns.length - 1; i >= 0; i--) {
+      const t = recentTurns[i];
+      const len = t.user.length + t.assistant.length;
+      if (selected.length > 0 && usedChars + len > maxChars) break;
+      selected.unshift(t);
+      usedChars += len;
+    }
+    const messages: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+    for (const t of selected) {
+      messages.push({ role: 'user', content: t.user }, { role: 'assistant', content: t.assistant });
+    }
+    return messages;
   }
   private decision(text: string, freeRoam = false): Decision {
     return parseTickDecision(text, freeRoam, this.lastObservation, (o, nodeId) =>
@@ -1907,7 +2110,9 @@ export class Runtime {
                 t.length >= 4 &&
                 t.length <= 42 &&
                 !/^\d+[:.]\d+$|^\d+%$/.test(t) &&
-                !/^\d+%[,，\s]*进度条|^进度条$|^播放$|^暂停$|^返回$|^关闭$|^登录/.test(t),
+                !/^\d+%[,，\s]*进度条|^进度条$|^播放$|^暂停$|^返回$|^关闭$|^登录|第\s*\d+\s*个标签|共\s*\d+\s*个/.test(
+                  t,
+                ),
             );
           if (visible[0]) return visible[0];
           const app = (

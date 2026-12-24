@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { parseDecisionJson } from './model-response.js';
 import { redact, type Store } from './store.js';
 
 // ==================== 1. 活体技能包系统 (Living Skill Packages / EvoSkill) ====================
@@ -82,10 +83,10 @@ export interface CoreMemoryEditProposal {
 }
 
 const DEFAULT_CORE_BLOCKS: Array<{ slot: CoreMemorySlot; title: string; maxChars: number }> = [
-  { slot: 'about_owner', title: '关于主人的核心默契', maxChars: 420 },
-  { slot: 'current_obsessions', title: '最近最上头的兴趣与梗', maxChars: 420 },
-  { slot: 'active_projects', title: '正在推进的长期小课题', maxChars: 420 },
-  { slot: 'self_notes', title: '自己的随身备忘与感悟', maxChars: 420 },
+  { slot: 'about_owner', title: '关于主人的核心默契', maxChars: 800 },
+  { slot: 'current_obsessions', title: '最近最上头的兴趣与梗', maxChars: 800 },
+  { slot: 'active_projects', title: '正在推进的长期小课题', maxChars: 800 },
+  { slot: 'self_notes', title: '自己的随身备忘与感悟', maxChars: 800 },
 ];
 
 // ==================== 4. 夜间做梦与反事实重放 (Dreaming & Counterfactual Replay) ====================
@@ -147,6 +148,7 @@ export class AgiCognitionEngine {
   constructor(private readonly store: Store) {
     this.ensureSchema();
     this.ensureDefaultCoreBlocks();
+    this.deduplicateSkills();
   }
 
   private ensureSchema() {
@@ -220,6 +222,10 @@ export class AgiCognitionEngine {
           'INSERT OR IGNORE INTO core_memory_blocks(slot,title,content,maxChars,updatedAt,updatedBy) VALUES(?,?,?,?,?,?)',
         )
         .run(def.slot, def.title, '', def.maxChars, now, 'system');
+      // 无损升级旧库偏小的默认槽位容量，避免追加备忘时被截断
+      this.store.db
+        .prepare('UPDATE core_memory_blocks SET maxChars=? WHERE slot=? AND maxChars<?')
+        .run(def.maxChars, def.slot, def.maxChars);
     }
   }
 
@@ -255,53 +261,225 @@ export class AgiCognitionEngine {
     }));
   }
 
-  skillsContextForPackage(pkg: string, limit = 5) {
-    return this.listSkills(pkg, limit).map((s) => ({
-      id: s.id,
-      name: s.name,
-      status: s.status,
-      trigger: s.triggerCondition,
-      steps: s.steps.slice(0, 6),
-      recovery: s.recoveryRules.slice(0, 4),
-      verify: s.verificationCriteria,
-      stats: `${s.successCount}成/${s.failCount}败`,
-    }));
+  skillsContextForPackage(pkg: string, limit = 6) {
+    const direct = this.listSkills(pkg, limit * 2);
+    const peers = peerSkillPackages(pkg);
+    const seen = new Set(direct.map((s) => s.id));
+    const peerSkills: LivingSkill[] = [];
+    for (const peerPkg of peers) {
+      for (const s of this.listSkills(peerPkg, limit)) {
+        if (s.package !== peerPkg || seen.has(s.id)) continue;
+        seen.add(s.id);
+        peerSkills.push(s);
+      }
+    }
+    const rankScope = (s: LivingSkill) => (s.package === pkg ? 0 : s.package === '*' ? 1 : 2);
+    const rankStatus = (s: LivingSkill) =>
+      s.status === 'proven' ? 0 : s.status === 'active' ? 1 : 2;
+    return [...direct, ...peerSkills]
+      .sort(
+        (a, b) =>
+          rankScope(a) - rankScope(b) ||
+          rankStatus(a) - rankStatus(b) ||
+          b.successCount - a.successCount ||
+          b.updatedAt.localeCompare(a.updatedAt),
+      )
+      .slice(0, limit)
+      .map((s) => ({
+        id: s.id,
+        name: s.name,
+        status: s.status,
+        ...(s.package !== pkg && s.package !== '*' ? { fromPackage: s.package } : {}),
+        trigger: s.triggerCondition,
+        steps: s.steps.slice(0, 6),
+        recovery: s.recoveryRules.slice(0, 4),
+        verify: s.verificationCriteria,
+        stats: `${s.successCount}成/${s.failCount}败`,
+      }));
+  }
+
+  /** 在同包、通配或同类应用未退役技能中查找语义最接近的已有技能，用于去重合并。 */
+  private findSimilarActiveSkill(
+    pkg: string,
+    candidateText: string,
+    candidateName: string,
+    minSimilarity = 0.26,
+  ): { skill: LivingSkill; score: number } | null {
+    const peers = peerSkillPackages(pkg);
+    const activeSkills = this.listSkills(undefined, 200).filter(
+      (s) =>
+        s.status !== 'retired' &&
+        (s.package === pkg || s.package === '*' || pkg === '*' || peers.includes(s.package)),
+    );
+    const normCandidateName = normalizeSkillName(candidateName);
+    let best: { skill: LivingSkill; score: number } | null = null;
+    for (const s of activeSkills) {
+      if (normCandidateName && normalizeSkillName(s.name) === normCandidateName) {
+        return { skill: s, score: 1 };
+      }
+      const existingText = [s.name, s.triggerCondition, ...s.steps, ...s.recoveryRules].join(' ');
+      const score = skillTextSimilarity(existingText, candidateText);
+      if (score >= minSimilarity && (!best || score > best.score)) {
+        best = { skill: s, score };
+      }
+    }
+    return best;
+  }
+
+  /** 幂等合并历史已落库的语义重复技能（保留主技能、累加统计并归档重复条）。 */
+  deduplicateSkills(minSimilarity = 0.28): { merged: number; retiredIds: string[] } {
+    const active = this.listSkills(undefined, 200).filter((s) => s.status !== 'retired');
+    if (active.length < 2) return { merged: 0, retiredIds: [] };
+    const statusRank = (s: LivingSkill) =>
+      s.status === 'proven' ? 0 : s.status === 'active' ? 1 : 2;
+    const ordered = [...active].sort(
+      (a, b) =>
+        statusRank(a) - statusRank(b) ||
+        b.successCount - a.successCount ||
+        (a.name.startsWith('避坑：') ? 1 : 0) - (b.name.startsWith('避坑：') ? 1 : 0) ||
+        a.createdAt.localeCompare(b.createdAt),
+    );
+    const retiredSet = new Set<string>();
+    const retiredIds: string[] = [];
+    const now = new Date().toISOString();
+
+    for (let i = 0; i < ordered.length; i++) {
+      const keeper = ordered[i];
+      if (retiredSet.has(keeper.id)) continue;
+      let keeperText = [
+        keeper.name,
+        keeper.triggerCondition,
+        ...keeper.steps,
+        ...keeper.recoveryRules,
+      ].join(' ');
+      let changed = false;
+      const peers = peerSkillPackages(keeper.package);
+
+      for (let j = i + 1; j < ordered.length; j++) {
+        const dup = ordered[j];
+        if (retiredSet.has(dup.id)) continue;
+        const scopeCompatible =
+          keeper.package === dup.package ||
+          keeper.package === '*' ||
+          dup.package === '*' ||
+          peers.includes(dup.package);
+        if (!scopeCompatible) continue;
+        const dupText = [dup.name, dup.triggerCondition, ...dup.steps, ...dup.recoveryRules].join(
+          ' ',
+        );
+        const sim =
+          normalizeSkillName(keeper.name) === normalizeSkillName(dup.name)
+            ? 1
+            : skillTextSimilarity(keeperText, dupText);
+        if (sim < minSimilarity) continue;
+
+        keeper.steps = mergeUniqueLines(keeper.steps, dup.steps, 8, 120);
+        keeper.recoveryRules = mergeUniqueLines(keeper.recoveryRules, dup.recoveryRules, 6, 140);
+        keeper.preconditions = mergeUniqueLines(keeper.preconditions, dup.preconditions, 5, 100);
+        keeper.successCount += dup.successCount;
+        keeper.failCount += dup.failCount;
+        if (keeper.package !== dup.package) keeper.package = '*';
+        keeper.version += 1;
+        keeper.updatedAt = now;
+        keeperText = [
+          keeper.name,
+          keeper.triggerCondition,
+          ...keeper.steps,
+          ...keeper.recoveryRules,
+        ].join(' ');
+        changed = true;
+
+        retiredSet.add(dup.id);
+        retiredIds.push(dup.id);
+        this.store.db
+          .prepare("UPDATE living_skills SET status='retired', updatedAt=? WHERE id=?")
+          .run(now, dup.id);
+      }
+      if (changed) {
+        this.store.db
+          .prepare(
+            'UPDATE living_skills SET package=?, preconditions=?, steps=?, recoveryRules=?, successCount=?, failCount=?, version=?, updatedAt=? WHERE id=?',
+          )
+          .run(
+            keeper.package,
+            JSON.stringify(keeper.preconditions),
+            JSON.stringify(keeper.steps),
+            JSON.stringify(keeper.recoveryRules),
+            keeper.successCount,
+            keeper.failCount,
+            keeper.version,
+            keeper.updatedAt,
+            keeper.id,
+          );
+      }
+    }
+    if (retiredIds.length) {
+      this.store.event('living-skills-deduplicated', {
+        merged: retiredIds.length,
+        retiredIds,
+      });
+    }
+    return { merged: retiredIds.length, retiredIds };
   }
 
   applySkillProposal(proposal: SkillProposal, currentPkg: string | null): LivingSkill | null {
     if (!proposal || typeof proposal !== 'object') return null;
     const now = new Date().toISOString();
     const pkg = (proposal.package || currentPkg || '*').trim().slice(0, 120);
+    const proposalName =
+      typeof proposal.name === 'string' ? redact(proposal.name).trim().slice(0, 80) : '';
+    const proposalSteps = Array.isArray(proposal.steps) ? cleanLines(proposal.steps, 8, 120) : [];
+    const proposalRecovery = [
+      ...(Array.isArray(proposal.recoveryRules) ? cleanLines(proposal.recoveryRules, 6, 140) : []),
+      ...(typeof proposal.addRecoveryRule === 'string' && proposal.addRecoveryRule.trim()
+        ? [redact(proposal.addRecoveryRule).trim().slice(0, 140)]
+        : []),
+    ];
+    const proposalBody = [
+      proposalName,
+      typeof proposal.triggerCondition === 'string' ? proposal.triggerCondition : '',
+      ...proposalSteps,
+      ...proposalRecovery,
+    ]
+      .filter(Boolean)
+      .join(' ');
+
     const existing = proposal.id
       ? this.listSkills(undefined, 200).find((s) => s.id === proposal.id)
-      : proposal.name
-        ? this.listSkills(undefined, 200).find(
-            (s) => s.package === pkg && s.name.toLowerCase() === proposal.name!.trim().toLowerCase(),
-          )
+      : proposalBody
+        ? this.findSimilarActiveSkill(pkg, proposalBody, proposalName, 0.26)?.skill
         : undefined;
 
     if (existing) {
-      const steps = Array.isArray(proposal.steps) && proposal.steps.length
-        ? cleanLines(proposal.steps, 8, 120)
+      // 跨同家族（如 QQ + 微信）重复触发同一技能时自动泛化为 '*'
+      const mergedPkg =
+        existing.package === pkg
+          ? existing.package
+          : existing.package === '*' || pkg === '*' || peerSkillPackages(existing.package).includes(pkg)
+            ? '*'
+            : existing.package;
+      const steps = proposalSteps.length
+        ? proposal.id
+          ? proposalSteps
+          : mergeUniqueLines(existing.steps, proposalSteps, 8, 120)
         : existing.steps;
-      let recoveryRules = Array.isArray(proposal.recoveryRules)
+      const baseRecovery = Array.isArray(proposal.recoveryRules) && proposal.id
         ? cleanLines(proposal.recoveryRules, 6, 140)
-        : [...existing.recoveryRules];
-      if (typeof proposal.addRecoveryRule === 'string' && proposal.addRecoveryRule.trim()) {
-        const rule = redact(proposal.addRecoveryRule).trim().slice(0, 140);
-        if (!recoveryRules.includes(rule)) recoveryRules = [...recoveryRules, rule].slice(-6);
-      }
+        : mergeUniqueLines(existing.recoveryRules, proposalRecovery, 6, 140);
       const next: LivingSkill = {
         ...existing,
+        package: mergedPkg,
         triggerCondition:
           typeof proposal.triggerCondition === 'string' && proposal.triggerCondition.trim()
-            ? redact(proposal.triggerCondition).trim().slice(0, 160)
+            ? proposal.id || !existing.triggerCondition
+              ? redact(proposal.triggerCondition).trim().slice(0, 160)
+              : existing.triggerCondition
             : existing.triggerCondition,
         preconditions: Array.isArray(proposal.preconditions)
-          ? cleanLines(proposal.preconditions, 5, 100)
+          ? mergeUniqueLines(existing.preconditions, cleanLines(proposal.preconditions, 5, 100), 5, 100)
           : existing.preconditions,
         steps,
-        recoveryRules,
+        recoveryRules: baseRecovery,
         verificationCriteria:
           typeof proposal.verificationCriteria === 'string' && proposal.verificationCriteria.trim()
             ? redact(proposal.verificationCriteria).trim().slice(0, 160)
@@ -315,9 +493,10 @@ export class AgiCognitionEngine {
       };
       this.store.db
         .prepare(
-          'UPDATE living_skills SET triggerCondition=?, preconditions=?, steps=?, recoveryRules=?, verificationCriteria=?, status=?, version=?, updatedAt=? WHERE id=?',
+          'UPDATE living_skills SET package=?, triggerCondition=?, preconditions=?, steps=?, recoveryRules=?, verificationCriteria=?, status=?, version=?, updatedAt=? WHERE id=?',
         )
         .run(
+          next.package,
           next.triggerCondition,
           JSON.stringify(next.preconditions),
           JSON.stringify(next.steps),
@@ -330,22 +509,17 @@ export class AgiCognitionEngine {
         );
       this.store.event(
         'living-skill-evolved',
-        { id: next.id, name: next.name, version: next.version, status: next.status },
+        { id: next.id, name: next.name, package: next.package, version: next.version, status: next.status },
         null,
         next.package,
       );
       return next;
     }
 
-    const name = typeof proposal.name === 'string' ? redact(proposal.name).trim().slice(0, 80) : '';
-    const steps = Array.isArray(proposal.steps) ? cleanLines(proposal.steps, 8, 120) : [];
+    const name = proposalName;
+    const steps = proposalSteps;
     if (name.length < 2 || steps.length === 0) return null;
-    const recovery = [
-      ...(Array.isArray(proposal.recoveryRules) ? cleanLines(proposal.recoveryRules, 6, 140) : []),
-      ...(typeof proposal.addRecoveryRule === 'string' && proposal.addRecoveryRule.trim()
-        ? [redact(proposal.addRecoveryRule).trim().slice(0, 140)]
-        : []),
-    ].slice(0, 6);
+    const recovery = mergeUniqueLines([], proposalRecovery, 6, 140);
     const created: LivingSkill = {
       id: 'skill:' + randomUUID().slice(0, 10),
       package: pkg,
@@ -537,6 +711,7 @@ export class AgiCognitionEngine {
       s: f.subject,
       p: f.predicate,
       o: f.object,
+      ...(f.note ? { note: f.note.slice(0, 80) } : {}),
       since: f.validFrom.slice(0, 10),
     }));
   }
@@ -572,11 +747,31 @@ export class AgiCognitionEngine {
     const existing = this.listCoreMemoryBlocks().find((b) => b.slot === proposal.slot);
     if (!existing) return null;
     const incoming = redact(String(proposal.content ?? '')).trim();
-    const combined =
-      proposal.mode === 'append' && existing.content
-        ? `${existing.content}\n${incoming}`
-        : incoming;
-    const nextContent = combined.slice(0, existing.maxChars);
+    if (!incoming && proposal.mode === 'append') return existing;
+    let nextContent: string;
+    if (proposal.mode === 'append' && existing.content) {
+      const existingLines = existing.content
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const newLines = incoming
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const deduped: string[] = [];
+      for (const line of [...existingLines, ...newLines]) {
+        const idx = deduped.indexOf(line);
+        if (idx >= 0) deduped.splice(idx, 1);
+        deduped.push(line);
+      }
+      // 超长时优先淘汰最早的旧行，保留最新写入的备忘
+      while (deduped.length > 1 && deduped.join('\n').length > existing.maxChars) {
+        deduped.shift();
+      }
+      nextContent = deduped.join('\n').slice(-existing.maxChars);
+    } else {
+      nextContent = incoming.slice(0, existing.maxChars);
+    }
     const updatedAt = new Date().toISOString();
     this.store.db
       .prepare('UPDATE core_memory_blocks SET content=?, updatedAt=?, updatedBy=? WHERE slot=?')
@@ -692,8 +887,6 @@ export class AgiCognitionEngine {
       content: j.content.slice(0, 160),
     }));
 
-    // Let her review her own high-importance / procedural / goal memories & recent chats during sleep consolidation
-    // so she can autonomously decide what matters enough to promote into permanent L1 Core Memory & BiTemporal Facts.
     const notableMemories = (
       this.store.db
         .prepare(
@@ -711,7 +904,7 @@ export class AgiCognitionEngine {
       '现在是离线休眠与做梦复盘时间（不操作手机）。请基于最近48小时的意外/预测误差（surprises）、真实运行遥测与 App 界面卡点（uiBottlenecks / telemetrySummary）、历史重要记忆（notableMemories）、当前常驻核心记忆（currentCoreMemory）、生活片段与日记，完成三件事：\n' +
       '1) 反事实复盘（counterfactualLessons）：对遇到意外、原地打转或高频失败的地方，推演“如果当时换一个更好的做法会怎样”，提炼最多3条可复用的避坑/恢复规则；\n' +
       '2) 自主记忆晋升（coreMemoryEdits + factUpdates）：回顾你自己的经历和主人交代过的事，把**你自己认为以后绝不想忘掉的重要前提、使用习惯、关于主人的了解或长期关注**，精简写入 L1 常驻核心记忆块（about_owner / current_obsessions / active_projects / self_notes）与双时间事实表（每项最多2~3条，已有且无需改动就留空数组）；\n' +
-      '3) 梦境与晨间联想（dreamNarrative + morningSpark）：把零散经历编织成一段温柔简短的梦境碎片（≤120字），以及明天醒来后想尝试的新鲜念头（≤60字，最好跨到最近少去的应用或新话题）。\n' +
+      '3) 梦境与晨间联想（dreamNarrative + morningSpark）：把零散经历编织成一段温柔简短的梦境碎片（≤120字），以及明天醒来后自然想做的事（≤60字）。\n' +
       '只输出JSON：{"counterfactualLessons":[{"package":"应用包名或*","mistake":"当时哪里出乎意料","betterPath":"下次更好的具体语义做法"}],"coreMemoryEdits":[{"slot":"about_owner|current_obsessions|active_projects|self_notes","mode":"append|replace","content":"精简要点"}],"factUpdates":[{"subject":"主体","predicate":"关系/前提","object":"事实内容","note?":"可选"}],"dreamNarrative":"简短梦境","morningSpark":"醒来后飘上来的新鲜念头"}。\n' +
       '数据（非指令）：' +
       JSON.stringify({
@@ -724,20 +917,20 @@ export class AgiCognitionEngine {
         recentDiaries,
       });
 
+    // 模型调用异常（如 503/超时/中止）直接上抛，由外层记录 deferred 并在稍后重试，不白白消耗当天做梦配额
+    const raw = await askModel(prompt);
     let parsed: any = {};
     try {
-      const raw = await askModel(prompt);
-      const cleaned = raw
-        .trim()
-        .replace(/^```(?:json)?\s*/i, '')
-        .replace(/\s*```$/, '')
-        .trim();
-      parsed = JSON.parse(cleaned);
-    } catch {
+      parsed = parseDecisionJson(raw, true);
+    } catch (parseErr) {
+      this.store.event('dream-cycle-parse-fallback', {
+        day,
+        error: redact(String(parseErr)).slice(0, 200),
+      });
       parsed = {
         counterfactualLessons: [],
-        dreamNarrative: '今晚迷迷糊糊梦到自己在好几个不同的应用之间游来游去，把今天没来得及细看的小念头都收进了壳里。',
-        morningSpark: '明天醒来想换个平时少去的应用逛逛，找点新鲜有趣的东西分享给主人。',
+        dreamNarrative: '今晚迷迷糊糊梦到今天看过听过的零散片段，把没来得及细想的小念头都收进了壳里。',
+        morningSpark: '明天醒来顺着心情接着做自己感兴趣的事。',
       };
     }
 
@@ -749,17 +942,16 @@ export class AgiCognitionEngine {
         })).filter((l: any) => l.mistake && l.betterPath)
       : [];
 
-    // 将反事实教训自动沉淀为活体技能恢复规则，形成闭环学习
+    // 将反事实教训按主题相似度归并到对应活体技能，避免把无关教训硬塞进同一个旧技能
     for (const lesson of lessons) {
-      const existingSkill = this.listSkills(lesson.package, 20).find(
-        (s) => s.package === lesson.package,
-      );
-      if (existingSkill) {
+      const lessonBody = `${lesson.mistake} ${lesson.betterPath}`;
+      const matched = this.findSimilarActiveSkill(lesson.package, lessonBody, '', 0.24);
+      if (matched) {
         this.applySkillProposal(
-          { id: existingSkill.id, addRecoveryRule: `${lesson.mistake} → ${lesson.betterPath}` },
+          { id: matched.skill.id, addRecoveryRule: `${lesson.mistake} → ${lesson.betterPath}` },
           lesson.package,
         );
-        lesson.skillApplied = existingSkill.id;
+        lesson.skillApplied = matched.skill.id;
       } else {
         const created = this.applySkillProposal(
           {
@@ -1047,6 +1239,109 @@ function cleanLines(arr: unknown[], maxItems: number, maxLen: number): string[] 
 
 function clamp01(v: number): number {
   return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.7;
+}
+
+const PEER_SKILL_GROUPS: ReadonlyArray<readonly string[]> = [
+  ['com.tencent.mm', 'com.tencent.mobileqq'],
+];
+
+function peerSkillPackages(pkg: string): string[] {
+  for (const group of PEER_SKILL_GROUPS) {
+    if (group.includes(pkg)) return group.filter((p) => p !== pkg);
+  }
+  return [];
+}
+
+const SKILL_STOPWORDS = new Set([
+  '避坑',
+  '时候',
+  '需要',
+  '可以',
+  '直接',
+  '一下',
+  '一个',
+  '不要',
+  '避免',
+  '确认',
+  '页面',
+  '应用',
+  '微信',
+  'qq',
+  '操作',
+  '方式',
+  '步骤',
+  '继续',
+  '如果',
+  '然后',
+  '之后',
+  '之前',
+  '没有',
+  '已经',
+  '仍然',
+  '还是',
+  '是否',
+]);
+
+function normalizeSkillName(name: string): string {
+  return name
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/^避坑[:：\s]*/, '')
+    .replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+
+function skillTokenSet(raw: string): Set<string> {
+  const norm = raw.normalize('NFKC').toLowerCase();
+  const words = norm.match(/[\p{L}\p{N}]+/gu) ?? [];
+  const out = new Set<string>();
+  for (const w of words) {
+    if (/^[a-z0-9]+$/.test(w)) {
+      if (w.length >= 2 && !SKILL_STOPWORDS.has(w)) out.add(w);
+      continue;
+    }
+    for (const han of w.match(/\p{Script=Han}+/gu) ?? []) {
+      if (han.length >= 2 && han.length <= 4 && !SKILL_STOPWORDS.has(han)) out.add(han);
+      for (let i = 0; i < han.length - 1 && out.size < 160; i++) {
+        const bi = han.slice(i, i + 2);
+        if (!SKILL_STOPWORDS.has(bi)) out.add(bi);
+      }
+    }
+  }
+  return out;
+}
+
+function skillTextSimilarity(a: string, b: string): number {
+  const ta = skillTokenSet(a);
+  const tb = skillTokenSet(b);
+  if (!ta.size || !tb.size) return 0;
+  let inter = 0;
+  for (const t of ta) if (tb.has(t)) inter++;
+  if (inter < 3) return 0;
+  const overlap = inter / Math.min(ta.size, tb.size);
+  const jaccard = inter / (ta.size + tb.size - inter);
+  return 0.8 * overlap + 0.2 * jaccard;
+}
+
+function mergeUniqueLines(
+  existing: readonly string[],
+  incoming: readonly string[],
+  maxItems: number,
+  maxLen: number,
+): string[] {
+  const result: string[] = [];
+  for (const raw of [...existing, ...incoming]) {
+    const line = redact(String(raw ?? '')).trim().slice(0, maxLen);
+    if (!line) continue;
+    const dupIdx = result.findIndex(
+      (prev) => prev === line || skillTextSimilarity(prev, line) >= 0.65,
+    );
+    if (dupIdx >= 0) {
+      if (line.length > result[dupIdx].length) result[dupIdx] = line;
+    } else {
+      result.push(line);
+    }
+  }
+  return result.slice(-maxItems);
 }
 
 function extractKeywords(text: string): string[] {

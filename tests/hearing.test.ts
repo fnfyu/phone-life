@@ -177,3 +177,30 @@ test('memory-only recentAudioClip produces valid WAV without leaking into contex
  assert.equal(h.hearing.recentAudioClip(8),null);
  await h.hearing.dispose();
 });
+
+test('configurable 30s lease gives wider renewal tolerance while still expiring at lease boundary',async()=>{
+ let now=0;const commands:{command:string;args:any}[]=[];let failRenew=true;
+ const hearing=new ContinuousHearing({
+  leaseMs:30000,
+  clock:{now:()=>now,setTimeout:()=>0,clearTimeout:()=>{}},
+  device:{async hearing(command,args){
+   commands.push({command,args});
+   if(command==='hearing-start')return {...evidence,sessionId:'s30',active:true,state:'running'};
+   if(command==='hearing-renew'&&failRenew)throw new Error('transient timeout');
+   return {...evidence,sessionId:'s30',active:true,state:'running'};
+  }},
+ });
+ await hearing.target('example.media');
+ assert.equal(commands[0].args.leaseMs,30000);
+ // At 19s a failed renew must NOT kill a 30s lease prematurely; recovery at 22s succeeds.
+ now=19000;await hearing.tick();
+ assert.equal(hearing.context().status.active,true,'transient renew failure at 19s should not abort a 30s lease');
+ failRenew=false;now=22000;await hearing.tick();
+ assert.equal(hearing.context().status.active,true);
+ assert.equal(commands.filter(c=>c.command==='hearing-renew').at(-1)?.args.leaseMs,30000);
+ // Still fails closed once 30s elapses without renewal.
+ failRenew=true;now=52500;await hearing.tick();
+ assert.equal(hearing.context().status.active,false);
+ assert.equal(hearing.context().status.reason,'lease-expired');
+ await hearing.dispose();
+});

@@ -241,8 +241,8 @@ export class LivedMemory {
     return {
       ...m,
       text: m.text?.slice(0, 600),
-      reason: m.reason?.slice(0, 160),
-      verification: m.verification?.slice(0, 160),
+      reason: m.reason?.slice(0, 320),
+      verification: m.verification?.slice(0, 200),
       scene: m.scene ? { ...m.scene, text: m.scene.text.slice(0, 600) } : undefined,
       after: m.after ? { ...m.after, text: m.after.text.slice(0, 600) } : undefined,
       messages: m.messages?.slice(-4).map((v) => ({ ...v, text: v.text.slice(0, 160) })),
@@ -673,8 +673,14 @@ export class LivedMemory {
     const title = chat?.title ?? freshCue?.title,
       threadId = chat?.id ?? freshCue?.threadId;
     const sameCue = this.threadMatcher(o, title ? { id: threadId, title } : undefined, all);
+    const isPreviewNoise = (m: LivedMoment) =>
+      m.kind === 'screen-reading' && typeof m.text === 'string' && m.text.startsWith('落点复看：');
     const recent = all
-      .filter((m) => this.now() - Date.parse(m.rest?.resumedAt ?? m.at) < 30 * 60000)
+      .filter(
+        (m) =>
+          !isPreviewNoise(m) &&
+          this.now() - Date.parse(m.rest?.resumedAt ?? m.at) < 30 * 60000,
+      )
       .sort((a, b) => (a.rest?.resumedAt ?? a.at).localeCompare(b.rest?.resumedAt ?? b.at))
       .slice(-12);
     const recentIds = new Set(recent.map((m) => m.id));
@@ -689,9 +695,18 @@ export class LivedMemory {
     const nowMs = this.now();
     const relatedScored: Array<{ moment: LivedMoment; score: number }> = [];
     for (const m of all) {
-      if (recentIds.has(m.id) || m.package !== o.package) continue;
+      if (recentIds.has(m.id) || isPreviewNoise(m)) continue;
       const age = nowMs - Date.parse(m.at);
       if (age < 0 || age >= 7 * DAY) continue;
+      const crossAppRecent = m.package !== o.package && age < 2 * 3600_000;
+      if (m.package !== o.package && !crossAppRecent) continue;
+      // 跨应用近期联想不跨越微信/QQ 他人聊天正文，避免破坏跨会话私聊隔离
+      if (
+        crossAppRecent &&
+        m.kind === 'chat-reading' &&
+        ['com.tencent.mm', 'com.tencent.mobileqq'].includes(m.package)
+      )
+        continue;
       if (threadId && m.threadId && threadId !== m.threadId) continue;
       const matchedCue = sameCue(m);
       if (title && m.title === title && !matchedCue) continue;
@@ -704,7 +719,7 @@ export class LivedMemory {
     }
     const related = relatedScored
       .sort((a, b) => b.score - a.score || b.moment.at.localeCompare(a.moment.at))
-      .slice(0, 8)
+      .slice(0, 12)
       .map((m) => m.moment);
     const own = all
       .filter(
@@ -743,16 +758,57 @@ export class LivedMemory {
       ? []
       : recallReading(this.store, o.serial, this.scene(o), this.now());
     const readingBudget = JSON.stringify(readingRecall).length;
-    const totalWorkingBudget = 6500;
-    const recalled = project(related, Math.max(0, Math.min(2200, totalWorkingBudget - readingBudget))),
+    const totalWorkingBudget = 24000;
+    const recalled = project(related, Math.max(0, Math.min(8000, totalWorkingBudget - readingBudget))),
       recentView = project(
         [...recent].reverse(),
-        Math.max(2000, totalWorkingBudget - readingBudget - JSON.stringify(recalled).length),
+        Math.max(8000, totalWorkingBudget - readingBudget - JSON.stringify(recalled).length),
       ).reverse();
+    // 在 QQ/微信 会话列表页或未识别出当前会话标题时，提供近48小时本应用内自己发过的文字片段，
+    // 防止模型把列表预览里自己最后发的语句误认成对方发来的新消息（不暴露他人私聊内容或联系人名）。
+    const isMessagingApp = ['com.tencent.mm', 'com.tencent.mobileqq'].includes(o.package);
+    const recentAppSentPreviews =
+      isMessagingApp && !title && !threadId
+        ? (() => {
+            const seenText = new Set<string>();
+            const items: Array<{ at: string; text: string }> = [];
+            for (let i = all.length - 1; i >= 0 && items.length < 6; i--) {
+              const m = all[i];
+              if (
+                m.package !== o.package ||
+                m.kind !== 'action' ||
+                !m.text ||
+                m.dispatched === false ||
+                m.note.startsWith('本轮未写入/发送')
+              )
+                continue;
+              if (
+                !m.commandAcknowledged &&
+                !['DISPATCH_OUTCOME_UNKNOWN', 'SUBMITTED'].includes(m.stage ?? '')
+              )
+                continue;
+              const age = nowMs - Date.parse(m.at);
+              if (!Number.isFinite(age) || age < 0 || age > 48 * 3600_000) continue;
+              const key = norm(m.text);
+              if (!key || seenText.has(key)) continue;
+              seenText.add(key);
+              items.push({ at: m.at, text: clean(m.text).slice(0, 120) });
+            }
+            return items;
+          })()
+        : [];
     return {
       recent: recentView,
       recalled,
       readingRecall,
+      ...(recentAppSentPreviews.length
+        ? {
+            recentAppSentPreviews: {
+              items: recentAppSentPreviews,
+              note: '会话列表预览只显示该会话最后一条消息，不区分是谁发的；若列表预览文字与这里你自己发过的话一致，那是你自己发出的，不是对方新发的',
+            },
+          }
+        : {}),
       currentThread: {
         title,
         threadId,

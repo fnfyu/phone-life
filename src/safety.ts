@@ -1177,59 +1177,70 @@ export function parseAction(value: unknown, freeRoam = false): Action {
       ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
     };
   }
-  if (
-    a.kind === 'tap_and_type' &&
-    prose(a.text) &&
-    (a.nodeId === undefined || (typeof a.nodeId === 'string' && /^ui-\d{1,6}$/.test(a.nodeId))) &&
-    (a.x === undefined || point(a.x)) &&
-    (a.y === undefined || point(a.y)) &&
-    (a.x === undefined) === (a.y === undefined) &&
-    (a.nodeId !== undefined || a.x !== undefined) &&
-    !(a.nodeId !== undefined && a.x !== undefined) &&
-    (a.submit === undefined || typeof a.submit === 'boolean') &&
-    (a.clearFirst === undefined || typeof a.clearFirst === 'boolean') &&
-    (a.coordinateSpace === undefined ||
-      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace))
-  ) {
-    return {
-      kind: 'tap_and_type',
-      text: a.text,
-      ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : {}),
-      ...(a.x !== undefined ? { x: a.x, y: a.y } : {}),
-      ...(a.submit !== undefined ? { submit: a.submit } : {}),
-      ...(a.clearFirst !== undefined ? { clearFirst: a.clearFirst } : {}),
-      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
-    };
+  if (a.kind === 'tap_and_type' && prose(a.text)) {
+    const focusX = a.x ?? (a.focus && !Array.isArray(a.focus) ? a.focus.x : undefined);
+    const focusY = a.y ?? (a.focus && !Array.isArray(a.focus) ? a.focus.y : undefined);
+    if (
+      (a.nodeId === undefined || (typeof a.nodeId === 'string' && /^ui-\d{1,6}$/.test(a.nodeId))) &&
+      (focusX === undefined || point(focusX)) &&
+      (focusY === undefined || point(focusY)) &&
+      (focusX === undefined) === (focusY === undefined) &&
+      (a.nodeId !== undefined || focusX !== undefined) &&
+      (a.submit === undefined || typeof a.submit === 'boolean') &&
+      (a.clearFirst === undefined || typeof a.clearFirst === 'boolean') &&
+      (a.coordinateSpace === undefined ||
+        ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace))
+    ) {
+      return {
+        kind: 'tap_and_type',
+        text: a.text,
+        ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : {}),
+        ...(focusX !== undefined ? { x: focusX, y: focusY } : {}),
+        ...(a.submit !== undefined ? { submit: a.submit } : {}),
+        ...(a.clearFirst !== undefined ? { clearFirst: a.clearFirst } : {}),
+        ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+      };
+    }
   }
-  if (
-    a.kind === 'double_tap' &&
-    (a.nodeId === undefined || (typeof a.nodeId === 'string' && /^ui-\d{1,6}$/.test(a.nodeId))) &&
-    (a.x === undefined || point(a.x)) &&
-    (a.y === undefined || point(a.y)) &&
-    (a.x === undefined) === (a.y === undefined) &&
-    (a.nodeId !== undefined || a.x !== undefined) &&
-    !(a.nodeId !== undefined && a.x !== undefined) &&
-    (a.intervalMs === undefined ||
-      (Number.isInteger(a.intervalMs) && a.intervalMs >= 60 && a.intervalMs <= 250)) &&
-    (a.coordinateSpace === undefined ||
-      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace))
-  ) {
-    return {
-      kind: 'double_tap',
-      ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : { x: a.x, y: a.y }),
-      ...(a.intervalMs !== undefined ? { intervalMs: a.intervalMs } : {}),
-      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
-    };
+  if (a.kind === 'double_tap') {
+    const hasNode = typeof a.nodeId === 'string' && /^ui-\d{1,6}$/.test(a.nodeId);
+    const hasCoords = point(a.x) && point(a.y);
+    const rawInterval =
+      a.intervalMs !== undefined && typeof a.intervalMs === 'number' && Number.isFinite(a.intervalMs)
+        ? Math.max(60, Math.min(250, Math.round(a.intervalMs)))
+        : undefined;
+    if (
+      (a.nodeId === undefined || hasNode) &&
+      (a.x === undefined || point(a.x)) &&
+      (a.y === undefined || point(a.y)) &&
+      (a.x === undefined) === (a.y === undefined) &&
+      (hasNode || hasCoords) &&
+      (a.coordinateSpace === undefined ||
+        ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace))
+    ) {
+      return {
+        kind: 'double_tap',
+        ...(hasNode ? { nodeId: a.nodeId } : { x: a.x, y: a.y }),
+        ...(rawInterval !== undefined ? { intervalMs: rawInterval } : {}),
+        ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+      };
+    }
   }
   if (
     a.kind === 'wait' &&
-    (a.duration === undefined ||
-      (Number.isInteger(a.duration) && a.duration >= 1000 && a.duration <= 10000)) &&
     (a.reason === undefined || (typeof a.reason === 'string' && a.reason.length <= 120))
   ) {
+    const rawDuration =
+      typeof a.duration === 'number' && Number.isFinite(a.duration)
+        ? a.duration <= 15
+          ? Math.round(a.duration * 1000)
+          : Math.round(a.duration)
+        : typeof a.seconds === 'number' && Number.isFinite(a.seconds)
+          ? Math.round(a.seconds * 1000)
+          : 3000;
     return {
       kind: 'wait',
-      duration: a.duration ?? 3000,
+      duration: Math.max(1000, Math.min(10000, rawDuration)),
       ...(a.reason ? { reason: a.reason.trim() } : {}),
     };
   }
@@ -1246,39 +1257,50 @@ export function parseAction(value: unknown, freeRoam = false): Action {
       ...(a.area !== undefined ? { area: a.area } : {}),
     };
   }
-  if (
-    a.kind === 'clear_text' &&
-    (a.nodeId === undefined || (typeof a.nodeId === 'string' && /^ui-\d{1,6}$/.test(a.nodeId))) &&
-    (a.focus === undefined ||
-      (a.focus && !Array.isArray(a.focus) && point(a.focus.x) && point(a.focus.y))) &&
-    (a.coordinateSpace === undefined ||
-      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace))
-  ) {
-    return {
-      kind: 'clear_text',
-      ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : {}),
-      ...(a.focus !== undefined ? { focus: { x: a.focus.x, y: a.focus.y } } : {}),
-      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
-    };
+  if (a.kind === 'clear_text') {
+    const focus =
+      a.focus && !Array.isArray(a.focus) && point(a.focus.x) && point(a.focus.y)
+        ? { x: a.focus.x, y: a.focus.y }
+        : point(a.x) && point(a.y)
+          ? { x: a.x, y: a.y }
+          : undefined;
+    if (
+      (a.nodeId === undefined || (typeof a.nodeId === 'string' && /^ui-\d{1,6}$/.test(a.nodeId))) &&
+      (a.focus === undefined || focus !== undefined) &&
+      (a.coordinateSpace === undefined ||
+        ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace))
+    ) {
+      return {
+        kind: 'clear_text',
+        ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : {}),
+        ...(focus !== undefined ? { focus } : {}),
+        ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+      };
+    }
   }
-  if (
-    a.kind === 'replace_text' &&
-    prose(a.text) &&
-    (a.nodeId === undefined || (typeof a.nodeId === 'string' && /^ui-\d{1,6}$/.test(a.nodeId))) &&
-    (a.focus === undefined ||
-      (a.focus && !Array.isArray(a.focus) && point(a.focus.x) && point(a.focus.y))) &&
-    (a.submit === undefined || typeof a.submit === 'boolean') &&
-    (a.coordinateSpace === undefined ||
-      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace))
-  ) {
-    return {
-      kind: 'replace_text',
-      text: a.text,
-      ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : {}),
-      ...(a.focus !== undefined ? { focus: { x: a.focus.x, y: a.focus.y } } : {}),
-      ...(a.submit !== undefined ? { submit: a.submit } : {}),
-      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
-    };
+  if (a.kind === 'replace_text' && prose(a.text)) {
+    const focus =
+      a.focus && !Array.isArray(a.focus) && point(a.focus.x) && point(a.focus.y)
+        ? { x: a.focus.x, y: a.focus.y }
+        : point(a.x) && point(a.y)
+          ? { x: a.x, y: a.y }
+          : undefined;
+    if (
+      (a.nodeId === undefined || (typeof a.nodeId === 'string' && /^ui-\d{1,6}$/.test(a.nodeId))) &&
+      (a.focus === undefined || focus !== undefined) &&
+      (a.submit === undefined || typeof a.submit === 'boolean') &&
+      (a.coordinateSpace === undefined ||
+        ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace))
+    ) {
+      return {
+        kind: 'replace_text',
+        text: a.text,
+        ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : {}),
+        ...(focus !== undefined ? { focus } : {}),
+        ...(a.submit !== undefined ? { submit: a.submit } : {}),
+        ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+      };
+    }
   }
   if (a.kind === 'hide_keyboard') {
     return { kind: 'hide_keyboard' };

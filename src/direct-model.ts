@@ -5,6 +5,7 @@ import { crc32, deflateSync } from 'node:zlib';
 import { Store, redact } from './store.js';
 import { isLoopbackHost, postJson } from './direct-http.js';
 import { isQuotaErrorCode, isQuotaExhaustedText } from './model-errors.js';
+import { stripLeadingThinkBlocks } from './model-response.js';
 import {
   ModelCallError,
   generationAudioClips,
@@ -103,8 +104,21 @@ function buildChatMessages(
         input_audio: { data: clip.wavBase64, format: 'wav' },
       },
     );
+  const historyMessages =
+    !input.lowReasoning && Array.isArray(input.conversationHistory)
+      ? input.conversationHistory
+          .filter(
+            (m) =>
+              m &&
+              (m.role === 'user' || m.role === 'assistant') &&
+              typeof m.content === 'string' &&
+              m.content.trim().length > 0,
+          )
+          .map((m) => ({ role: m.role, content: m.content }))
+      : [];
   return [
     ...(systemText ? [{ role: 'system', content: systemText }] : []),
+    ...historyMessages,
     { role: 'user', content: images.length || audioClips.length ? content : userText },
   ];
 }
@@ -567,7 +581,7 @@ export class DirectModel {
     const reasoningOutputTokens =
       usage?.completion_tokens_details?.reasoning_tokens ?? usage?.reasoning_tokens;
     const result: GenerationResult = {
-      text: contentText,
+      text: stripLeadingThinkBlocks(contentText),
       inputTokens: known ? usage.prompt_tokens : 0,
       outputTokens: known ? usage.completion_tokens : 0,
       usageKnown: known,

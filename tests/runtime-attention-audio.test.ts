@@ -12,11 +12,11 @@ const screen=(image=false):Observation=>({serial:'FIXTURE',connected:true,packag
 const notices=():NoticeBatch=>({events:[{seq:1,package:'com.tencent.mm',postedAt:new Date().toISOString(),keyHash:'a'.repeat(64),title:'朋友',text:'有空聊一会吗'}],nextSeq:1,streamId:'native-stream'});
 const audio=(override:Record<string,unknown>={})=>({source:'android-audio-playback-capture',microphoneUsed:false,rawAudioSaved:false,package:'com.example.reader',signalDetected:true,completed:true,transcript:'音轨里说的是明天出发。',startedAt:new Date().toISOString(),finishedAt:new Date().toISOString(),zeroVolume:true,rms:0.12,...override});
 type Input=Parameters<ModelPort['generate']>[0];
-function fixture(options:{config?:Partial<Config>;notifications?:DevicePort['bridgeNotifications'];capture?:DevicePort['captureAudio'];share?:DevicePort['shareAsset'];decide?:(input:Input,call:number)=>Decision|Promise<Decision>}={}){
+function fixture(options:{config?:Partial<Config>;notifications?:DevicePort['bridgeNotifications'];capture?:DevicePort['captureAudio'];captureControl?:DevicePort['captureControl'];hearing?:DevicePort['hearing'];share?:DevicePort['shareAsset'];decide?:(input:Input,call:number)=>Decision|Promise<Decision>}={}){
  const directory=mkdtempSync(join(tmpdir(),'phone-runtime-attention-audio-'));const store=new Store(directory);const counts={model:0,inputs:0,capture:0,share:0,notification:0,activeBrains:0,maxBrains:0};
  store.saveConfig({...defaultConfig,...options.config,serial:'FIXTURE',dedicatedDeviceConfirmed:true,dataConsent:true,models:{planning:{provider:'fixture',model:'text'},vision:null,summary:null},budget:{...defaultConfig.budget,inputTokens:10000000,outputTokens:1000000,requests:100}});
  store.set('lastBackup',new Date().toISOString());store.set('maintenanceDay',new Date().toISOString().slice(0,10));
- const device:DevicePort={status:async()=>screen(),observe:async image=>screen(image),execute:async()=>{counts.inputs++;return {};},abort(){},captureControl:async()=>({}),bridgeNotifications:async(after,signal)=>{counts.notification++;return options.notifications?options.notifications(after,signal):notices();},captureAudio:async(duration,signal)=>{counts.capture++;return options.capture?options.capture(duration,signal):audio();},shareAsset:async(...args)=>{counts.share++;return options.share?options.share(...args):{opened:true,sent:false};}};
+ const device:DevicePort={status:async()=>screen(),observe:async image=>screen(image),execute:async()=>{counts.inputs++;return {};},abort(){},captureControl:async action=>options.captureControl?options.captureControl(action):{},bridgeNotifications:async(after,signal)=>{counts.notification++;return options.notifications?options.notifications(after,signal):notices();},captureAudio:async(duration,signal)=>{counts.capture++;return options.capture?options.capture(duration,signal):audio();},...(options.hearing?{hearing:options.hearing}:{}),shareAsset:async(...args)=>{counts.share++;return options.share?options.share(...args):{opened:true,sent:false};}};
  const runtime=new Runtime(store,device,{catalog:()=>[],resolve:()=>null,visionReady:()=>false,generate:async input=>{
   counts.model++;counts.activeBrains++;counts.maxBrains=Math.max(counts.maxBrains,counts.activeBrains);
   try{const decision=await(options.decide?.(input,counts.model)??{reason:'休息',outcome:'rest',restSeconds:60});return {text:JSON.stringify(decision),inputTokens:1,outputTokens:1,usageKnown:true};}finally{counts.activeBrains--;}
@@ -107,5 +107,76 @@ test('actual Runtime share chooser result sent:false never becomes verified deli
   assetId=f.runtime.assets.createText('自己的作品','一阵风经过。').id;f.runtime.control('running');await f.runtime.tick();assert.notEqual(f.runtime.phase,'error',f.runtime.reason);assert.equal(f.counts.share,1);assert.equal(f.counts.inputs,0);
   const result=f.store.events(30).find(e=>e.kind==='action-result');assert.ok(result);assert.equal(result.data.result.sent,false);assert.equal(result.data.effect.conclusion,'unverified');
   assert.equal(f.runtime.experience.recentTrials()[0].status,'unknown');assert.equal(f.store.memoriesOfType('episodic',30).some(m=>/已发送|发送成功/.test(m.content)),false);
+ }finally{await f.close();}
+});
+
+test('continuous hearing recovers on the same package after transient stop or newly granted projection',async()=>{
+ let authorized=false;let starts=0;
+ const f=fixture({
+  config:{allowInternalAudio:true,allowContinuousHearing:true},
+  decide:()=>({reason:'继续听',outcome:'continue'}),
+  hearing:async(command,args)=>{
+   if(command==='hearing-start'){
+    starts++;
+    if(!authorized)return {source:'android-audio-playback-capture',microphoneUsed:false,rawAudioSaved:false,status:'projection_permission_required',state:'stopped',active:false,reason:'projection_permission_required'};
+    return {source:'android-audio-playback-capture',microphoneUsed:false,rawAudioSaved:false,sessionId:'sess-'+starts,package:args.package,uid:10001,active:true,state:'running',reason:''};
+   }
+   return {source:'android-audio-playback-capture',microphoneUsed:false,rawAudioSaved:false,sessionId:args.sessionId,package:'com.example.reader',active:true,state:'running',reason:''};
+  },
+ });
+ try{
+  f.runtime.control('running');
+  await f.runtime.tick();
+  await (f.runtime as any).hearingSync;
+  assert.equal(f.runtime.hearing?.isActiveFor('com.example.reader'),false);
+  // User grants MediaProjection on phone while staying on the same app (recovers on next observation tick).
+  authorized=true;
+  f.store.set('sleepUntil',null);
+  (f.runtime as any).hearingLastRetryAt=0;
+  await f.runtime.tick();
+  await (f.runtime as any).hearingSync;
+  assert.equal(f.runtime.hearing?.isActiveFor('com.example.reader'),true,'same-app hearing should recover once projection is granted');
+  // Session self-stops (e.g., transient lease-expired / device_locked) while staying on the same app (recovers even during pollAttention).
+  await f.runtime.hearing?.stop('lease-expired');
+  assert.equal(f.runtime.hearing?.isActiveFor('com.example.reader'),false);
+  (f.runtime as any).hearingLastRetryAt=0;
+  await f.runtime.pollAttention();
+  await (f.runtime as any).hearingSync;
+  assert.equal(f.runtime.hearing?.isActiveFor('com.example.reader'),true,'same-app hearing should restart after transient self-stop');
+ }finally{await f.close();}
+});
+
+test('control(running) waits for captureControl(resume) before starting continuous hearing',async()=>{
+ let paused=true;const order:string[]=[];
+ const f=fixture({
+  config:{allowInternalAudio:true,allowContinuousHearing:true},
+  captureControl:async action=>{
+   if(action==='resume'){
+    await new Promise(r=>setTimeout(r,40));
+    paused=false;
+   }else if(action==='pause'){paused=true;}
+   order.push('control:'+action);
+   return {status:'completed',action};
+  },
+  hearing:async(command,args)=>{
+   if(command==='hearing-start'){
+    order.push('hearing-start:paused='+paused);
+    if(paused)return {source:'android-audio-playback-capture',microphoneUsed:false,rawAudioSaved:false,status:'capture_paused',state:'stopped',active:false,reason:'capture_paused'};
+    return {source:'android-audio-playback-capture',microphoneUsed:false,rawAudioSaved:false,sessionId:'sess-resumed',package:args.package,uid:10001,active:true,state:'running',reason:''};
+   }
+   return {source:'android-audio-playback-capture',microphoneUsed:false,rawAudioSaved:false,sessionId:args.sessionId,package:'com.example.reader',active:true,state:'running',reason:''};
+  },
+ });
+ try{
+  // Seed lastObservation before pausing and resuming.
+  f.runtime.control('running');
+  await f.runtime.tick();
+  f.runtime.control('paused');
+  await (f.runtime as any).hearingSync;
+  paused=true;order.length=0;
+  f.runtime.control('running');
+  await (f.runtime as any).hearingSync;
+  assert.equal(f.runtime.hearing?.isActiveFor('com.example.reader'),true,'hearing should wait for captureControl(resume) instead of racing into capture_paused');
+  assert.ok(order.indexOf('control:resume')<order.indexOf('hearing-start:paused=false'),`expected resume before hearing-start, got ${JSON.stringify(order)}`);
  }finally{await f.close();}
 });

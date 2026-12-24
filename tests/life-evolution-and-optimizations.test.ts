@@ -71,7 +71,7 @@ test('lived-memory daySource prioritizes newest pending days first while still c
   });
 });
 
-test('self-evolution detects single-app monotony echo chamber and injects diversity guard in prompt', () => {
+test('self-evolution computes monotony telemetry for diagnostics but does not force diversity nudges in freeRoam reflection', () => {
   withStore((store) => {
     const baseMs = Date.parse('2026-12-10T10:00:00.000Z');
     const lived = new LivedMemory(store, () => baseMs);
@@ -99,13 +99,14 @@ test('self-evolution detects single-app monotony echo chamber and injects divers
     }
     const evo = new SelfEvolution(store, () => baseMs);
     const habits = evo.computeHabits('TESTDEV');
-    assert.ok(habits?.monotonyAlert, 'should flag monotony when single app >= 70%');
+    assert.ok(habits?.monotonyAlert, 'computeHabits still reports telemetry for diagnostics');
     assert.equal(habits.monotonyAlert.dominantPackage, 'com.max.xiaoheihe');
     assert.equal(habits.monotonyAlert.sharePct, 100);
     const src = evo.reflectionSource('TESTDEV', true, true);
     assert.ok(src);
+    assert.equal(src.habits?.monotonyAlert, undefined, 'freeRoam reflection should not inject monotonyAlert');
     const prompt = evo.reflectionPrompt(src, true);
-    assert.match(prompt, /多样性防坍缩约束/);
+    assert.equal(prompt.includes('多样性防坍缩约束'), false);
     void lived;
   });
 });

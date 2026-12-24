@@ -369,6 +369,14 @@ class AndroidSourceInvariants(unittest.TestCase):
         manifest = (self.root / 'AndroidManifest.xml').read_text(encoding='utf-8')
         for expected in ('android.permission.INJECT_EVENTS', 'android.permission.BIND_NOTIFICATION_LISTENER_SERVICE', 'android:foregroundServiceType="mediaProjection"', 'android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION'):
             self.assertIn(expected, manifest)
+        self.assertNotIn('android:stopWithTask="true"', manifest)
+    def test_host_processing_skips_on_device_vosk_while_keeping_playback_gate(self):
+        service = self.source('PlaybackCaptureService.java')
+        asr = self.source('OfflineMandarinAsr.java')
+        self.assertIn('acquirePlaybackGate()', asr)
+        self.assertIn('session.hostProcessing', service)
+        self.assertIn('acquirePlaybackGate()', service)
+        self.assertIn('awaitBusyRelease(', service)
 
 
 if __name__ == '__main__': unittest.main()
