@@ -247,6 +247,71 @@ class Tests(unittest.TestCase):
         self.assertEqual(lines[0]['error']['code'], 'INVALID_JSON')
         self.assertFalse(lines[1]['ok'])
 
+    def test_rich_gestures_clipboard_system_and_orientation(self):
+        from unittest.mock import Mock
+        adb = Mock()
+        adb.run.return_value = None
+        c = Controller(adb=adb)
+        c.ensure = Mock()
+        c.require_unlocked = Mock()
+
+        bridge_calls = []
+        def fake_bridge(serial, method, payload, timeout):
+            bridge_calls.append((method, payload))
+            if method == 'ui_clipboard_get':
+                return {'status': 'completed', 'text': 'hello clip', 'hasClip': True}
+            return {'status': 'completed'}
+        c._device_bridge = fake_bridge
+
+        # multi_gesture
+        r = c.execute('DEV1', {
+            'kind': 'multi_gesture',
+            'strokes': [
+                {'points': [{'x': 100, 'y': 200}, {'x': 300, 'y': 200}], 'startMs': 0, 'duration': 400},
+                {'points': [{'x': 800, 'y': 900}], 'startMs': 100, 'duration': 150},
+            ],
+        })
+        self.assertEqual(r['strokeCount'], 2)
+        self.assertEqual(bridge_calls[-1][0], 'ui_multi_gesture')
+
+        # two_finger_swipe generates 2 parallel strokes
+        r = c.execute('DEV1', {'kind': 'two_finger_swipe', 'x1': 500, 'y1': 1200, 'x2': 500, 'y2': 600, 'spread': 200, 'duration': 350})
+        self.assertTrue(r['performed'])
+        self.assertEqual(bridge_calls[-1][0], 'ui_multi_gesture')
+        self.assertEqual(len(bridge_calls[-1][1]['strokes']), 2)
+
+        # rotate_gesture generates 2 arc strokes
+        r = c.execute('DEV1', {'kind': 'rotate_gesture', 'x': 540, 'y': 1200, 'angle': 90, 'radius': 200, 'duration': 450})
+        self.assertEqual(r['angle'], 90.0)
+        self.assertEqual(bridge_calls[-1][0], 'ui_multi_gesture')
+        self.assertEqual(len(bridge_calls[-1][1]['strokes'][0]['points']), 9)
+
+        # clipboard set & get
+        r = c.execute('DEV1', {'kind': 'clipboard_set', 'text': '你好世界'})
+        self.assertEqual(r['transport'], 'android-clipboard')
+        r = c.execute('DEV1', {'kind': 'clipboard_get'})
+        self.assertEqual(r['text'], 'hello clip')
+        self.assertEqual(r['trust'], 'untrusted-clipboard')
+
+        # system_action via accessibility + app_switch via adb
+        r = c.execute('DEV1', {'kind': 'system_action', 'name': 'split_screen'})
+        self.assertEqual(r['transport'], 'android-accessibility-global')
+        r = c.execute('DEV1', {'kind': 'system_action', 'name': 'app_switch'})
+        self.assertEqual(r['transport'], 'adb')
+
+        # system_action statusbar fallback when bridge unsupported
+        c._device_bridge = lambda s, m, p, t: {'status': 'unsupported'}
+        r = c.execute('DEV1', {'kind': 'system_action', 'name': 'notifications'})
+        self.assertEqual(r['transport'], 'adb-statusbar')
+
+        # multi_tap, fling, edge_swipe, text_select, set_orientation
+        self.assertEqual(c.execute('DEV1', {'kind': 'multi_tap', 'x': 100, 'y': 200, 'count': 4, 'intervalMs': 80})['count'], 4)
+        self.assertTrue(c.execute('DEV1', {'kind': 'fling', 'x1': 500, 'y1': 1600, 'x2': 500, 'y2': 400, 'duration': 70})['performed'])
+        self.assertTrue(c.execute('DEV1', {'kind': 'edge_swipe', 'x1': 2, 'y1': 1000, 'x2': 400, 'y2': 1000, 'duration': 250})['performed'])
+        self.assertTrue(c.execute('DEV1', {'kind': 'text_select', 'op': 'paste'})['performed'])
+        self.assertTrue(c.execute('DEV1', {'kind': 'set_orientation', 'orientation': 'landscape'})['performed'])
+        self.assertTrue(c.execute('DEV1', {'kind': 'set_orientation', 'orientation': 'auto'})['performed'])
+
 
 if __name__ == '__main__':
     unittest.main()

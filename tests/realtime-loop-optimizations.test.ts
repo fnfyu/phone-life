@@ -555,3 +555,131 @@ test('reanchorPreparedTap matches the same semantic native node across snapshots
   assert.equal(res.reason, 'reanchored-native-node');
   assert.deepEqual({ x: res.tap.x, y: res.tap.y }, { x: 220, y: 260 });
 });
+
+test('mid-think chat watcher drains in-flight timelineStatus before dispatching the next phone action', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'chat-watcher-mutex-'));
+  const store = new Store(dir);
+  store.saveConfig({
+    ...defaultConfig,
+    serial: 'FIXTURE',
+    dataConsent: true,
+    dedicatedDeviceConfirmed: true,
+    freeRoam: true,
+    everydayActions: true,
+    cognition: { ...defaultConfig.cognition, enabled: false },
+    models: {
+      planning: { provider: 'mock', model: 'mock' },
+      vision: { provider: 'mock', model: 'mock' },
+      summary: { provider: 'mock', model: 'mock' },
+    },
+    budget: { ...defaultConfig.budget, inputTokens: 10_000_000, outputTokens: 1_000_000, requests: 100 },
+  });
+  store.set('lastBackup', new Date().toISOString());
+  store.set('maintenanceDay', new Date().toISOString().slice(0, 10));
+
+  const chatObs = makeObs({
+    package: 'com.tencent.mm',
+    ui: [
+      {
+        id: 'ui-0',
+        text: '朋友',
+        description: '',
+        resourceId: 'com.tencent.mm:id/title',
+        className: 'android.widget.TextView',
+        package: 'com.tencent.mm',
+        bounds: [100, 80, 300, 140],
+        clickable: false,
+        editable: false,
+        password: false,
+      },
+      {
+        id: 'ui-1',
+        text: '',
+        description: '输入消息',
+        resourceId: 'com.tencent.mm:id/chatting_content_et',
+        className: 'android.widget.EditText',
+        package: 'com.tencent.mm',
+        bounds: [120, 1780, 900, 1880],
+        clickable: true,
+        editable: true,
+        password: false,
+      },
+    ],
+  });
+
+  let controllerLocked = false;
+  let timelineCalls = 0;
+  let releaseMidThinkPoll!: () => void;
+  let midThinkPollStarted!: () => void;
+  const pollStartedPromise = new Promise<void>((r) => {
+    midThinkPollStarted = r;
+  });
+  const executed: any[] = [];
+
+  const device: any = {
+    status: async () => chatObs,
+    observe: async () => chatObs,
+    timelineStatus: async () => {
+      if (controllerLocked) throw new Error('手机控制互斥锁已占用');
+      timelineCalls++;
+      controllerLocked = true;
+      try {
+        if (timelineCalls === 1) {
+          // settleChatBurst initial stable check returns immediately.
+          return { active: true, contentChangeCount: 1, contentLatestSha: 'sha-1', contentStableMs: 5000 };
+        }
+        // Mid-think watcher poll stays in flight past model completion.
+        midThinkPollStarted();
+        await new Promise<void>((r) => {
+          releaseMidThinkPoll = r;
+        });
+        return { active: true, contentChangeCount: 1, contentLatestSha: 'sha-1', contentStableMs: 5000 };
+      } finally {
+        controllerLocked = false;
+      }
+    },
+    execute: async (action: any) => {
+      if (controllerLocked) throw new Error('手机控制互斥锁已占用');
+      executed.push(action);
+      return { performed: true, acknowledged: true };
+    },
+    abort() {},
+  };
+
+  const model: any = {
+    catalog: () => [{ provider: 'mock', model: 'mock', name: 'mock', vision: 'supported' }],
+    resolve: () => ({ provider: 'mock', model: 'mock', name: 'mock', vision: 'supported' }),
+    visionReady: () => true,
+    generate: async () => {
+      await pollStartedPromise;
+      // Release the in-flight timelineStatus 30ms after model finishes thinking.
+      setTimeout(() => releaseMidThinkPoll(), 30);
+      return {
+        text: JSON.stringify({
+          reason: '回退到会话列表',
+          outcome: 'continue',
+          action: { kind: 'key', key: 'back' },
+        }),
+        inputTokens: 100,
+        outputTokens: 20,
+        usageKnown: true,
+      };
+    },
+  };
+
+  const runtime = new Runtime(store, device, model, {
+    chatBurst: { settleStableMs: 100, maxWaitMs: 500, pollMs: 50, watchIntervalMs: 500 },
+  });
+  try {
+    runtime.control('running');
+    await runtime.tick();
+    assert.equal(timelineCalls >= 2, true);
+    assert.equal(executed.length, 1);
+    assert.equal(executed[0].kind, 'key');
+    assert.equal(store.events(50).some((e) => e.kind === 'runtime-error'), false);
+  } finally {
+    await runtime.dispose();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

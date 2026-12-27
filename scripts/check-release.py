@@ -12,7 +12,7 @@ secret=re.compile(r'(?:(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}|-----BEGIN (?:RSA
 def audit(name,data):
  global scanned
  normalized=name.replace('\\','/')
- if '__pycache__' in normalized or normalized.endswith('.pyc') or '/docs/session/' in '/'+normalized or '/.research/' in '/'+normalized or normalized.endswith('scripts/stage-host-rpc-fix.py') or pathlib.PurePosixPath(normalized).name.startswith('app.asar'):errors.append('forbidden delivery path: '+name)
+ if '__pycache__' in normalized or normalized.endswith('.pyc') or '/docs/session/' in '/'+normalized or '/docs/private/' in '/'+normalized or '/.research/' in '/'+normalized or normalized.endswith('scripts/stage-host-rpc-fix.py') or pathlib.PurePosixPath(normalized).name.startswith('app.asar'):errors.append('forbidden delivery path: '+name)
  if re.search(r'(?:^|/)(?:\.venv[^/]*|\.toolchain|node_modules)(?:/|$)',normalized) or re.search(r'(?:^|/)voice-worker/(?:models|downloads|jobs|fixtures)(?:/|$)',normalized) or normalized.endswith(('voice-worker/installed-code.json','voice-worker/installed-models.json','voice-worker/last-diagnostic.log','voice-worker/gpu.lock')):errors.append('local processor data: '+name)
  if normalized.endswith(('.sqlite','.sqlite-wal','.sqlite-shm')) or pathlib.PurePosixPath(normalized).name=='.env':errors.append('private data file: '+name)
  max_bytes=240*1024*1024 if 'artifacts/' in normalized and normalized.endswith('.tgz') else 120*1024*1024 if normalized.endswith(('assets/phone-life-voice-bridge.apk','runtime/node.exe')) else 50*1024*1024

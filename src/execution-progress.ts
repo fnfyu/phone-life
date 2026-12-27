@@ -1039,7 +1039,7 @@ export class ExecutionProgress {
   freeContext() {
     return {
       attempts: this.attempts()
-        .slice(0, 12)
+        .slice(0, 5)
         .map((a) => ({
           id: a.id,
           event: a.event,
@@ -1047,7 +1047,7 @@ export class ExecutionProgress {
           ...(a.updatedAt && a.updatedAt !== a.at ? { updatedAt: a.updatedAt } : {}),
           goalId: a.goalId,
           goalTitle: a.goalTitle,
-          reason: a.reason,
+          reason: a.reason.slice(0, 120),
           actionKind: a.actionKind,
           method: a.method,
           ...commandReceipt(a),

@@ -213,17 +213,151 @@ export async function performRuntimeAction(
       verified: false,
     };
   }
-  if (action.kind === 'text' || action.kind === 'compose_text' || action.kind === 'send_chat')
-    return performSemanticAction(
+  if (action.kind === 'text' || action.kind === 'compose_text' || action.kind === 'send_chat') {
+    const obs = deps.lastObservation();
+    const c = deps.store.config();
+    // 自由模式下聊天窗支持一次连发 2~4 条短气泡（模拟真人分句敲发，任一条失败立即中止防止叠草稿）
+    if (
+      action.kind === 'compose_text' &&
+      c.freeRoam === true &&
+      obs &&
+      ['com.tencent.mm', 'com.tencent.mobileqq'].includes(obs.package) &&
+      Array.isArray(action.messages) &&
+      action.messages.length >= 2
+    ) {
+      const sentMessages: string[] = [];
+      const burstResults: Array<{
+        index: number;
+        text: string;
+        sent: boolean;
+        composeStatus?: string;
+        sendStatus?: string;
+      }> = [];
+      let lastComposeRes: any = null;
+      let firstComposeDispatched = false;
+      for (let i = 0; i < action.messages.length; i++) {
+        signal.throwIfAborted();
+        const msg = action.messages[i];
+        if (i > 0) {
+          const pauseMs = Math.min(1300, 480 + msg.length * 32);
+          await wait(pauseMs, undefined, { signal });
+          signal.throwIfAborted();
+        }
+        const composeStep: Action = {
+          kind: 'compose_text',
+          text: msg,
+          ...(action.nodeId ? { nodeId: action.nodeId } : {}),
+          ...(i === 0 && action.focus ? { focus: action.focus } : {}),
+        };
+        const composeRes = (await performSemanticAction(
+          {
+            store: deps.store,
+            device: deps.device,
+            observation: obs,
+            onReason: deps.setReason,
+          },
+          composeStep,
+          signal,
+        )) as any;
+        lastComposeRes = composeRes;
+        if (i === 0 && composeRes?.dispatched === true) firstComposeDispatched = true;
+        if (
+          !composeRes ||
+          composeRes.dispatched === false ||
+          composeRes.acknowledged === false ||
+          composeRes.status === 'draft-conflict'
+        ) {
+          burstResults.push({
+            index: i,
+            text: msg,
+            sent: false,
+            composeStatus: composeRes?.status,
+          });
+          break;
+        }
+        signal.throwIfAborted();
+        await wait(260, undefined, { signal });
+        signal.throwIfAborted();
+        const sendRes = (await performSemanticAction(
+          {
+            store: deps.store,
+            device: deps.device,
+            observation: obs,
+            onReason: deps.setReason,
+          },
+          { kind: 'send_chat', expectedText: msg },
+          signal,
+        )) as any;
+        const bubbleSent = Boolean(
+          sendRes?.sent || (sendRes?.dispatched !== false && sendRes?.acknowledged === true),
+        );
+        burstResults.push({
+          index: i,
+          text: msg,
+          sent: bubbleSent,
+          composeStatus: composeRes?.status,
+          sendStatus: sendRes?.status,
+        });
+        if (bubbleSent) {
+          sentMessages.push(msg);
+        } else {
+          break;
+        }
+      }
+      return {
+        ...(lastComposeRes ?? {}),
+        kind: 'compose_text',
+        sent: sentMessages.length > 0,
+        sentCount: sentMessages.length,
+        totalCount: action.messages.length,
+        sentMessages,
+        burstResults,
+        dispatched: sentMessages.length > 0 || firstComposeDispatched,
+        acknowledged: sentMessages.length > 0,
+      };
+    }
+    const res = (await performSemanticAction(
       {
         store: deps.store,
         device: deps.device,
-        observation: deps.lastObservation(),
+        observation: obs,
         onReason: deps.setReason,
       },
       action,
       signal,
-    );
+    )) as any;
+    if (
+      action.kind === 'compose_text' &&
+      action.send === true &&
+      c.freeRoam === true &&
+      obs &&
+      ['com.tencent.mm', 'com.tencent.mobileqq'].includes(obs.package) &&
+      res &&
+      res.dispatched !== false &&
+      res.acknowledged !== false &&
+      res.status !== 'draft-conflict'
+    ) {
+      signal.throwIfAborted();
+      await wait(280, undefined, { signal });
+      signal.throwIfAborted();
+      const sendRes = (await performSemanticAction(
+        {
+          store: deps.store,
+          device: deps.device,
+          observation: obs,
+          onReason: deps.setReason,
+        },
+        { kind: 'send_chat', expectedText: action.text },
+        signal,
+      )) as any;
+      return {
+        ...res,
+        sent: Boolean(sendRes?.sent || sendRes?.acknowledged),
+        sendResult: sendRes,
+      };
+    }
+    return res;
+  }
   if (action.kind === 'asset_scan') {
     if (!deps.store.config().phoneGalleryIndex) throw new Error('手机图库索引未开启');
     if (!deps.device.scanPhoneAssets) throw new Error('控制器不支持枚举素材');
@@ -655,7 +789,7 @@ export async function performRuntimeAction(
         kind: 'compose_text',
         text: action.text,
         ...(action.nodeId ? { nodeId: action.nodeId } : {}),
-        ...(!action.clearFirst && typeof action.x === 'number' && typeof action.y === 'number'
+        ...(!action.clearFirst && !action.nodeId && typeof action.x === 'number' && typeof action.y === 'number'
           ? { focus: { x: action.x, y: action.y } }
           : {}),
       },
@@ -751,6 +885,182 @@ export async function performRuntimeAction(
       verified: found,
     };
   }
+  if (action.kind === 'two_finger_swipe') {
+    const before = deps.lastObservation();
+    if (!before || !before.width || !before.height) throw new Error('当前没有可用屏幕尺寸');
+    const w = before.width;
+    const h = before.height;
+    const cx = action.x ?? Math.round(w * 0.5);
+    const cy = action.y ?? Math.round(h * 0.5);
+    const dist = action.distance ?? 'medium';
+    const ratio = dist === 'small' ? 0.22 : dist === 'large' ? 0.52 : 0.36;
+    const spanX = Math.max(80, Math.round(w * ratio));
+    const spanY = Math.max(80, Math.round(h * ratio));
+    const clampX = (v: number) => Math.max(20, Math.min(w - 20, Math.round(v)));
+    const clampY = (v: number) => Math.max(20, Math.min(h - 20, Math.round(v)));
+    let x1 = cx,
+      y1 = cy,
+      x2 = cx,
+      y2 = cy;
+    if (action.direction === 'down') {
+      y1 = clampY(cy - spanY / 2);
+      y2 = clampY(cy + spanY / 2);
+    } else if (action.direction === 'up') {
+      y1 = clampY(cy + spanY / 2);
+      y2 = clampY(cy - spanY / 2);
+    } else if (action.direction === 'right') {
+      x1 = clampX(cx - spanX / 2);
+      x2 = clampX(cx + spanX / 2);
+    } else {
+      x1 = clampX(cx + spanX / 2);
+      x2 = clampX(cx - spanX / 2);
+    }
+    const spread = action.spread ?? Math.max(120, Math.min(320, Math.round(Math.min(w, h) * 0.2)));
+    const duration = action.duration ?? (dist === 'small' ? 300 : dist === 'large' ? 520 : 420);
+    return deps.device.execute(
+      {
+        kind: 'two_finger_swipe',
+        direction: action.direction,
+        x1,
+        y1,
+        x2,
+        y2,
+        spread,
+        duration,
+      },
+      signal,
+    );
+  }
+  if (action.kind === 'fling') {
+    const before = deps.lastObservation();
+    if (!before || !before.width || !before.height) throw new Error('当前没有可用屏幕尺寸');
+    const w = before.width;
+    const h = before.height;
+    const area = action.area ?? 'full';
+    const yMin = area === 'lower' ? Math.round(h * 0.48) : Math.round(h * 0.18);
+    const yMax = area === 'upper' ? Math.round(h * 0.52) : Math.round(h * 0.82);
+    const yMid = Math.round((yMin + yMax) / 2);
+    const xMin = Math.round(w * 0.16);
+    const xMax = Math.round(w * 0.84);
+    const xMid = Math.round(w * 0.5);
+    let x1 = xMid,
+      y1 = yMid,
+      x2 = xMid,
+      y2 = yMid;
+    if (action.direction === 'down') {
+      y1 = yMax;
+      y2 = yMin;
+    } else if (action.direction === 'up') {
+      y1 = yMin;
+      y2 = yMax;
+    } else if (action.direction === 'right') {
+      x1 = xMax;
+      x2 = xMin;
+    } else {
+      x1 = xMin;
+      x2 = xMax;
+    }
+    const duration = action.speed === 'max' ? 60 : 95;
+    return deps.device.execute(
+      { kind: 'fling', direction: action.direction, x1, y1, x2, y2, duration },
+      signal,
+    );
+  }
+  if (action.kind === 'edge_swipe') {
+    const before = deps.lastObservation();
+    if (!before || !before.width || !before.height) throw new Error('当前没有可用屏幕尺寸');
+    const w = before.width;
+    const h = before.height;
+    const dist = action.distance ?? 'medium';
+    const ratio = dist === 'short' ? 0.24 : dist === 'long' ? 0.58 : 0.38;
+    const duration = action.duration ?? (dist === 'short' ? 220 : dist === 'long' ? 380 : 280);
+    let x1 = 0,
+      y1 = 0,
+      x2 = 0,
+      y2 = 0;
+    if (action.edge === 'left') {
+      x1 = 2;
+      y1 = Math.round(h * 0.5);
+      x2 = Math.min(w - 20, Math.round(w * ratio));
+      y2 = y1;
+    } else if (action.edge === 'right') {
+      x1 = Math.max(0, w - 3);
+      y1 = Math.round(h * 0.5);
+      x2 = Math.max(20, Math.round(w * (1 - ratio)));
+      y2 = y1;
+    } else if (action.edge === 'top') {
+      x1 = Math.round(w * 0.5);
+      y1 = 4;
+      x2 = x1;
+      y2 = Math.min(h - 20, Math.round(h * ratio));
+    } else {
+      x1 = Math.round(w * 0.5);
+      y1 = Math.max(0, h - 4);
+      x2 = x1;
+      y2 = Math.max(20, Math.round(h * (1 - ratio)));
+    }
+    return deps.device.execute(
+      { kind: 'edge_swipe', edge: action.edge, x1, y1, x2, y2, duration },
+      signal,
+    );
+  }
+  if (action.kind === 'clipboard_get') {
+    const raw = (await deps.device.execute(action, signal)) as any;
+    signal.throwIfAborted();
+    const safeText =
+      typeof raw?.text === 'string'
+        ? redact(raw.text).replace(/(?:验证码|校验码|动态码|otp|passcode)[\s:：为是]{0,4}\d{4,8}/gi, '[verification-code]')
+        : '';
+    return {
+      ...raw,
+      kind: 'clipboard_get',
+      text: safeText,
+      hasClip: Boolean(safeText),
+      trust: 'untrusted-clipboard',
+    };
+  }
+  if (action.kind === 'action_sequence') {
+    const delayMs = Math.max(0, Math.min(2000, action.delayMs ?? 250));
+    const stepResults: Array<{ index: number; kind: Action['kind']; ok: boolean; error?: string }> =
+      [];
+    for (let i = 0; i < action.steps.length; i++) {
+      signal.throwIfAborted();
+      const step = action.steps[i];
+      try {
+        await performRuntimeAction(deps, step, signal);
+        stepResults.push({ index: i, kind: step.kind, ok: true });
+      } catch (err) {
+        stepResults.push({
+          index: i,
+          kind: step.kind,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return {
+          kind: 'action_sequence',
+          completedSteps: i,
+          totalSteps: action.steps.length,
+          steps: stepResults,
+          dispatched: i > 0,
+          acknowledged: false,
+          verified: false,
+        };
+      }
+      if (i < action.steps.length - 1 && delayMs > 0) {
+        await wait(delayMs, undefined, { signal });
+      }
+    }
+    return {
+      kind: 'action_sequence',
+      completedSteps: action.steps.length,
+      totalSteps: action.steps.length,
+      steps: stepResults,
+      performed: true,
+      dispatched: true,
+      acknowledged: true,
+      verified: false,
+    };
+  }
   if (action.kind === 'listen_media') {
     const audio = await captureMediaAudioAction(deps, action.duration, signal);
     deps.media.attachAudio(audio);
@@ -766,6 +1076,20 @@ export async function performRuntimeAction(
   )
     throw new Error('时序观察需要明确授权与支持图片的模型');
   deps.setPendingMedia(undefined);
+  const currentPkg = deps.lastObservation()?.package;
+  const recentSamePkgSession = currentPkg
+    ? deps.media
+        .sessions()
+        .find(
+          (s) =>
+            s.package === currentPkg &&
+            s.status === 'observed' &&
+            Number.isFinite(Date.parse(s.endedAt)) &&
+            Date.now() - Date.parse(s.endedAt) >= 1200 &&
+            Date.now() - Date.parse(s.endedAt) <= 90000,
+        )
+    : undefined;
+  const catchupSinceAt = recentSamePkgSession?.endedAt;
   const preRoll = deps.getPreRoll();
   const captureVideo = preRoll
     ? async () => {
@@ -782,9 +1106,9 @@ export async function performRuntimeAction(
             deps.safety.observedSensitivePackages(c),
             signal,
             deps.safety.allowedSensitivePackages(c),
+            catchupSinceAt ? { sinceAt: catchupSinceAt } : undefined,
           )
       : undefined;
-  const currentPkg = deps.lastObservation()?.package;
   if (
     c.allowInternalAudio &&
     c.allowContinuousHearing &&
@@ -880,6 +1204,10 @@ export async function performRuntimeAction(
     sessionId: result.session.id,
     sampleCount: result.session.sampleCount,
     reviewPages: alignedFrames.length,
+    ...(result.session.capture?.source ? { captureSource: result.session.capture.source } : {}),
+    ...(typeof result.session.capture?.catchupMs === 'number'
+      ? { catchupMs: result.session.capture.catchupMs }
+      : {}),
     audio: audio ?? 'not-captured',
     scope:
       result.session.evidence +
@@ -1074,6 +1402,12 @@ export async function recordAccessibilityFailureOutcome(
       'long_press',
       'swipe',
       'gesture',
+      'pinch_zoom',
+      'drag_slider',
+      'multi_gesture',
+      'two_finger_swipe',
+      'rotate_gesture',
+      'system_action',
       'text',
       'compose_text',
       'send_chat',

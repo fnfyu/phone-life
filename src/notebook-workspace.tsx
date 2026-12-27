@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { humanDateTime } from './client-format.js';
 import type { Rpc } from './settings-rpc.js';
+import { requestConfirm } from './confirm-dialog.js';
 
 type NotebookDocument = {
   path: string;
@@ -209,9 +210,6 @@ export function useNotebookWorkspace({
   const noteDirty =
     editing && !!note && (savedNoteContent === null || noteContent !== savedNoteContent);
 
-  const mayReplaceNote = () =>
-    !noteDirty || window.confirm('当前有未保存的编辑内容，切换后将丢弃这些改动。继续？');
-
   const loadNotebook = async (query: string, isActive: () => boolean = () => true) => {
     const request = ++notebookListRequest.current;
     try {
@@ -232,22 +230,31 @@ export function useNotebookWorkspace({
   };
 
   const openNote = (document: NotebookDocument) => {
-    if (busy || note?.path === document.path || !mayReplaceNote()) return;
-    const request = ++notebookReadRequest.current;
-    setEditing(false);
-    void run(async () => {
-      try {
-        const result = await rpc('notebook-read', { path: document.path });
-        if (request !== notebookReadRequest.current) return;
-        setNote(result);
-        setNoteContent(result.content ?? '');
-        setSavedNoteContent(result.content ?? '');
-        setNotebookError('');
-      } catch (e) {
-        setNotebookError(e instanceof Error ? e.message : String(e));
-        throw e;
-      }
-    });
+    if (busy || note?.path === document.path) return;
+    const proceed = () => {
+      const request = ++notebookReadRequest.current;
+      setEditing(false);
+      void run(async () => {
+        try {
+          const result = await rpc('notebook-read', { path: document.path });
+          if (request !== notebookReadRequest.current) return;
+          setNote(result);
+          setNoteContent(result.content ?? '');
+          setSavedNoteContent(result.content ?? '');
+          setNotebookError('');
+        } catch (e) {
+          setNotebookError(e instanceof Error ? e.message : String(e));
+          throw e;
+        }
+      });
+    };
+    if (noteDirty) {
+      void requestConfirm('当前有未保存的编辑内容，切换后将丢弃这些改动。继续？').then((ok) => {
+        if (ok) proceed();
+      });
+      return;
+    }
+    proceed();
   };
 
   const saveNote = () => {

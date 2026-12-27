@@ -178,7 +178,19 @@ export const humanActionText = (action: any): string => {
     }
     case 'double_tap':
       return '双击屏幕';
-    case 'compose_text':
+    case 'compose_text': {
+      if (Array.isArray(action.messages) && action.messages.length >= 2) {
+        const preview = action.messages
+          .slice(0, 4)
+          .map((m: string) => clipText(m, 20))
+          .filter(Boolean)
+          .join(' / ');
+        return `连发 ${action.messages.length} 条：「${preview}」`;
+      }
+      const text = clipText(action.text, 48);
+      if (action.send === true) return text ? `输入并发送：「${text}」` : '输入并发送';
+      return text ? `输入文字：「${text}」` : '输入文字';
+    }
     case 'text': {
       const text = clipText(action.text, 48);
       return text ? `输入文字：「${text}」` : '输入文字';
@@ -205,6 +217,81 @@ export const humanActionText = (action: any): string => {
       return action.scale >= 1 ? '双指放大画面' : '双指缩小画面';
     case 'drag_slider':
       return '拖动滑块';
+    case 'multi_gesture':
+      return `${Array.isArray(action.strokes) ? action.strokes.length : '多'}指并发操作`;
+    case 'two_finger_swipe': {
+      const dirs: Record<string, string> = {
+        down: '双指向下滑动',
+        up: '双指向上滑动',
+        left: '双指向左滑动',
+        right: '双指向右滑动',
+      };
+      return dirs[action.direction] || '双指平行滑动';
+    }
+    case 'rotate_gesture':
+      return action.angle >= 0
+        ? `双指顺时针旋转 ${Math.round(action.angle)}°`
+        : `双指逆时针旋转 ${Math.round(Math.abs(action.angle))}°`;
+    case 'multi_tap':
+      return `连续点击 ${action.count ?? 3} 次`;
+    case 'fling': {
+      const dirs: Record<string, string> = {
+        down: '快速向下甩动',
+        up: '快速向上甩动',
+        left: '快速向左甩动',
+        right: '快速向右甩动',
+      };
+      return dirs[action.direction] || '快速甩动页面';
+    }
+    case 'edge_swipe': {
+      const edges: Record<string, string> = {
+        left: '从左边缘向内滑',
+        right: '从右边缘向内滑',
+        top: '从顶部边缘下滑',
+        bottom: '从底部边缘上滑',
+      };
+      return edges[action.edge] || '屏幕边缘手势';
+    }
+    case 'clipboard_set':
+      return '写入剪贴板文字';
+    case 'clipboard_get':
+      return '读取手机剪贴板';
+    case 'text_select': {
+      const ops: Record<string, string> = {
+        select_all: '全选文字',
+        copy: '复制文字',
+        cut: '剪切文字',
+        paste: '粘贴文字',
+        undo: '撤销输入',
+        redo: '重做输入',
+      };
+      return ops[action.op] || '文本快捷编辑';
+    }
+    case 'system_action': {
+      const sys: Record<string, string> = {
+        notifications: '下拉系统通知栏',
+        quick_settings: '展开快捷开关面板',
+        dismiss_notifications: '收起通知栏',
+        split_screen: '切换分屏模式',
+        lock_screen: '锁定屏幕',
+        take_screenshot: '触发系统截屏',
+        power_dialog: '打开电源菜单',
+        app_switch: '秒切上一个应用',
+      };
+      return sys[action.name] || '执行系统全局操作';
+    }
+    case 'set_orientation': {
+      const orients: Record<string, string> = {
+        portrait: '切换竖屏',
+        landscape: '切换横屏',
+        portrait_reverse: '切换倒置竖屏',
+        landscape_reverse: '切换反向横屏',
+        auto: '恢复自动旋转',
+      };
+      return orients[action.orientation] || '调整屏幕方向';
+    }
+    case 'action_sequence':
+      return `连续动作序列（${Array.isArray(action.steps) ? action.steps.length : 0} 步）`;
     case 'zoom_region':
       return '高清放大局部';
     case 'send_chat': {

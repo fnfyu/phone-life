@@ -1,10 +1,11 @@
 import { auditModelInput } from './model-input-audit.js';
 import { executionTrace, traceStage } from './execution-trace.js';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, existsSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { mkdirSync, existsSync, readdirSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, isAbsolute, join } from 'node:path';
 import { Store, redact } from './store.js';
 import { isQuotaExhaustedText } from './model-errors.js';
 import {
@@ -21,6 +22,53 @@ import type { Selection } from './types.js';
 export interface SubscriptionConfig {
   enabled: boolean;
   executablePath: string;
+}
+
+export function detectCodexExecutable(): string {
+  if (process.platform === 'win32') {
+    const roots = [
+      process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin') : '',
+      join(homedir(), 'AppData', 'Local', 'OpenAI', 'Codex', 'bin'),
+    ].filter(Boolean);
+    const found: { path: string; mtimeMs: number }[] = [];
+    const seen = new Set<string>();
+    const addIfExists = (candidate: string) => {
+      const key = candidate.toLowerCase();
+      if (seen.has(key) || !existsSync(candidate)) return;
+      seen.add(key);
+      try {
+        const stat = statSync(candidate);
+        if (stat.isFile()) found.push({ path: candidate, mtimeMs: stat.mtimeMs });
+      } catch {}
+    };
+    for (const root of roots) {
+      addIfExists(join(root, 'codex.exe'));
+      try {
+        for (const entry of readdirSync(root, { withFileTypes: true })) {
+          if (entry.isDirectory()) addIfExists(join(root, entry.name, 'codex.exe'));
+        }
+      } catch {}
+    }
+    if (found.length) {
+      found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      return found[0].path;
+    }
+    for (const dir of (process.env.PATH ?? '').split(delimiter).filter(Boolean)) {
+      const candidate = join(dir, 'codex.exe');
+      if (existsSync(candidate)) return candidate;
+    }
+    return '';
+  }
+  const candidates = [
+    '/opt/homebrew/bin/codex',
+    '/usr/local/bin/codex',
+    join(homedir(), '.local', 'bin', 'codex'),
+    ...(process.env.PATH ?? '')
+      .split(delimiter)
+      .filter(Boolean)
+      .map((dir) => join(dir, 'codex')),
+  ];
+  return candidates.find((p) => p && existsSync(p)) ?? '';
 }
 
 function codexErrorKind(error: any): string {
@@ -61,6 +109,91 @@ export function classifyCodexModelError(error: unknown, usage: GenerationResult)
     { ...usage, text: '' },
   );
 }
+export interface DetectedSystemProxy {
+  http?: string;
+  https?: string;
+  all?: string;
+}
+
+function normalizeProxyValue(raw: string, defaultScheme: 'http' | 'socks5' = 'http'): string {
+  const value = raw.trim();
+  if (!value) return '';
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return value;
+  return `${defaultScheme}://${value}`;
+}
+
+export function parseWindowsProxyServer(raw: string): DetectedSystemProxy {
+  const trimmed = raw.trim();
+  if (!trimmed) return {};
+  if (!trimmed.includes('=')) {
+    const url = normalizeProxyValue(trimmed, 'http');
+    return url ? { http: url, https: url } : {};
+  }
+  const result: DetectedSystemProxy = {};
+  for (const part of trimmed.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const scheme = part.slice(0, eq).trim().toLowerCase();
+    const target = part.slice(eq + 1).trim();
+    if (!target) continue;
+    if (scheme === 'http') result.http = normalizeProxyValue(target, 'http');
+    else if (scheme === 'https') result.https = normalizeProxyValue(target, 'http');
+    else if (scheme === 'socks' || scheme === 'socks5')
+      result.all = normalizeProxyValue(target, 'socks5');
+  }
+  return result;
+}
+
+function detectWindowsSystemProxy(): DetectedSystemProxy {
+  if (process.platform !== 'win32') return {};
+  try {
+    const output = execFileSync(
+      'reg.exe',
+      ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
+      { encoding: 'utf8', windowsHide: true, timeout: 1500 },
+    );
+    const enabled = /^\s*ProxyEnable\s+REG_DWORD\s+0x1\b/im.test(output);
+    if (!enabled) return {};
+    const match = output.match(/^\s*ProxyServer\s+REG_SZ\s+(.+)$/im);
+    return match ? parseWindowsProxyServer(match[1]) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function buildCodexProcessEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  systemProxy: DetectedSystemProxy = detectWindowsSystemProxy(),
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  delete env.OPENAI_API_KEY;
+  delete env.CODEX_API_KEY;
+  const hasExplicitProxy = Boolean(
+    env.HTTPS_PROXY ||
+      env.https_proxy ||
+      env.HTTP_PROXY ||
+      env.http_proxy ||
+      env.ALL_PROXY ||
+      env.all_proxy,
+  );
+  if (!hasExplicitProxy) {
+    if (systemProxy.http) env.HTTP_PROXY = systemProxy.http;
+    if (systemProxy.https) env.HTTPS_PROXY = systemProxy.https;
+    if (!systemProxy.http && !systemProxy.https && systemProxy.all) env.ALL_PROXY = systemProxy.all;
+    if (env.HTTP_PROXY || env.HTTPS_PROXY || env.ALL_PROXY) {
+      const existing = (env.NO_PROXY ?? env.no_proxy ?? '')
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean);
+      for (const host of ['localhost', '127.0.0.1', '::1']) {
+        if (!existing.includes(host)) existing.push(host);
+      }
+      env.NO_PROXY = existing.join(',');
+    }
+  }
+  return env;
+}
+
 export class SubscriptionModel {
   private child?: ChildProcessWithoutNullStreams;
   private ready?: Promise<void>;
@@ -69,24 +202,26 @@ export class SubscriptionModel {
   private events = new EventEmitter();
   private models: ModelEntry[] = [];
   private disabledMcp: Record<string, { enabled: false }> = {};
+  private lastLoginError: string | null = null;
   constructor(private readonly store: Store) {}
   config(): SubscriptionConfig {
     return this.store.get('subscriptionConfig') ?? { enabled: false, executablePath: '' };
   }
   save(value: unknown) {
     const c = value as SubscriptionConfig;
+    const path = typeof c?.executablePath === 'string' ? c.executablePath.trim() : '';
     if (
       !c ||
       typeof c.enabled !== 'boolean' ||
       typeof c.executablePath !== 'string' ||
       (c.enabled &&
-        (!isAbsolute(c.executablePath) ||
-          !existsSync(c.executablePath) ||
-          !/^codex(?:\.exe)?$/i.test(c.executablePath.split(/[\\/]/).at(-1)!)))
+        (!isAbsolute(path) ||
+          !existsSync(path) ||
+          !/^codex(?:\.exe)?$/i.test(path.split(/[\\/]/).at(-1)!)))
     )
       throw new Error('请选择官方 Codex 可执行文件的绝对路径');
     this.dispose();
-    this.store.set('subscriptionConfig', { enabled: c.enabled, executablePath: c.executablePath });
+    this.store.set('subscriptionConfig', { enabled: c.enabled, executablePath: path });
     return this.config();
   }
   private send(value: unknown) {
@@ -119,9 +254,7 @@ export class SubscriptionModel {
       if (!c.enabled) throw new Error('ChatGPT 订阅连接未启用');
       if (!existsSync(c.executablePath))
         throw new Error('Codex 程序路径已失效，请在设置中重新选择 Codex 可执行文件');
-      const env = { ...process.env };
-      delete env.OPENAI_API_KEY;
-      delete env.CODEX_API_KEY;
+      const env = buildCodexProcessEnv(process.env);
       const child = spawn(
         c.executablePath,
         [
@@ -183,7 +316,21 @@ export class SubscriptionModel {
             );
             p.reject(error);
           } else p.resolve(m.result);
-        } else this.events.emit('notification', m);
+        } else {
+          if (m?.method === 'account/login/completed') {
+            if (m.params?.success === true) this.lastLoginError = null;
+            else if (m.params?.success === false) {
+              const raw =
+                typeof m.params?.error === 'string'
+                  ? m.params.error
+                  : m.params?.error?.message
+                    ? String(m.params.error.message)
+                    : '登录回调未完成';
+              this.lastLoginError = redact(raw).slice(0, 400);
+            }
+          }
+          this.events.emit('notification', m);
+        }
       });
       await this.request('initialize', {
         clientInfo: { name: 'phone_life', title: 'Phone Life', version: '0.8.0' },
@@ -205,13 +352,20 @@ export class SubscriptionModel {
   async status() {
     await this.connect();
     const result = await this.request('account/read', { refreshToken: false });
+    const signedIn = result.account?.type === 'chatgpt';
+    if (signedIn) this.lastLoginError = null;
     return {
       config: this.config(),
-      signedIn: result.account?.type === 'chatgpt',
+      signedIn,
       plan: result.account?.planType ?? null,
+      detectedPath: detectCodexExecutable(),
+      ...(!signedIn && this.lastLoginError
+        ? { error: 'ChatGPT 登录未完成：' + this.lastLoginError }
+        : {}),
     };
   }
   async login() {
+    this.lastLoginError = null;
     await this.connect();
     const result = await this.request('account/login/start', { type: 'chatgpt' });
     return { authUrl: result.authUrl };
@@ -511,6 +665,7 @@ export class SubscriptionModel {
     this.child = undefined;
     this.ready = undefined;
     this.models = [];
+    this.lastLoginError = null;
     for (const p of this.pending.values()) p.reject(new Error('订阅连接已关闭'));
     this.pending.clear();
     this.events.emit('failure', new Error('订阅连接已关闭'));

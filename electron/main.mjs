@@ -511,6 +511,7 @@ function showOrCreateMainWindow() {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
     mainWindow.focus();
+    mainWindow.webContents.focus();
     sendWindowState();
     return;
   }
@@ -567,8 +568,20 @@ function createWindow(url, options = { showOnReady: true }) {
   mainWindow.once('ready-to-show', () => {
     if (options.showOnReady) {
       mainWindow?.show();
+      mainWindow?.focus();
+      mainWindow?.webContents.focus();
     }
     sendWindowState();
+  });
+
+  mainWindow.on('show', () => {
+    mainWindow?.webContents.focus();
+  });
+  mainWindow.on('restore', () => {
+    mainWindow?.webContents.focus();
+  });
+  mainWindow.on('focus', () => {
+    mainWindow?.webContents.focus();
   });
 
   mainWindow.on('maximize', sendWindowState);
@@ -750,6 +763,7 @@ function setupTray() {
     tray.on('click', () => {
       if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized()) {
         mainWindow.focus();
+        mainWindow.webContents.focus();
       } else {
         showOrCreateMainWindow();
       }

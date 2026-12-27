@@ -50,6 +50,7 @@ import { MemoryGraph } from './memory-graph.js';
 import type { ModelEntry } from './model.js';
 import { useNotebookWorkspace } from './notebook-workspace.js';
 import { SettingsPanel } from './settings-panel.js';
+import { ConfirmDialogHost, requestConfirm } from './confirm-dialog.js';
 import type { Rpc } from './settings-rpc.js';
 import type { Config } from './types.js';
 
@@ -332,15 +333,18 @@ export function PhoneLife({ rpc }: { rpc: Rpc }) {
       setSettingsDestination({ section: settingsSection });
     }
     if (next === tab) return;
-    if (
-      tab === 'notebook' &&
-      notebook.dirty &&
-      !window.confirm('长期记忆有未保存的编辑内容，确定离开当前页面？')
-    )
+    const apply = () => {
+      setNotice('');
+      setTab(next);
+      if (workspaceRef.current) workspaceRef.current.scrollTop = 0;
+    };
+    if (tab === 'notebook' && notebook.dirty) {
+      void requestConfirm('长期记忆有未保存的编辑内容，确定离开当前页面？').then((ok) => {
+        if (ok && mounted.current) apply();
+      });
       return;
-    setNotice('');
-    setTab(next);
-    if (workspaceRef.current) workspaceRef.current.scrollTop = 0;
+    }
+    apply();
   };
 
   const run = async (fn: () => Promise<any>) => {
@@ -1034,17 +1038,21 @@ export function PhoneLife({ rpc }: { rpc: Rpc }) {
                                 aria-label="删除这条日记"
                                 disabled={busy}
                                 onClick={() => {
-                                  if (!window.confirm('删除这条日记？删除后不可恢复。')) return;
-                                  void run(async () => {
-                                    const result = await rpc('delete-diary', { id: entry.id });
-                                    if (!result.deleted)
-                                      throw new Error('这条日记不存在或已被删除，请刷新列表。');
-                                    setCognitionErasedIds(
-                                      Array.isArray(result.deletedIds) ? result.deletedIds : [],
-                                    );
-                                    setRows(await rpc('journal', { limit: journalLimit }));
-                                    setNotice('日记已删除。');
-                                  });
+                                  void requestConfirm('删除这条日记？删除后不可恢复。').then(
+                                    (ok) => {
+                                      if (!ok) return;
+                                      void run(async () => {
+                                        const result = await rpc('delete-diary', { id: entry.id });
+                                        if (!result.deleted)
+                                          throw new Error('这条日记不存在或已被删除，请刷新列表。');
+                                        setCognitionErasedIds(
+                                          Array.isArray(result.deletedIds) ? result.deletedIds : [],
+                                        );
+                                        setRows(await rpc('journal', { limit: journalLimit }));
+                                        setNotice('日记已删除。');
+                                      });
+                                    },
+                                  );
                                 }}
                               >
                                 <Trash2 size={14} />
@@ -1429,6 +1437,7 @@ export function PhoneLife({ rpc }: { rpc: Rpc }) {
           </div>
         </div>
       )}
+      <ConfirmDialogHost />
     </main>
   );
 }

@@ -2,7 +2,7 @@
 
 > **历史归档提示**：本文记录 `0.1.9` DSH 插件阶段的体验方向调整。当前 `0.8.0` 独立应用已大幅超越该阶段：
 > - 已脱离 DSH 宿主转为独立 Electron 桌面端 + 本地 HTTP 服务。
-> - Android sidecar 现为 `0.9.0`（`versionCode 9`），无障碍服务已明确开启 `canRetrieveWindowContent="true"`、`canTakeScreenshot="true"` 与 `flagRetrieveInteractiveWindows`（不再是 0.1.9 时的 `canRetrieveWindowContent=false` 仅手势模式），并扩展了本地 Socket 观察、硬件 H.264 帧流、可选输入法、通知监听与连续内录。详情见 [android/voice-bridge/README.md](../android/voice-bridge/README.md) 与根目录 [README.md](../README.md)。
+> - Android sidecar 现为 `0.9.0`（`versionCode 9`），无障碍服务已明确开启 `canRetrieveWindowContent="true"`、`canTakeScreenshot="true"` 与 `flagRetrieveInteractiveWindows`（不再是 0.1.9 时的 `canRetrieveWindowContent=false` 仅手势模式），并扩展了本地 Socket 观察、硬件 H.264 帧流、可选输入法、通知监听与连续内录。详情见 [android/voice-bridge/README.md](../../android/voice-bridge/README.md) 与根目录 [README.md](../../README.md)。
 
 用户当时明确：这是自己用的小玩具，不是对外产品。参照 ai-companion-kit 的伙伴体验，通过真实 Android 使用 QQ，不走 QQ 网关。暂停以发布验收/审批为主要推进内容。
 

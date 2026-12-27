@@ -600,3 +600,71 @@ test('API subscription fills the Get It For Free gateway, saves API Key + URL, a
     h.unmount();
   }
 });
+
+test('disabling API subscription reflects saved status and unsaved indicator until explicitly saved', async () => {
+  const endpoint = 'http://127.0.0.1:8326/v1';
+  let savedConfig = { enabled: true, endpoint, apiKeyEnv: '', timeoutMs: 180000 };
+  const h = harness({
+    'provider-config': [],
+    'api-subscription-status': async () => ({
+      config: savedConfig,
+      hasApiKey: true,
+      keySource: 'get-it-for-free',
+      gatewayEndpoint: endpoint,
+      gatewayAvailable: true,
+      models: savedConfig.enabled
+        ? [{ provider: 'api-subscription', model: 'deepseek-chat', name: 'DeepSeek', vision: 'unsupported' }]
+        : [],
+    }),
+    'save-api-subscription-config': async (payload: any) => {
+      savedConfig = {
+        enabled: payload.enabled,
+        endpoint: payload.endpoint,
+        apiKeyEnv: payload.apiKeyEnv,
+        timeoutMs: payload.timeoutMs,
+      };
+      return savedConfig;
+    },
+  });
+  try {
+    await h.settle();
+    assert.match(h.text, /已连接 · 1 个模型/);
+    assert.doesNotMatch(h.text, /未保存 · 请点击保存/);
+
+    await h.change('启用 API 订阅', false);
+    assert.equal(h.field('启用 API 订阅').props.checked, false);
+    assert.match(h.text, /已连接 · 1 个模型/);
+    assert.match(h.text, /未保存 · 请点击保存/);
+    assert.equal(h.find('button', '保存 API 订阅').props.className, 'primary');
+
+    await h.click('保存 API 订阅');
+    await h.settle();
+    assert.equal(savedConfig.enabled, false);
+    assert.match(h.text, /未启用/);
+    assert.doesNotMatch(h.text, /未保存 · 请点击保存/);
+    assert.equal(h.find('button', '保存 API 订阅').props.className, undefined);
+  } finally {
+    h.unmount();
+  }
+});
+
+test('ChatGPT subscription surfaces detected Codex executable path and fills on enable or button click', async () => {
+  const detected = 'C:\\Users\\demo\\AppData\\Local\\OpenAI\\Codex\\bin\\latest\\codex.exe';
+  const h = harness({
+    'subscription-status': { ...status('', false), detectedPath: detected },
+  });
+  try {
+    await h.settle();
+    assert.match(h.text, /检测到本机路径：/);
+    assert.equal(h.field('Codex 程序路径').props.placeholder, detected);
+    await h.change('使用 ChatGPT 账户', true);
+    assert.equal(h.field('Codex 程序路径').props.value, detected);
+    assert.match(h.text, /未保存 · 请点击保存/);
+    await h.change('Codex 程序路径', 'C:\\old\\codex.exe');
+    await h.click('填入此路径');
+    await h.settle();
+    assert.equal(h.field('Codex 程序路径').props.value, detected);
+  } finally {
+    h.unmount();
+  }
+});

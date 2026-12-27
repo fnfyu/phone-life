@@ -1,4 +1,6 @@
-# phone-mcp 与 Android “听 / 说”能力核实
+# phone-mcp 与 Android “听 / 说”能力核实（2026-10-15 历史调研归档）
+
+> **历史调研归档提示**：本文为 2026-10-15（Round 63）早期调研快照，文中对 Controller 仅暴露 5 个方法、`android/voice-bridge` 仅支持单次 `SpeechRecognizer` 且无连续听觉的描述及对应源码行号均已过时。现行 `0.8.0` 系统（Android 桥接 `0.9.0`）已内置 Vosk 离线中文识别、连续内部音轨租约采集（`ContinuousHearingSession` / `PlaybackCaptureService`）及本机 ASR（`local_asr_worker.py`），最新说明请见 [android/voice-bridge/README.md](../../android/voice-bridge/README.md) 与 [controller/README.md](../../controller/README.md)。
 
 **核实日期：2026-10-15。** 初始结论来自官方源码与 Android 官方文档。Round 63 已据此实现前台语音桥接与 DSH 设置/安装入口，并在隔离 SDK 上成功编译 APK；未连接、操作或安装到手机，真实识别和朗读效果仍未验证。
 

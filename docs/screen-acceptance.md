@@ -45,8 +45,8 @@
 ### 环境与构建
 
 1. 主机使用 Node.js >=22.16（内置 `node:sqlite`），控制器 Python 需要 Pillow（截图裁剪/比较）及 `controller/video-requirements.txt` 中的 PyAV（硬件/H.264 视频帧解码）；缺失会在能力诊断中明确显示。
-2. OCR 使用本地 Tesseract 5，通过 [scripts/setup-ocr.ps1](scripts/setup-ocr.ps1) 准备 `chi_sim` / `eng` 语言数据，并在设置中配置 `tesseractPath` / `tessdataPath`。
-3. Android APK 使用 [scripts/build-voice-bridge.ps1](scripts/build-voice-bridge.ps1)（工作区 `.toolchain` 下 SDK 36 / Gradle 8.13 / JDK 17+），包名 `com.dsh.phonelife.voice`，当前应用版本 **`0.9.0`**、`versionCode 9`、`uiProtocolVersion 1`。安装与辅助功能授权须由主人在手机系统界面手动确认。
+2. OCR 使用本地 Tesseract 5，通过 [scripts/setup-ocr.ps1](../scripts/setup-ocr.ps1) 准备 `chi_sim` / `eng` 语言数据，并在设置中配置 `tesseractPath` / `tessdataPath`。
+3. Android APK 使用 [scripts/build-voice-bridge.ps1](../scripts/build-voice-bridge.ps1)（工作区 `.toolchain` 下 SDK 36 / Gradle 8.13 / JDK 17+），包名 `com.dsh.phonelife.voice`，当前应用版本 **`0.9.0`**、`versionCode 9`、`uiProtocolVersion 1`。安装与辅助功能授权须由主人在手机系统界面手动确认。
 4. Android 26–29 使用 ADB 截屏通道；API 30+ 且辅助功能实际连接时提供无障碍截图备用。系统 `FLAG_SECURE` 失败不换通道绕过。
 5. 0.8.0 起已为独立应用（Electron 桌面端 / 本地 HTTP 服务），不再依赖 `@deepseek-ai/dsh*`、`cordis` 或 DSH 宿主重启；修改源码后执行 `pnpm build` 并重启 Phone Life 服务生效。
 
@@ -63,4 +63,4 @@ node node_modules/tsx/dist/cli.mjs tests/device-screen-acceptance.ts
 node node_modules/tsx/dist/cli.mjs tests/device-screen-acceptance.ts --allow-diagnostic-click
 ```
 
-该入口使用独立临时 Store/Runtime，不启动调度器，也不调用模型，真实模式保持暂停。不得用 QQ/微信真实联系人发送测试替代。详细字段与桥接方法见 [屏幕协议](docs/screen-protocol.md)。完整识别不是承诺：遇到目标不可见、动画/键盘变化、遮挡、同名歧义、来源过期或模型/OCR 不可用时明确拒绝或降级，保持未知而非乱点。
+该入口使用独立临时 Store/Runtime，不启动调度器，也不调用模型，真实模式保持暂停。不得用 QQ/微信真实联系人发送测试替代。详细字段与桥接方法见 [屏幕协议](screen-protocol.md)。完整识别不是承诺：遇到目标不可见、动画/键盘变化、遮挡、同名歧义、来源过期或模型/OCR 不可用时明确拒绝或降级，保持未知而非乱点。

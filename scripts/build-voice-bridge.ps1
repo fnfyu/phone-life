@@ -30,6 +30,19 @@ if ($modelHash -ne '3af8b0e7e0f835ae9d414ce5df580237a3cfb08d586c9fbbb0f7ff29ad5b
     throw "Bundled offline Mandarin model failed its pinned SHA-256 check: $modelZip"
 }
 
+if (-not $env:JAVA_HOME -or -not (Test-Path -LiteralPath (Join-Path $env:JAVA_HOME 'bin\javac.exe'))) {
+    $jdkCandidates = @(
+        (Get-ChildItem -ErrorAction SilentlyContinue (Join-Path $repo '.toolchain') -Directory -Filter 'jdk*' | Select-Object -ExpandProperty FullName),
+        'C:\Program Files\Java\latest\jdk-21',
+        'C:\Program Files\Java\latest\jdk-17',
+        (Get-ChildItem -ErrorAction SilentlyContinue 'D:\Program Files\Java','C:\Program Files\Java','C:\Program Files\Microsoft','C:\Program Files\Eclipse Adoptium' -Directory | Where-Object { $_.Name -match 'jdk-?(17|21)' } | Sort-Object Name -Descending | Select-Object -ExpandProperty FullName)
+    ) | ForEach-Object { $_ } | Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ 'bin\javac.exe')) }
+    if ($jdkCandidates.Count -gt 0) {
+        $env:JAVA_HOME = $jdkCandidates[0]
+        $env:PATH = "$(Join-Path $env:JAVA_HOME 'bin');$env:PATH"
+    }
+}
+
 $env:ANDROID_SDK_ROOT = $sdk
 $env:ANDROID_HOME = $sdk
 $env:GRADLE_USER_HOME = Join-Path $repo '.toolchain\gradle-home'

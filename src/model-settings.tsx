@@ -21,6 +21,7 @@ import { reconcileDraft } from './settings-draft.js';
 import { ModelUsagePanel } from './model-usage-panel.js';
 
 type Connection = ProviderDraft & Partial<Pick<PublicProvider, 'hasApiKey'>>;
+type FeedbackScope = 'subscription' | 'agy' | 'api' | 'providers';
 type ConnectionTestState =
   | { state: 'testing' }
   | { state: 'ok'; text: string }
@@ -95,11 +96,17 @@ export function ModelSettings({
   const [loadError, setLoadError] = useState('');
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  const [feedbackScope, setFeedbackScope] = useState<FeedbackScope | null>(null);
   const [subscription, setSubscription] = useState<SubscriptionConfig>(emptySubscription);
   const [subscriptionSaved, setSubscriptionSaved] = useState<SubscriptionConfig | null>(null);
-  const [account, setAccount] = useState<Pick<SubscriptionStatus, 'signedIn' | 'plan'>>({
+  const [account, setAccount] = useState<{
+    signedIn: boolean;
+    plan: string | null;
+    detectedPath: string;
+  }>({
     signedIn: false,
     plan: null,
+    detectedPath: '',
   });
   const [loginUrl, setLoginUrl] = useState('');
   const [agy, setAgy] = useState<AgySubscriptionConfig>(emptyAgySubscription);
@@ -127,7 +134,13 @@ export function ModelSettings({
   const apiBaseline = useRef<ApiSubscriptionConfig>(emptyApiSubscription);
   const subscriptionDirty = JSON.stringify(subscription) !== JSON.stringify(subscriptionSaved);
   const agyDirty = JSON.stringify(agy) !== JSON.stringify(agySaved);
-  const apiDirty = JSON.stringify(apiSub) !== JSON.stringify(apiSubSaved);
+  const apiDirty =
+    JSON.stringify(apiSub) !== JSON.stringify(apiSubSaved) ||
+    Boolean(apiSubKey) ||
+    clearApiSubKey;
+  const subscriptionUnsaved = subscriptionSaved !== null && subscriptionDirty;
+  const agyUnsaved = agySaved !== null && agyDirty;
+  const apiUnsaved = apiSubSaved !== null && apiDirty;
 
   const loadProviders = async () => {
     const request = ++providerRequest.current;
@@ -159,7 +172,11 @@ export function ModelSettings({
     const status = await rpc('subscription-status');
     if (!mounted.current || request !== subscriptionRequest.current) return;
     acceptSubscription(status.config);
-    setAccount({ signedIn: status.signedIn, plan: status.plan });
+    setAccount({
+      signedIn: status.signedIn,
+      plan: status.plan,
+      detectedPath: status.detectedPath ?? '',
+    });
     if (status.error) throw new Error(status.error);
   };
 
@@ -211,8 +228,10 @@ export function ModelSettings({
         mounted.current &&
         generation === lifetime.current &&
         subscriptionRequest.current === initialRequest
-      )
+      ) {
+        setFeedbackScope('subscription');
         setError(messageOf(error));
+      }
     });
     void readAgy().catch(() => {});
     void readApi().catch(() => {});
@@ -230,10 +249,12 @@ export function ModelSettings({
   const run = async (
     action: (current: () => boolean, refreshRuntime: () => Promise<void>) => Promise<void>,
     pauses = false,
+    scope: FeedbackScope = 'providers',
   ) => {
     if (!mounted.current || pending.current) return;
     pending.current = true;
     setBusy(true);
+    setFeedbackScope(scope);
     setError('');
     setMessage('');
     const generation = lifetime.current;
@@ -318,7 +339,12 @@ export function ModelSettings({
   ) => {
     ++subscriptionRevision.current;
     setLoginUrl('');
-    setSubscription((current) => ({ ...current, [key]: value }));
+    setSubscription((current) => {
+      const next = { ...current, [key]: value };
+      if (key === 'enabled' && value === true && !next.executablePath && account.detectedPath)
+        next.executablePath = account.detectedPath;
+      return next;
+    });
   };
 
   const save = () =>
@@ -338,7 +364,7 @@ export function ModelSettings({
       );
       setMessage('模型连接已保存，自主活动已暂停。请在下方选择规划模型并保存常规配置。');
       await onSaved();
-    }, true);
+    }, true, 'providers');
 
   const updateAgy = <K extends keyof AgySubscriptionConfig>(
     key: K,
@@ -370,7 +396,7 @@ export function ModelSettings({
       const results = await Promise.allSettled([readAgy(), onSaved()]);
       const failure = results.find((result) => result.status === 'rejected');
       if (failure?.status === 'rejected') throw failure.reason;
-    }, action === 'save');
+    }, action === 'save', 'agy');
 
   const testAgy = async () => {
     if (!mounted.current || agyTestState?.state === 'testing') return;
@@ -431,7 +457,7 @@ export function ModelSettings({
       const results = await Promise.allSettled([readApi(), onSaved()]);
       const failure = results.find((result) => result.status === 'rejected');
       if (failure?.status === 'rejected') throw failure.reason;
-    }, action === 'save');
+    }, action === 'save', 'api');
 
   const subscriptionAction = (action: 'save' | 'login' | 'refresh') =>
     run(async (current, refreshRuntime) => {
@@ -449,16 +475,17 @@ export function ModelSettings({
         void refreshRuntime();
         acceptSubscription(saved, submitted);
         setLoginUrl('');
-        setAccount({ signedIn: false, plan: null });
+        setAccount((prev) => ({ ...prev, signedIn: false, plan: null }));
         setMessage('订阅连接已保存，自主活动已暂停。');
       }
       if (!current()) return;
       const results = await Promise.allSettled([readSubscription(), onSaved()]);
       const failure = results.find((result) => result.status === 'rejected');
       if (failure?.status === 'rejected') throw failure.reason;
-    }, action === 'save');
+    }, action === 'save', 'subscription');
 
-  const apiConnected = apiSub.enabled && !apiAccount.error && apiAccount.models.length > 0;
+  const apiSavedEnabled = apiSubSaved ? apiSubSaved.enabled : apiSub.enabled;
+  const apiConnected = apiSavedEnabled && !apiAccount.error && apiAccount.models.length > 0;
   const apiKeyPlaceholder =
     apiAccount.keySource === 'saved'
       ? '已保存，留空保留'
@@ -499,6 +526,11 @@ export function ModelSettings({
                 ? `${account.plan === 'plus' ? 'Plus' : (account.plan ?? 'ChatGPT')} · 已登录`
                 : '未连接 ChatGPT 账户'}
             </span>
+            {subscriptionUnsaved && (
+              <span className="status-pill dirty" role="status">
+                未保存 · 请点击保存
+              </span>
+            )}
           </div>
           <label className="check">
             <input
@@ -512,11 +544,42 @@ export function ModelSettings({
             Codex 程序路径
             <input
               value={subscription.executablePath}
+              placeholder={
+                account.detectedPath ||
+                'C:\\Users\\你的用户名\\AppData\\Local\\OpenAI\\Codex\\bin\\...\\codex.exe'
+              }
               onChange={(e) => updateSubscription('executablePath', e.target.value)}
             />
+            {account.detectedPath && subscription.executablePath.trim() !== account.detectedPath && (
+              <div className="inline-detect-hint">
+                <small>检测到本机路径：{account.detectedPath}</small>
+                <button
+                  type="button"
+                  className="text-button"
+                  disabled={busy}
+                  onClick={() => updateSubscription('executablePath', account.detectedPath)}
+                >
+                  填入此路径
+                </button>
+              </div>
+            )}
           </label>
+          {feedbackScope === 'subscription' && error && (
+            <p role="alert" className="error">
+              <XCircle size={14} /> {error}
+            </p>
+          )}
+          {feedbackScope === 'subscription' && message && (
+            <p role="status" className="feedback">
+              {message}
+            </p>
+          )}
           <div className="controls">
-            <button disabled={busy} onClick={() => subscriptionAction('save')}>
+            <button
+              className={subscriptionUnsaved ? 'primary' : undefined}
+              disabled={busy}
+              onClick={() => subscriptionAction('save')}
+            >
               <Save size={14} /> 保存订阅连接
             </button>
             <button
@@ -554,6 +617,11 @@ export function ModelSettings({
                 ? `已连接${agyAccount.version ? ` v${agyAccount.version}` : ''} · ${agyAccount.modelCount} 个可用模型`
                 : '未连接 Antigravity CLI'}
             </span>
+            {agyUnsaved && (
+              <span className="status-pill dirty" role="status">
+                未保存 · 请点击保存
+              </span>
+            )}
           </div>
           <label className="check">
             <input
@@ -572,10 +640,30 @@ export function ModelSettings({
               }
               onChange={(e) => updateAgy('executablePath', e.target.value)}
             />
-            {agyAccount.detectedPath && !agy.executablePath && (
-              <small>检测到本机路径：{agyAccount.detectedPath}</small>
+            {agyAccount.detectedPath && agy.executablePath.trim() !== agyAccount.detectedPath && (
+              <div className="inline-detect-hint">
+                <small>检测到本机路径：{agyAccount.detectedPath}</small>
+                <button
+                  type="button"
+                  className="text-button"
+                  disabled={busy}
+                  onClick={() => updateAgy('executablePath', agyAccount.detectedPath)}
+                >
+                  填入此路径
+                </button>
+              </div>
             )}
           </label>
+          {feedbackScope === 'agy' && error && (
+            <p role="alert" className="error">
+              <XCircle size={14} /> {error}
+            </p>
+          )}
+          {feedbackScope === 'agy' && message && (
+            <p role="status" className="feedback">
+              {message}
+            </p>
+          )}
           {agyTestState?.state === 'ok' && (
             <p role="status" className="test-badge ok">
               <CheckCircle2 size={14} /> {agyTestState.text}
@@ -587,7 +675,11 @@ export function ModelSettings({
             </p>
           )}
           <div className="controls">
-            <button disabled={busy} onClick={() => agyAction('save')}>
+            <button
+              className={agyUnsaved ? 'primary' : undefined}
+              disabled={busy}
+              onClick={() => agyAction('save')}
+            >
               <Save size={14} /> 保存 agy 订阅
             </button>
             <button
@@ -616,7 +708,7 @@ export function ModelSettings({
               ) : (
                 <Wifi size={13} aria-hidden="true" />
               )}
-              {!apiSub.enabled
+              {!apiSavedEnabled
                 ? '未启用'
                 : apiAccount.error
                   ? '模型目录读取失败'
@@ -624,6 +716,11 @@ export function ModelSettings({
                     ? '已连接 · ' + apiAccount.models.length + ' 个模型'
                     : '尚未读取到模型'}
             </span>
+            {apiUnsaved && (
+              <span className="status-pill dirty" role="status">
+                未保存 · 请点击保存
+              </span>
+            )}
           </div>
           <label className="check">
             <input
@@ -663,13 +760,27 @@ export function ModelSettings({
               清除本机保存的 API Key
             </label>
           )}
+          {feedbackScope === 'api' && error && (
+            <p role="alert" className="error">
+              <XCircle size={14} /> {error}
+            </p>
+          )}
+          {feedbackScope === 'api' && message && (
+            <p role="status" className="feedback">
+              {message}
+            </p>
+          )}
           {apiAccount.error && (
             <p role="alert" className="error">
               <XCircle size={14} /> {apiAccount.error}
             </p>
           )}
           <div className="controls">
-            <button disabled={busy} onClick={() => apiAction('save')}>
+            <button
+              className={apiUnsaved ? 'primary' : undefined}
+              disabled={busy}
+              onClick={() => apiAction('save')}
+            >
               <Save size={14} /> 保存 API 订阅
             </button>
             <button
@@ -692,12 +803,12 @@ export function ModelSettings({
         https://api.deepseek.com/v1；模型 ID 使用服务商提供的名称。
       </p>
 
-      {error && (
+      {(feedbackScope === null || feedbackScope === 'providers') && error && (
         <p role="alert" className="error">
           {error}
         </p>
       )}
-      {message && (
+      {(feedbackScope === null || feedbackScope === 'providers') && message && (
         <p role="status" className="feedback">
           {message}
         </p>
@@ -779,7 +890,7 @@ export function ModelSettings({
                       <input
                         type="number"
                         min={1000}
-                        max={180000}
+                        max={600000}
                         value={c.timeoutMs}
                         onChange={(e) => update(index, 'timeoutMs', Number(e.target.value))}
                       />

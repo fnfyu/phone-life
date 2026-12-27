@@ -68,6 +68,12 @@ public final class PhoneLifeAccessibilityService extends AccessibilityService {
         UiActionSession.Ticket t=ticket(durationMs+5000L);
         service.mainHandler.post(()->service.dispatchHoldOnMain(x,y,durationMs,t,onAccepted,completion));return true;
     }
+    public static final class StrokeSpec {
+        final List<Point> points;
+        final int startMs;
+        final int durationMs;
+        StrokeSpec(List<Point> points,int startMs,int durationMs){this.points=points;this.startMs=startMs;this.durationMs=durationMs;}
+    }
     public static boolean dispatchPinch(int cx,int cy,int startSpan,int endSpan,int durationMs,UiActionSession.Ticket ticket,Consumer<String> completion){
         PhoneLifeAccessibilityService service=connectedService;if(service==null)return false;
         service.mainHandler.post(()->service.dispatchPinchOnMain(cx,cy,startSpan,endSpan,durationMs,ticket,completion));return true;
@@ -75,6 +81,14 @@ public final class PhoneLifeAccessibilityService extends AccessibilityService {
     public static boolean dispatchDrag(int fromX,int fromY,int toX,int toY,int holdMs,int durationMs,UiActionSession.Ticket ticket,Consumer<String> completion){
         PhoneLifeAccessibilityService service=connectedService;if(service==null)return false;
         service.mainHandler.post(()->service.dispatchDragOnMain(fromX,fromY,toX,toY,holdMs,durationMs,ticket,completion));return true;
+    }
+    public static boolean dispatchMultiGesture(List<StrokeSpec> strokes,UiActionSession.Ticket ticket,Consumer<String> completion){
+        PhoneLifeAccessibilityService service=connectedService;if(service==null)return false;
+        service.mainHandler.post(()->service.dispatchMultiGestureOnMain(strokes,ticket,completion));return true;
+    }
+    public static boolean performGlobal(int globalAction,UiActionSession.Ticket ticket,Consumer<String> completion){
+        PhoneLifeAccessibilityService service=connectedService;if(service==null)return false;
+        service.mainHandler.post(()->service.performGlobalOnMain(globalAction,ticket,completion));return true;
     }
     public static void inputText(String text,String expectedPackage,String expectedId,Rect expectedBounds,Consumer<String> completion){inputText(text,expectedPackage,expectedId,expectedBounds,ticket(5000),completion);}
     public static void inputText(String text,String expectedPackage,String expectedId,Rect expectedBounds,UiActionSession.Ticket ticket,Consumer<String> completion){
@@ -239,5 +253,41 @@ public final class PhoneLifeAccessibilityService extends AccessibilityService {
             }
         }catch(RuntimeException failure){complete(ticket,completion,ticket.attempted()?"uncertain":"rejected");}
         finally{if(!asynchronous)mutations.release(ticket);}
+    }
+    private void dispatchMultiGestureOnMain(List<StrokeSpec> strokes,UiActionSession.Ticket ticket,Consumer<String> completion){
+        if(!acquire(ticket,completion))return;
+        boolean asynchronous=false;
+        try{
+            UiActionSession.State state=ui.state();if(!state.unlocked){complete(ticket,completion,"screen_locked");return;}
+            GestureDescription.Builder builder=new GestureDescription.Builder();
+            for(StrokeSpec spec:strokes){
+                Path path=new Path();
+                Point first=spec.points.get(0);
+                path.moveTo(first.x,first.y);
+                if(spec.points.size()==1){
+                    path.lineTo(first.x,first.y);
+                }else{
+                    for(int i=1;i<spec.points.size();i++){Point pt=spec.points.get(i);path.lineTo(pt.x,pt.y);}
+                }
+                builder.addStroke(new GestureDescription.StrokeDescription(path,spec.startMs,spec.durationMs));
+            }
+            GestureDescription gesture=builder.build();
+            if(!ticket.begin(SystemClock.elapsedRealtime())){ticket.timeout();completion.accept("uncertain");return;}
+            boolean accepted=dispatchGesture(gesture,new GestureResultCallback(){
+                @Override public void onCompleted(GestureDescription description){mutations.release(ticket);complete(ticket,completion,"completed");}
+                @Override public void onCancelled(GestureDescription description){mutations.release(ticket);complete(ticket,completion,"cancelled");}
+            },mainHandler);
+            asynchronous=accepted;if(!accepted)complete(ticket,completion,"rejected");
+        }catch(RuntimeException failure){complete(ticket,completion,ticket.attempted()?"uncertain":"rejected");}
+        finally{if(!asynchronous)mutations.release(ticket);}
+    }
+    private void performGlobalOnMain(int globalAction,UiActionSession.Ticket ticket,Consumer<String> completion){
+        if(!acquire(ticket,completion))return;
+        try{
+            if(!ticket.begin(SystemClock.elapsedRealtime())){ticket.timeout();completion.accept("uncertain");return;}
+            boolean ok=performGlobalAction(globalAction);
+            complete(ticket,completion,ok?"completed":"rejected");
+        }catch(RuntimeException failure){complete(ticket,completion,ticket.attempted()?"uncertain":"rejected");}
+        finally{mutations.release(ticket);}
     }
 }

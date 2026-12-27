@@ -113,11 +113,21 @@ export class ActionExecutor {
       const needsPostActionScreenshot =
         coordinateAction ||
         action.kind === 'swipe' ||
+        action.kind === 'fling' ||
+        action.kind === 'edge_swipe' ||
         action.kind === 'gesture' ||
+        action.kind === 'multi_gesture' ||
+        action.kind === 'two_finger_swipe' ||
+        action.kind === 'rotate_gesture' ||
         action.kind === 'pinch_zoom' ||
         action.kind === 'drag_slider' ||
+        action.kind === 'multi_tap' ||
+        action.kind === 'system_action' ||
+        action.kind === 'set_orientation' ||
+        action.kind === 'action_sequence' ||
         action.kind === 'scroll_until_text' ||
         action.kind === 'tap_and_type' ||
+        (action.kind === 'compose_text' && action.send === true) ||
         action.kind === 'send_chat' ||
         action.kind === 'voice_message';
       const capture =
@@ -178,6 +188,27 @@ export class ActionExecutor {
         memoryThread,
         { ...acknowledged, participation },
       );
+      // 连发多条短消息时，将第 2..N 条实际发出的气泡也独立记入 livedMemory，确保自己说过的话与列表预览能准确识别
+      if (
+        action.kind === 'compose_text' &&
+        Array.isArray(content?.sentMessages) &&
+        content.sentMessages.length > 1
+      ) {
+        for (let i = 1; i < content.sentMessages.length; i++) {
+          const extraMsg = content.sentMessages[i];
+          if (typeof extraMsg !== 'string' || !extraMsg.trim()) continue;
+          livedMemory.recordAction(
+            event,
+            { kind: 'compose_text', text: extraMsg, send: true },
+            before,
+            acknowledged.stage,
+            currentReason(),
+            memoryThread,
+            { ...acknowledged, participation },
+            'b' + i,
+          );
+        }
+      }
       if (
         ['text', 'compose_text', 'send_chat'].includes(action.kind) &&
         acknowledged.commandAcknowledged

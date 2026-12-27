@@ -145,7 +145,9 @@ function harness(overrides: Record<string, any> = {}) {
           ? settingsDraft
           : name === './toggle.js'
             ? toggle
-            : name === './model-settings.js'
+            : name === './confirm-dialog.js'
+              ? { ConfirmDialogHost: () => null, requestConfirm: async () => true }
+              : name === './model-settings.js'
               ? { ModelSettings: () => null }
               : require(name),
     window: { confirm: () => true, addEventListener() {}, removeEventListener() {} },
@@ -162,7 +164,9 @@ function harness(overrides: Record<string, any> = {}) {
           ? panelExports
           : name === './toggle.js'
             ? toggle
-            : name === './life-dashboard.js'
+            : name === './confirm-dialog.js'
+              ? { ConfirmDialogHost: () => null, requestConfirm: async () => true }
+              : name === './life-dashboard.js'
               ? dashboard
               : name === './client-styles.js'
                 ? clientStyles

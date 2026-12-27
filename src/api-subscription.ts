@@ -112,8 +112,8 @@ export function validateApiSubscription(input: unknown): ApiSubscriptionUpdate {
   )
     throw new Error('密钥环境变量名称无效');
   const timeoutMs = p.timeoutMs ?? 180000;
-  if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 180000)
-    throw new Error('请求超时须为1000至180000毫秒');
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 600000)
+    throw new Error('请求超时须为1000至600000毫秒');
   if (
     p.apiKey !== undefined &&
     (typeof p.apiKey !== 'string' || !p.apiKey || p.apiKey.length > 4096 || p.apiKey.trim() !== p.apiKey)

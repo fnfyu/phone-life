@@ -169,6 +169,50 @@ def native_nodes(native, observation_id, package, allow_password=False):
     return result
 
 
+def _cached_battery(controller, serial, production_adb):
+    now_mono = time.monotonic()
+    battery_cache = getattr(controller, '_battery_cache', None)
+    if battery_cache is None:
+        battery_cache = {}
+        controller._battery_cache = battery_cache
+    cached_bat = battery_cache.get(serial)
+    if production_adb and cached_bat and now_mono - cached_bat[0] < 30.0:
+        return cached_bat[1], cached_bat[2]
+    battery = controller.adb.text(serial, ['shell', 'dumpsys', 'battery'])
+    level = re.search(r'^\s*level:\s*(\d+)', battery, re.M)
+    temperature = re.search(r'^\s*temperature:\s*(-?\d+)', battery, re.M)
+    bat_level = int(level.group(1)) if level else None
+    bat_temp = int(temperature.group(1)) / 10 if temperature else None
+    if production_adb:
+        battery_cache[serial] = (now_mono, bat_level, bat_temp)
+    return bat_level, bat_temp
+
+
+def _cached_display_geometry(controller, serial, disp_raw):
+    """Return (width, height, rotation_deg) using cached natural wm size + fresh display rotation."""
+    now_mono = time.monotonic()
+    geom_cache = getattr(controller, '_geom_cache', None)
+    if geom_cache is None:
+        geom_cache = {}
+        controller._geom_cache = geom_cache
+    cached_wh = geom_cache.get(serial)
+    if cached_wh and now_mono - cached_wh[0] < 120.0:
+        base_w, base_h = cached_wh[1], cached_wh[2]
+    else:
+        wm_raw = controller.adb.text(serial, ['shell', 'wm', 'size'], timeout=2.0)
+        sizes = re.findall(r'(\d+)x(\d+)', wm_raw)
+        if not sizes:
+            return None
+        base_w, base_h = int(sizes[-1][0]), int(sizes[-1][1])
+        geom_cache[serial] = (now_mono, base_w, base_h)
+    rot_m = re.search(r'(?:mCurrentRotation|SurfaceOrientation|curRotation)\s*=\s*(?:ROTATION_)?(\d+)', disp_raw or '')
+    rot_val = int(rot_m.group(1)) if rot_m else 0
+    rotation_deg = rot_val if rot_val in (0, 90, 180, 270) else (rot_val % 4) * 90
+    if rotation_deg in (90, 270):
+        return base_h, base_w, rotation_deg
+    return base_w, base_h, rotation_deg
+
+
 def _parse_system_protection(raw, displays_raw=None, *, details=False, windows_out=None):
     if len(raw.encode()) > 512 * 1024:
         return (False, False, '') if details else (False, False)
@@ -722,21 +766,7 @@ def observe(controller, serial, include_screenshot=False, additional=None, allow
             bat_level = device_senses.get('battery')
             bat_temp = device_senses.get('temperature')
         else:
-            battery_cache = getattr(controller, '_battery_cache', None)
-            if battery_cache is None:
-                battery_cache = {}
-                controller._battery_cache = battery_cache
-            cached_bat = battery_cache.get(serial)
-            if production_adb and cached_bat and now_mono - cached_bat[0] < 30.0:
-                bat_level, bat_temp = cached_bat[1], cached_bat[2]
-            else:
-                battery = controller.adb.text(serial, ['shell', 'dumpsys', 'battery'])
-                level = re.search(r'^\s*level:\s*(\d+)', battery, re.M)
-                temperature = re.search(r'^\s*temperature:\s*(-?\d+)', battery, re.M)
-                bat_level = int(level.group(1)) if level else None
-                bat_temp = int(temperature.group(1))/10 if temperature else None
-                if production_adb:
-                    battery_cache[serial] = (now_mono, bat_level, bat_temp)
+            bat_level, bat_temp = _cached_battery(controller, serial, production_adb)
         state = dict(serial=serial, connected=True, package=initial,
                      battery=bat_level,
                      temperature=bat_temp,
@@ -744,6 +774,16 @@ def observe(controller, serial, include_screenshot=False, additional=None, allow
                      gestureControl=dict(installed=True, enabled=True))
         if device_senses:
             state['deviceSenses'] = {k: v for k, v in device_senses.items() if k not in {'battery', 'temperature'} and v is not None}
+    elif production_adb and batched_disp_raw is not None:
+        # Avoid falling back to controller.status(serial)'s 6 serial ADB calls on portal/uia frames.
+        geom = _cached_display_geometry(controller, serial, batched_disp_raw)
+        if geom is not None:
+            bat_level, bat_temp = _cached_battery(controller, serial, production_adb)
+            state = dict(serial=serial, connected=True, package=initial,
+                         battery=bat_level, temperature=bat_temp,
+                         width=geom[0], height=geom[1], rotation=geom[2])
+        else:
+            state = controller.status(serial)
     else:
         state = controller.status(serial)
     metadata_ms = (time.perf_counter()-metadata_started)*1000
@@ -917,14 +957,15 @@ def screen_ocr(controller, serial, params):
     return result
 
 
-def cached_observation(controller, serial, observation_id, screenshot_id=None):
+def cached_observation(controller, serial, observation_id, screenshot_id=None, max_age_s=None):
     if not isinstance(observation_id, str) or not 0 < len(observation_id) <= 256:
         raise ControllerError('INVALID_PARAMS', 'Invalid observationId')
     entry = controller._screen_cache.get(observation_id)
     if entry is None or entry['serial'] != serial:
         raise ControllerError('SCREEN_STALE', 'Observation is not cached for this device')
     screen = entry['state']['screen']
-    if time.monotonic() - entry['evidenceStarted'] > entry['config']['maxObservationAgeMs']/1000:
+    limit_s = float(max_age_s) if max_age_s is not None else entry['config']['maxObservationAgeMs']/1000
+    if time.monotonic() - entry['evidenceStarted'] > limit_s:
         controller._screen_cache.pop(observation_id, None)
         raise ControllerError('SCREEN_STALE', 'Observation expired; acquire a new observation')
     if screenshot_id is not None and (not isinstance(screenshot_id, str) or screen.get('image', {}).get('id') != screenshot_id):
@@ -935,7 +976,9 @@ def cached_observation(controller, serial, observation_id, screenshot_id=None):
 def crop_region(controller, serial, params):
     import io
     from PIL import Image
-    entry = cached_observation(controller, serial, params.get('observationId'), params.get('screenshotId'))
+    # Read-only crop of the exact screenshot already presented to the model; allow up to 5 min
+    # so slow thinking turns never fail zoom_region with SCREEN_STALE.
+    entry = cached_observation(controller, serial, params.get('observationId'), params.get('screenshotId'), max_age_s=300.0)
     raw_png = entry.get('fullPng') or entry.get('png')
     if not raw_png:
         raise ControllerError('SCREEN_STALE', 'Observation has no screenshot pixels')

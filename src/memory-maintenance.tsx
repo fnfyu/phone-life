@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { requestConfirm } from './confirm-dialog.js';
 type Rpc = (method: string, payload?: any) => Promise<any>;
 const types: Record<string, string> = {
   semantic: '知识与事实',
@@ -130,20 +131,24 @@ export function MemoryRecordEditor({
       onChanged?.();
     });
   const erase = () => {
-    if (!window.confirm('删除这条记忆及依赖它的认知？独立人工笔记与历史备份不会一并删除。')) return;
-    void run(async () => {
-      const result = await rpc('memory-delete', {
-        id: detail.record.id,
-        expectedRevision: detail.record.revision,
-        confirmed: true,
-      });
-      setContent('');
-      setReason('');
-      setDetail(null);
-      changed();
-      setNotice('已删除所选记忆。');
-      onChanged?.(result.deletedIds);
-    });
+    void requestConfirm('删除这条记忆及依赖它的认知？独立人工笔记与历史备份不会一并删除。').then(
+      (ok) => {
+        if (!ok) return;
+        void run(async () => {
+          const result = await rpc('memory-delete', {
+            id: detail.record.id,
+            expectedRevision: detail.record.revision,
+            confirmed: true,
+          });
+          setContent('');
+          setReason('');
+          setDetail(null);
+          changed();
+          setNotice('已删除所选记忆。');
+          onChanged?.(result.deletedIds);
+        });
+      },
+    );
   };
   return (
     <div className="memory-editor" aria-label="长期记忆修订">
@@ -472,10 +477,18 @@ export function MemoryMaintenance({
     }
   };
   const choose = (id?: string) => {
-    if (dirty && !window.confirm('当前修改还未保存，切换记忆会放弃草稿。继续？')) return;
-    setSelected(id);
-    setAdding(!id);
-    setDirty(false);
+    const apply = () => {
+      setSelected(id);
+      setAdding(!id);
+      setDirty(false);
+    };
+    if (dirty) {
+      void requestConfirm('当前修改还未保存，切换记忆会放弃草稿。继续？').then((ok) => {
+        if (ok) apply();
+      });
+      return;
+    }
+    apply();
   };
   const changed = (ids?: string[]) => {
     if (ids?.length) {
@@ -646,17 +659,28 @@ export function MemoryMaintenance({
             <form
               onSubmit={(event) => {
                 event.preventDefault();
-                if (remove && !window.confirm('允许此客户端删除指定记忆及其关联派生？')) return;
-                void run(async () => {
-                  setCreated(
-                    await rpc('memory-access-create', {
-                      name,
-                      scopes: ['read', ...(write ? ['write'] : []), ...(remove ? ['delete'] : [])],
-                      days: 7,
-                    }),
-                  );
-                  await load();
-                });
+                const submitGrant = () =>
+                  void run(async () => {
+                    setCreated(
+                      await rpc('memory-access-create', {
+                        name,
+                        scopes: [
+                          'read',
+                          ...(write ? ['write'] : []),
+                          ...(remove ? ['delete'] : []),
+                        ],
+                        days: 7,
+                      }),
+                    );
+                    await load();
+                  });
+                if (remove) {
+                  void requestConfirm('允许此客户端删除指定记忆及其关联派生？').then((ok) => {
+                    if (ok) submitGrant();
+                  });
+                  return;
+                }
+                submitGrant();
               }}
             >
               <label>

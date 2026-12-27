@@ -5,7 +5,12 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Store} from '../src/store.js';
-import {classifyCodexModelError, SubscriptionModel} from '../src/subscription-model.js';
+import {
+  buildCodexProcessEnv,
+  classifyCodexModelError,
+  parseWindowsProxyServer,
+  SubscriptionModel,
+} from '../src/subscription-model.js';
 import {SCREEN_GROUNDING_SCHEMA} from '../src/screen-target.js';
 
 test('a stalled subscription request retains its own timeout and interrupts its turn',async t=>{
@@ -96,4 +101,32 @@ test('Codex turn and RPC quota errors become QUOTA_EXCEEDED while transient serv
   const transient=classifyCodexModelError({message:'Service temporarily overloaded',codexErrorInfo:'serverOverloaded'},usage);assert.equal(transient.code,'SUBSCRIPTION_REQUEST_FAILED');
   const rpc=classifyCodexModelError(Object.assign(new Error('Codex RPC failed'),{rpcError:{code:-32000,message:'quota',data:{codexErrorInfo:'usageLimitExceeded'}}}),usage);assert.equal(rpc.code,'QUOTA_EXCEEDED');
  }finally{model.dispose();store.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('Windows system proxy is parsed and injected for Codex only when explicit proxy env vars are absent', () => {
+  assert.deepEqual(parseWindowsProxyServer('127.0.0.1:7897'), {
+    http: 'http://127.0.0.1:7897',
+    https: 'http://127.0.0.1:7897',
+  });
+  assert.deepEqual(parseWindowsProxyServer('http=127.0.0.1:8080;https=127.0.0.1:8443;socks=127.0.0.1:1080'), {
+    http: 'http://127.0.0.1:8080',
+    https: 'http://127.0.0.1:8443',
+    all: 'socks5://127.0.0.1:1080',
+  });
+  const injected = buildCodexProcessEnv(
+    { OPENAI_API_KEY: 'secret', CODEX_API_KEY: 'secret2', PATH: 'x' },
+    { http: 'http://127.0.0.1:7897', https: 'http://127.0.0.1:7897' },
+  );
+  assert.equal(injected.OPENAI_API_KEY, undefined);
+  assert.equal(injected.CODEX_API_KEY, undefined);
+  assert.equal(injected.HTTP_PROXY, 'http://127.0.0.1:7897');
+  assert.equal(injected.HTTPS_PROXY, 'http://127.0.0.1:7897');
+  assert.match(injected.NO_PROXY ?? '', /127\.0\.0\.1/);
+
+  const explicit = buildCodexProcessEnv(
+    { HTTPS_PROXY: 'http://127.0.0.1:9999' },
+    { http: 'http://127.0.0.1:7897', https: 'http://127.0.0.1:7897' },
+  );
+  assert.equal(explicit.HTTPS_PROXY, 'http://127.0.0.1:9999');
+  assert.equal(explicit.HTTP_PROXY, undefined);
 });

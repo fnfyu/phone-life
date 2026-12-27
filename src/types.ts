@@ -149,7 +149,15 @@ export type Action =
       ocrId?: string;
       coordinateSpace?: 'device-px' | 'image-px' | 'normalized-1000';
     }
-  | { kind: 'swipe'; x1: number; y1: number; x2: number; y2: number; duration: number }
+  | {
+      kind: 'swipe';
+      x1: number;
+      y1: number;
+      x2: number;
+      y2: number;
+      duration: number;
+      coordinateSpace?: 'device-px' | 'image-px' | 'normalized-1000';
+    }
   | { kind: 'text'; text: string; nodeId: string }
   | { kind: 'key'; key: FixedKey }
   | {
@@ -160,7 +168,12 @@ export type Action =
       coordinateSpace?: 'device-px' | 'image-px' | 'normalized-1000';
       duration: number;
     }
-  | { kind: 'gesture'; points: { x: number; y: number }[]; duration: number }
+  | {
+      kind: 'gesture';
+      points: { x: number; y: number }[];
+      duration: number;
+      coordinateSpace?: 'device-px' | 'image-px' | 'normalized-1000';
+    }
   | { kind: 'open_url'; url: string }
   | { kind: 'speak'; text: string }
   | { kind: 'listen'; duration: number }
@@ -201,9 +214,11 @@ export type Action =
   | {
       kind: 'compose_text';
       text: string;
+      messages?: string[];
       nodeId?: string;
       focus?: { x: number; y: number };
       coordinateSpace?: 'device-px' | 'image-px' | 'normalized-1000';
+      send?: boolean;
     }
   | {
       kind: 'send_chat';
@@ -291,7 +306,96 @@ export type Action =
       submit?: boolean;
     }
   | { kind: 'hide_keyboard' }
-  | { kind: 'relaunch'; package?: string };
+  | { kind: 'relaunch'; package?: string }
+  | {
+      kind: 'multi_gesture';
+      strokes: Array<{
+        points: { x: number; y: number }[];
+        startMs?: number;
+        duration: number;
+      }>;
+      coordinateSpace?: 'device-px' | 'image-px' | 'normalized-1000';
+    }
+  | {
+      kind: 'two_finger_swipe';
+      direction: 'up' | 'down' | 'left' | 'right';
+      distance?: 'small' | 'medium' | 'large';
+      duration?: number;
+      x?: number;
+      y?: number;
+      spread?: number;
+      x1?: number;
+      y1?: number;
+      x2?: number;
+      y2?: number;
+      coordinateSpace?: 'device-px' | 'image-px' | 'normalized-1000';
+    }
+  | {
+      kind: 'rotate_gesture';
+      angle: number;
+      x?: number;
+      y?: number;
+      radius?: number;
+      duration?: number;
+      coordinateSpace?: 'device-px' | 'image-px' | 'normalized-1000';
+    }
+  | {
+      kind: 'multi_tap';
+      nodeId?: string;
+      x?: number;
+      y?: number;
+      count?: number;
+      intervalMs?: number;
+      coordinateSpace?: 'device-px' | 'image-px' | 'normalized-1000';
+    }
+  | {
+      kind: 'fling';
+      direction: 'up' | 'down' | 'left' | 'right';
+      speed?: 'fast' | 'max';
+      area?: 'full' | 'upper' | 'lower';
+      x1?: number;
+      y1?: number;
+      x2?: number;
+      y2?: number;
+      duration?: number;
+    }
+  | {
+      kind: 'edge_swipe';
+      edge: 'left' | 'right' | 'top' | 'bottom';
+      distance?: 'short' | 'medium' | 'long';
+      duration?: number;
+      x1?: number;
+      y1?: number;
+      x2?: number;
+      y2?: number;
+    }
+  | { kind: 'clipboard_set'; text: string }
+  | { kind: 'clipboard_get' }
+  | {
+      kind: 'text_select';
+      op: 'select_all' | 'copy' | 'cut' | 'paste' | 'undo' | 'redo';
+    }
+  | {
+      kind: 'system_action';
+      name:
+        | 'notifications'
+        | 'quick_settings'
+        | 'dismiss_notifications'
+        | 'split_screen'
+        | 'lock_screen'
+        | 'take_screenshot'
+        | 'power_dialog'
+        | 'app_switch';
+    }
+  | {
+      kind: 'set_orientation';
+      orientation: 'portrait' | 'landscape' | 'portrait_reverse' | 'landscape_reverse' | 'auto';
+    }
+  | {
+      kind: 'action_sequence';
+      steps: Action[];
+      delayMs?: number;
+    };
 export type DailyJournalTarget = 'phone-notes' | 'local' | 'both' | 'off';
 export interface Config {
   serial: string;

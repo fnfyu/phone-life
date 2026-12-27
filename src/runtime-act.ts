@@ -132,10 +132,20 @@ export async function actOnDecision(deps: ActDeps, input: ActInput): Promise<Act
     return { kind: 'superseded' };
   const wantsVisual = [
     'tap',
+    'double_tap',
+    'multi_tap',
     'long_press',
     'voice_message',
     'swipe',
+    'fling',
+    'edge_swipe',
     'gesture',
+    'multi_gesture',
+    'two_finger_swipe',
+    'rotate_gesture',
+    'pinch_zoom',
+    'drag_slider',
+    'action_sequence',
     'compose_text',
     'send_chat',
   ].includes(action.kind);

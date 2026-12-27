@@ -16,7 +16,7 @@ import type { DoctorItem, SettingsResult } from './settings-rpc.js';
 import type { Store } from './store.js';
 import { computeRuntimeTelemetry } from './telemetry-metrics.js';
 import { redact } from './store.js';
-import type { SubscriptionModel } from './subscription-model.js';
+import { detectCodexExecutable, type SubscriptionModel } from './subscription-model.js';
 import type { VisionConfig, VisionModel } from './vision-model.js';
 
 const PACKAGE_ROOT = fileURLToPath(new URL('../', import.meta.url));
@@ -113,20 +113,26 @@ export function createSettingsHandlers({
     'subscription-status': async (payload, signal) => {
       let value: unknown;
       const config = subscription.config();
+      const detectedPath = detectCodexExecutable();
       if (!config.enabled)
         value = {
           config,
           signedIn: false,
           plan: null,
+          detectedPath,
         } satisfies SettingsResult<'subscription-status'>;
       else
         try {
-          value = (await subscription.status()) satisfies SettingsResult<'subscription-status'>;
+          value = {
+            ...(await subscription.status()),
+            detectedPath,
+          } satisfies SettingsResult<'subscription-status'>;
         } catch (error) {
           value = {
             config,
             signedIn: false,
             plan: null,
+            detectedPath,
             error: redact(error instanceof Error ? error.message : String(error)),
           } satisfies SettingsResult<'subscription-status'>;
         }

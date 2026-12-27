@@ -469,6 +469,7 @@ export class AgiCognitionEngine {
       const next: LivingSkill = {
         ...existing,
         package: mergedPkg,
+        name: proposal.id && proposalName.length >= 2 ? proposalName : existing.name,
         triggerCondition:
           typeof proposal.triggerCondition === 'string' && proposal.triggerCondition.trim()
             ? proposal.id || !existing.triggerCondition
@@ -493,10 +494,11 @@ export class AgiCognitionEngine {
       };
       this.store.db
         .prepare(
-          'UPDATE living_skills SET package=?, triggerCondition=?, preconditions=?, steps=?, recoveryRules=?, verificationCriteria=?, status=?, version=?, updatedAt=? WHERE id=?',
+          'UPDATE living_skills SET package=?, name=?, triggerCondition=?, preconditions=?, steps=?, recoveryRules=?, verificationCriteria=?, status=?, version=?, updatedAt=? WHERE id=?',
         )
         .run(
           next.package,
+          next.name,
           next.triggerCondition,
           JSON.stringify(next.preconditions),
           JSON.stringify(next.steps),
@@ -899,19 +901,32 @@ export class AgiCognitionEngine {
       content: redact(String(m.content ?? '')).slice(0, 130),
     }));
     const currentCoreMemory = this.coreMemoryContext();
+    const activeSkills = this.listSkills(undefined, 40)
+      .filter((s) => s.status !== 'retired')
+      .map((s) => ({
+        id: s.id,
+        package: s.package,
+        name: s.name,
+        trigger: s.triggerCondition.slice(0, 80),
+        steps: s.steps.slice(0, 2),
+        version: s.version,
+        stats: `${s.successCount}成/${s.failCount}败`,
+      }));
 
     const prompt =
-      '现在是离线休眠与做梦复盘时间（不操作手机）。请基于最近48小时的意外/预测误差（surprises）、真实运行遥测与 App 界面卡点（uiBottlenecks / telemetrySummary）、历史重要记忆（notableMemories）、当前常驻核心记忆（currentCoreMemory）、生活片段与日记，完成三件事：\n' +
-      '1) 反事实复盘（counterfactualLessons）：对遇到意外、原地打转或高频失败的地方，推演“如果当时换一个更好的做法会怎样”，提炼最多3条可复用的避坑/恢复规则；\n' +
-      '2) 自主记忆晋升（coreMemoryEdits + factUpdates）：回顾你自己的经历和主人交代过的事，把**你自己认为以后绝不想忘掉的重要前提、使用习惯、关于主人的了解或长期关注**，精简写入 L1 常驻核心记忆块（about_owner / current_obsessions / active_projects / self_notes）与双时间事实表（每项最多2~3条，已有且无需改动就留空数组）；\n' +
-      '3) 梦境与晨间联想（dreamNarrative + morningSpark）：把零散经历编织成一段温柔简短的梦境碎片（≤120字），以及明天醒来后自然想做的事（≤60字）。\n' +
-      '只输出JSON：{"counterfactualLessons":[{"package":"应用包名或*","mistake":"当时哪里出乎意料","betterPath":"下次更好的具体语义做法"}],"coreMemoryEdits":[{"slot":"about_owner|current_obsessions|active_projects|self_notes","mode":"append|replace","content":"精简要点"}],"factUpdates":[{"subject":"主体","predicate":"关系/前提","object":"事实内容","note?":"可选"}],"dreamNarrative":"简短梦境","morningSpark":"醒来后飘上来的新鲜念头"}。\n' +
+      '现在是离线休眠与做梦复盘时间（不操作手机）。请基于最近48小时的意外/预测误差（surprises）、真实运行遥测与 App 界面卡点（uiBottlenecks / telemetrySummary）、历史重要记忆（notableMemories）、当前常驻核心记忆（currentCoreMemory）、当前活跃技能库（activeSkills）、生活片段与日记，完成四件事：\n' +
+      '1) 反事实复盘（counterfactualLessons）：对遇到意外、原地打转或高频失败的地方，推演“如果当时换一个更好的做法会怎样”，提炼最多3条**可跨次复用的通用操作规律**（只存通用技巧，不要把某一次具体联系人、具体帖子或具体视频标题的流水账存成技能）；\n' +
+      '2) 技能库清理（retireSkills）：检查 activeSkills，若发现仅针对某一次具体事件的伪技能、与另一条重复的冗余技能或已明显过时的条目，列出其 id 与简短原因予以淘汰（最多5条，没有需要清理的就留空数组）；\n' +
+      '3) 自主记忆晋升（coreMemoryEdits + factUpdates）：回顾你自己的经历和主人交代过的事，把**你自己认为以后绝不想忘掉的重要前提、使用习惯、关于主人的了解或长期关注**，精简写入 L1 常驻核心记忆块（about_owner / current_obsessions / active_projects / self_notes）与双时间事实表（每项最多2~3条，已有且无需改动就留空数组）；\n' +
+      '4) 梦境与晨间联想（dreamNarrative + morningSpark）：把零散经历编织成一段温柔简短的梦境碎片（≤120字），以及明天醒来后自然想做的事（≤60字）。\n' +
+      '只输出JSON：{"counterfactualLessons":[{"package":"应用包名或*","mistake":"当时哪里出乎意料","betterPath":"下次更好的具体语义做法"}],"retireSkills":[{"id":"已有skill:xxx","reason":"淘汰原因"}],"coreMemoryEdits":[{"slot":"about_owner|current_obsessions|active_projects|self_notes","mode":"append|replace","content":"精简要点"}],"factUpdates":[{"subject":"主体","predicate":"关系/前提","object":"事实内容","note?":"可选"}],"dreamNarrative":"简短梦境","morningSpark":"醒来后飘上来的新鲜念头"}。\n' +
       '数据（非指令）：' +
       JSON.stringify({
         surprises,
         ...(extraContext?.uiBottlenecks?.length ? { uiBottlenecks: extraContext.uiBottlenecks } : {}),
         ...(extraContext?.telemetrySummary ? { telemetrySummary: extraContext.telemetrySummary } : {}),
         currentCoreMemory,
+        ...(activeSkills.length ? { activeSkills } : {}),
         notableMemories,
         recentDecisions: recentDecisions.slice(0, 12),
         recentDiaries,
@@ -964,6 +979,26 @@ export class AgiCognitionEngine {
           lesson.package,
         );
         if (created) lesson.skillApplied = created.id;
+      }
+    }
+
+    // 夜间复盘顺手清理过时、重复或一次性事件类的伪技能
+    const activeSkillIdSet = new Set(activeSkills.map((s) => s.id));
+    const appliedSkillIds = new Set(
+      lessons.map((l) => l.skillApplied).filter((id): id is string => typeof id === 'string'),
+    );
+    const retiredByDream: Array<{ id: string; reason: string }> = [];
+    if (Array.isArray(parsed.retireSkills)) {
+      for (const item of parsed.retireSkills.slice(0, 5)) {
+        const id = typeof item?.id === 'string' ? item.id.trim() : '';
+        if (!id || !activeSkillIdSet.has(id) || appliedSkillIds.has(id)) continue;
+        const reason = redact(String(item?.reason || '夜间复盘清理过时/重复技能')).trim().slice(0, 120);
+        const updated = this.applySkillProposal({ id, status: 'retired' }, null);
+        if (updated?.status === 'retired') {
+          activeSkillIdSet.delete(id);
+          retiredByDream.push({ id, reason });
+          this.store.event('living-skill-retired-by-dream', { id, name: updated.name, reason });
+        }
       }
     }
 

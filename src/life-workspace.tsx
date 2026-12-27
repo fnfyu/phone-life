@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { evidenceText, humanDateTime, humanMode, visibleRuntimeReason } from './client-format.js';
 import type { LifePlan } from './continuity.js';
 import type { Rpc } from './settings-rpc.js';
+import { requestConfirm } from './confirm-dialog.js';
 
 export function useLifeWorkspace({
   active,
@@ -255,8 +256,9 @@ export function useLifeWorkspace({
                     <button
                       disabled={busy}
                       onClick={() => {
-                        if (window.confirm(`取消计划「${plan.title}」？`))
-                          void finishPlan(plan, true);
+                        void requestConfirm(`取消计划「${plan.title}」？`).then((ok) => {
+                          if (ok) void finishPlan(plan, true);
+                        });
                       }}
                     >
                       取消计划

@@ -1,0 +1,269 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Store } from '../src/store.js';
+import { MediaJournal } from '../src/media.js';
+import { Safety } from '../src/safety.js';
+import { buildVideoGapRecap } from '../src/runtime-prompt.js';
+import { performRuntimeAction } from '../src/runtime-perform.js';
+import type { DevicePort } from '../src/runtime-ports.js';
+import type { Observation } from '../src/types.js';
+
+function makeObs(pkg = 'com.example.piliplus'): Observation {
+  const now = new Date().toISOString();
+  return {
+    serial: 'dev-1',
+    connected: true,
+    unlocked: true,
+    package: pkg,
+    activity: 'PlayerActivity',
+    width: 1080,
+    height: 2400,
+    observedAt: now,
+    capturedAt: now,
+    ui: [],
+    fingerprint: 'fp-1',
+    visualFingerprint: 'vfp-1',
+    sensitive: false,
+    battery: 85,
+    temperature: 32,
+  } as unknown as Observation;
+}
+
+test('buildVideoGapRecap summarizes heard audio and frame motion during a think gap', () => {
+  const nowMs = Date.parse('2026-12-25T14:00:30.000Z');
+  const lastEndedAt = '2026-12-25T14:00:05.000Z';
+  const obs = makeObs('com.example.piliplus');
+
+  const fakeHearing = {
+    windowSummary: (startMs: number, endMs: number, pkg?: string) => {
+      assert.equal(pkg, 'com.example.piliplus');
+      assert.equal(startMs, Date.parse(lastEndedAt));
+      assert.equal(endMs, nowMs);
+      return {
+        transcript: '沧海号全海深着陆器下潜至马里亚纳海沟一万零九百米。',
+      };
+    },
+  } as any;
+
+  const recap = buildVideoGapRecap({
+    observation: obs,
+    hasPendingMedia: false,
+    recentSessions: [
+      { package: 'com.example.piliplus', status: 'observed', endedAt: lastEndedAt },
+    ],
+    hearing: fakeHearing,
+    screenChangesSinceLastDecision: 11,
+    nowMs,
+  });
+
+  assert.ok(recap);
+  assert.equal(recap.package, 'com.example.piliplus');
+  assert.equal(recap.gapSeconds, 25);
+  assert.equal(recap.sinceAt, lastEndedAt);
+  assert.equal(recap.framesChanged, 11);
+  assert.match(recap.heardDuringGap ?? '', /沧海号全海深着陆器/);
+
+  // Suppressed when pendingMedia is already attached or gap < 10s
+  assert.equal(
+    buildVideoGapRecap({
+      observation: obs,
+      hasPendingMedia: true,
+      recentSessions: [
+        { package: 'com.example.piliplus', status: 'observed', endedAt: lastEndedAt },
+      ],
+      hearing: fakeHearing,
+      screenChangesSinceLastDecision: 11,
+      nowMs,
+    }),
+    null,
+  );
+  assert.equal(
+    buildVideoGapRecap({
+      observation: obs,
+      hasPendingMedia: false,
+      recentSessions: [
+        { package: 'com.example.piliplus', status: 'observed', endedAt: '2026-12-25T14:00:25.000Z' },
+      ],
+      hearing: fakeHearing,
+      screenChangesSinceLastDecision: 11,
+      nowMs,
+    }),
+    null,
+  );
+});
+
+test('performAction watch forwards previous same-package endedAt as sinceAt for gapless catch-up', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phone-life-gapless-'));
+  const store = new Store(dir);
+  try {
+    store.saveConfig({
+      ...store.config(),
+      serial: 'dev-1',
+      dedicatedDeviceConfirmed: true,
+      dataConsent: true,
+      allowMediaObservation: true,
+      allowInternalAudio: false,
+      allowContinuousHearing: false,
+      freeRoam: true,
+    });
+    const media = new MediaJournal(store);
+    const prevEndedAt = new Date(Date.now() - 18_000).toISOString();
+    const prevStartedAt = new Date(Date.now() - 30_000).toISOString();
+    store.set('mediaSessions', [
+      {
+        id: 'prev-session',
+        title: 'com.example.piliplus 的视频片段',
+        package: 'com.example.piliplus',
+        startedAt: prevStartedAt,
+        endedAt: prevEndedAt,
+        sampleCount: 4,
+        observedSeconds: 12,
+        samples: [],
+        audio: 'not-captured',
+        evidence: 'decoded-video-keyframes',
+        status: 'observed',
+      },
+    ]);
+
+    let receivedOptions: any = null;
+    let pendingMedia: any = null;
+    const obs = makeObs('com.example.piliplus');
+    const nowIso = new Date().toISOString();
+
+    const device: DevicePort = {
+      captureVideo: async (_dur, _sens, _sig, _allowed, opts) => {
+        receivedOptions = opts;
+        return {
+          source: 'screen-timeline-catchup',
+          package: 'com.example.piliplus',
+          startedAt: prevEndedAt,
+          endedAt: nowIso,
+          timeBasis: 'host-hardware-timeline; gapless catch-up slice',
+          decodedFrames: 6,
+          duplicateFrames: 0,
+          droppedFrames: 0,
+          encodedBytes: 120000,
+          maxDecodeGapMs: 3000,
+          catchupMs: 18000,
+          samples: [{ at: prevEndedAt, text: '', index: 0, offsetMs: 0 }],
+          frames: [{ at: `${prevEndedAt} – ${nowIso}`, screenshot: 'AA==', sampleCount: 1 }],
+        };
+      },
+      execute: async () => ({}),
+      observe: async () => obs,
+      status: async () => obs,
+      abort: () => {},
+    };
+
+    const result: any = await performRuntimeAction(
+      {
+        store,
+        device,
+        model: {
+          generate: async () => ({ text: '{}', inputTokens: 0, outputTokens: 0, usageKnown: true }),
+          resolve: () => ({}),
+          catalog: () => ({}),
+          visionReady: () => true,
+        },
+        safety: new Safety(store),
+        media,
+        assets: {} as any,
+        content: {} as any,
+        perception: {} as any,
+        mode: () => 'running',
+        isDisposed: () => false,
+        lastObservation: () => obs,
+        lastVisualTitle: () => undefined,
+        setReason: () => {},
+        getPreRoll: () => undefined,
+        setPreRoll: () => {},
+        getPendingMedia: () => pendingMedia,
+        setPendingMedia: (v) => {
+          pendingMedia = v;
+        },
+        setPendingAttachment: () => {},
+        setPendingTextTargets: () => {},
+        sanitize: (o) => o,
+        screenObservation: async () => obs,
+      },
+      { kind: 'watch', duration: 10000 },
+      new AbortController().signal,
+    );
+
+    assert.deepEqual(receivedOptions, { sinceAt: prevEndedAt });
+    assert.equal(result.observed, true);
+    assert.equal(result.captureSource, 'screen-timeline-catchup');
+    assert.equal(result.catchupMs, 18000);
+    assert.ok(pendingMedia);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('performRuntimeAction tap_and_type does not send both nodeId and focus to semanticInput', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phone-life-taptype-'));
+  const store = new Store(dir);
+  try {
+    store.saveConfig({
+      ...store.config(),
+      serial: 'dev-1',
+      dedicatedDeviceConfirmed: true,
+      dataConsent: true,
+      freeRoam: true,
+    });
+    const media = new MediaJournal(store);
+    const obs = makeObs('com.vivo.browser');
+    const calls: any[] = [];
+    const device: DevicePort = {
+      semanticInput: async (req) => {
+        calls.push(req);
+        return { dispatched: true, acknowledged: true, verified: true, sent: false };
+      },
+      execute: async () => ({ performed: true, acknowledged: true }),
+      observe: async () => obs,
+      status: async () => obs,
+      abort: () => {},
+    };
+    await performRuntimeAction(
+      {
+        store,
+        device,
+        model: {
+          generate: async () => ({ text: '{}', inputTokens: 0, outputTokens: 0, usageKnown: true }),
+          resolve: () => ({}),
+          catalog: () => ({}),
+        },
+        safety: new Safety(store),
+        media,
+        assets: {} as any,
+        content: {} as any,
+        perception: {} as any,
+        mode: () => 'running',
+        isDisposed: () => false,
+        lastObservation: () => obs,
+        lastVisualTitle: () => undefined,
+        setReason: () => {},
+        getPreRoll: () => undefined,
+        setPreRoll: () => {},
+        getPendingMedia: () => undefined,
+        setPendingMedia: () => {},
+        setPendingAttachment: () => {},
+        setPendingTextTargets: () => {},
+        sanitize: (o) => o,
+        screenObservation: async () => obs,
+      },
+      { kind: 'tap_and_type', text: '全海深', nodeId: 'ui-32', x: 489, y: 673, submit: false },
+      new AbortController().signal,
+    );
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].nodeId, 'ui-32');
+    assert.equal(calls[0].focus, undefined);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

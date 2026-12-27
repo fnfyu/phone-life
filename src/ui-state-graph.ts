@@ -187,6 +187,49 @@ export function summarizeActionForGraph(action: Action): string {
       return '收起软键盘';
     case 'relaunch':
       return `冷重启 ${cleanText(action.package || '当前应用', 36)}`;
+    case 'multi_gesture':
+      return `${action.strokes.length}指并发手势`;
+    case 'two_finger_swipe': {
+      const dirMap = { down: '双指下滑', up: '双指上滑', left: '双指左滑', right: '双指右滑' } as const;
+      return dirMap[action.direction] || '双指滑动';
+    }
+    case 'rotate_gesture':
+      return action.angle >= 0 ? `双指顺时针旋转${action.angle}°` : `双指逆时针旋转${Math.abs(action.angle)}°`;
+    case 'multi_tap':
+      return `连点${action.count ?? 3}次`;
+    case 'fling': {
+      const dirMap = { down: '快速下甩', up: '快速上甩', left: '快速左甩', right: '快速右甩' } as const;
+      return dirMap[action.direction] || '快速甩动';
+    }
+    case 'edge_swipe': {
+      const edgeMap = { left: '左缘侧滑', right: '右缘侧滑', top: '顶缘下滑', bottom: '底缘上滑' } as const;
+      return edgeMap[action.edge] || '边缘手势';
+    }
+    case 'clipboard_set':
+      return '写入剪贴板';
+    case 'clipboard_get':
+      return '读取剪贴板';
+    case 'text_select': {
+      const opMap = { select_all: '全选', copy: '复制', cut: '剪切', paste: '粘贴', undo: '撤销', redo: '重做' } as const;
+      return `文本${opMap[action.op] || action.op}`;
+    }
+    case 'system_action': {
+      const nameMap = {
+        notifications: '下拉通知栏',
+        quick_settings: '展开快捷面板',
+        dismiss_notifications: '收起通知栏',
+        split_screen: '切换分屏',
+        lock_screen: '锁定屏幕',
+        take_screenshot: '系统截屏',
+        power_dialog: '打开电源菜单',
+        app_switch: '切回上个应用',
+      } as const;
+      return nameMap[action.name] || action.name;
+    }
+    case 'set_orientation':
+      return `切换方向(${action.orientation})`;
+    case 'action_sequence':
+      return `连招(${action.steps.length}步)`;
     default:
       return cleanText(action.kind, 24);
   }

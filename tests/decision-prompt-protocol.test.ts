@@ -68,6 +68,10 @@ test('free-roam decision prompt keeps shared protocol boundaries without leaking
   assert.equal(prompt.includes('B站/PiliPlus'), false);
   assert.match(prompt, /restSeconds\?:number/);
   assert.match(prompt, /outcome:'continue'\|'completed'\|'failed'\|'abandoned'\|'rest'/);
+  assert.match(prompt, /发完消息后别停在聊天窗口里用 rest 干等回复/);
+  assert.match(prompt, /skillProposal:\{id,status:'retired'\}/);
+  assert.match(prompt, /recoveryRules\?:\[string\],addRecoveryRule\?,verificationCriteria\?,status\?:'active'\|'retired'/);
+  assert.match(prompt, /messages\?:\[2\.\.4条短句\]/);
 });
 
 test('voice and personal asset protocol rules stay gated behind their capability flags', () => {

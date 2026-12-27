@@ -201,6 +201,52 @@ export function buildMemoryContext(
   };
 }
 
+export interface VideoGapRecap {
+  package: string;
+  gapSeconds: number;
+  sinceAt: string;
+  framesChanged: number;
+  heardDuringGap?: string;
+  hint: string;
+}
+
+export function buildVideoGapRecap(args: {
+  observation: Observation;
+  hasPendingMedia: boolean;
+  recentSessions: ReadonlyArray<{ package: string; status: string; endedAt: string }>;
+  hearing?: ContinuousHearing;
+  screenChangesSinceLastDecision?: number;
+  nowMs?: number;
+}): VideoGapRecap | null {
+  const { observation, hasPendingMedia, recentSessions, hearing } = args;
+  if (hasPendingMedia || !observation.package || observation.sensitive) return null;
+  const nowMs = args.nowMs ?? Date.now();
+  const lastSamePkg = recentSessions.find(
+    (s) => s.package === observation.package && s.status === 'observed',
+  );
+  if (!lastSamePkg) return null;
+  const lastEndedMs = Date.parse(lastSamePkg.endedAt);
+  if (!Number.isFinite(lastEndedMs)) return null;
+  const gapMs = nowMs - lastEndedMs;
+  if (gapMs < 10_000 || gapMs > 120_000) return null;
+  const framesChanged = Math.max(0, Math.round(args.screenChangesSinceLastDecision ?? 0));
+  const summary = hearing?.windowSummary(lastEndedMs, nowMs, observation.package);
+  const heard =
+    summary && typeof summary.transcript === 'string' && summary.transcript.trim()
+      ? summary.transcript.replace(/\s+/g, ' ').trim().slice(0, 420)
+      : '';
+  if (!heard && framesChanged < 2) return null;
+  const gapSeconds = Math.max(1, Math.round(gapMs / 1000));
+  return {
+    package: observation.package,
+    gapSeconds,
+    sinceAt: lastSamePkg.endedAt,
+    framesChanged,
+    ...(heard ? { heardDuringGap: heard } : {}),
+    hint: '刚才思考期间视频仍在继续播放；如需补看这段漏掉的画面，直接 watch 即可从硬件时间线秒级无缝续播，不必担心漏帧。',
+  };
+}
+
 export function buildDecisionPrompt(
   deps: PromptBuildDeps,
   c: Config,
@@ -299,7 +345,7 @@ export function buildDecisionPrompt(
       };
     }),
   };
-  const COGNITIVE_HITS_CHAR_BUDGET = 12000;
+  const COGNITIVE_HITS_CHAR_BUDGET = 4000;
   let cognitiveHitsChars = 0;
   const promptCognitiveHits: Array<Record<string, unknown>> = [];
   for (const h of cognitiveHits) {
@@ -309,13 +355,27 @@ export function buildDecisionPrompt(
         : undefined;
     const sameText = p && h.text === [p.title, ...(p.steps ?? []), p.notes].join('\n');
     const { evidence, ...meta } = h.meta;
-    const receipt =
-      c.freeRoam && h.sourceType === 'moment' && h.sourceKind === 'command-record'
-        ? JSON.parse(h.text)
-        : null;
+    const isFreeCommandRecord =
+      c.freeRoam && h.sourceType === 'moment' && h.sourceKind === 'command-record';
+    let receipt: Record<string, unknown> | null = null;
+    if (isFreeCommandRecord) {
+      try {
+        const parsed = JSON.parse(h.text);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) receipt = parsed;
+      } catch {
+        // cognitive.search() may return a 720-char excerpt prefixed with '…', which is no longer valid JSON.
+      }
+    }
+    const projectedFallback =
+      isFreeCommandRecord && !receipt
+        ? h.text.replace(
+            /\b(?:ACKNOWLEDGED_OUTCOME_UNKNOWN|DISPATCH_OUTCOME_UNKNOWN)\b/g,
+            commandReceipt(h.meta).stage,
+          )
+        : h.text;
     const hitText = (
-      receipt ? JSON.stringify({ ...receipt, ...commandReceipt(receipt) }) : h.text
-    ).slice(0, 280);
+      receipt ? JSON.stringify({ ...receipt, ...commandReceipt(receipt) }) : projectedFallback
+    ).slice(0, 200);
     const hitMeta =
       c.freeRoam && h.sourceKind === 'command-record'
         ? { ...h.meta, stage: commandReceipt(h.meta).stage }
@@ -377,23 +437,32 @@ export function buildDecisionPrompt(
   const textTargets = deps.consumeTextTargets();
   const wakingMind = deps.consumeWakingMind();
   const manualWake = deps.manualWakeContext();
-  const recentDecisions = deps.store
-    .events(24)
-    .filter((e) => e.kind === 'decision')
-    .slice(-6);
+  const recentDecisions = deps.store.db
+    .prepare("SELECT data FROM events WHERE kind='decision' ORDER BY id DESC LIMIT 10")
+    .all() as Array<{ data: string }>;
   let consecutiveRests = 0;
-  for (let i = recentDecisions.length - 1; i >= 0; i--) {
-    if (recentDecisions[i].data?.outcome === 'rest') consecutiveRests++;
+  for (const row of recentDecisions) {
+    let parsed: { outcome?: string } | null = null;
+    try {
+      parsed = JSON.parse(row.data);
+    } catch {
+      break;
+    }
+    if (parsed?.outcome === 'rest') consecutiveRests++;
     else break;
   }
-  // Free-roam allows genuine silence and rest without nagging the companion to act.
   const restBreakHint =
     !c.freeRoam && consecutiveRests >= 2
       ? {
           consecutiveRests,
           note: `你已经连续休息了 ${consecutiveRests} 轮，刚睡醒且当前页面停滞不动。别再复读上一轮“眼睛酸/先飘一会儿”继续原地 rest，现在换一个真实行动（点播放、滑到下一条、按返回、换个 App 或去 QQ 找主人聊两句）。`,
         }
-      : null;
+      : c.freeRoam && consecutiveRests >= 3
+        ? {
+            consecutiveRests,
+            note: `你已经在当前画面连续休息了 ${consecutiveRests} 轮；如果还想继续多睡一会儿，可以直接把 restSeconds 设长一些（例如 300–900 秒）减少空醒；如果想换点事做，也可以现在滑一滑、切个 App 或找人聊两句。`,
+          }
+        : null;
   const attentionPending = c.allowNotificationAwareness
     ? deps.attention.pending(c.notificationPackages).slice(-10)
     : [];
@@ -419,28 +488,69 @@ export function buildDecisionPrompt(
   const rawAssetCandidates = deps.assets.phoneCandidatesContext();
   const assetScanAt = Date.parse(deps.store.get<string>('assetCandidatesAt') ?? '');
   const hasRecordedScan = Number.isFinite(assetScanAt);
-  const inAssetOrChatFlow =
-    ['com.tencent.mobileqq', 'com.tencent.mm'].includes(o.package) ||
+  const recentAssetAction = deps.store
+    .events(6)
+    .some(
+      (e) =>
+        e.kind === 'action-start' &&
+        ['asset_scan', 'asset_import', 'asset_share', 'asset_synthesize', 'asset_sing', 'voice_message'].includes(
+          String(e.data?.action?.kind ?? ''),
+        ),
+    );
+  const mediaIntentInScreen =
     /gallery|photos|album|图库|相册/i.test(o.package) ||
-    deps.store
-      .events(6)
-      .some((e) => e.kind === 'action-start' && (e.data?.action?.kind === 'asset_scan' || e.data?.action?.kind === 'asset_import'));
+    recentAssetAction ||
+    /发图|照片|截图|表情包|发语音|语音条|唱一首|发文件|传图|看看图/.test(
+      `${chat?.incoming ?? ''} ${deps.store.activeGoal()?.title ?? ''}`,
+    );
   const assetCandidates =
-    (hasRecordedScan || c.freeRoam) && rawAssetCandidates.items.length > 6 && !inAssetOrChatFlow
+    rawAssetCandidates.items.length > 0 && !mediaIntentInScreen
       ? {
           ...rawAssetCandidates,
-          items: rawAssetCandidates.items.slice(0, 6),
-          omitted: rawAssetCandidates.items.length - 6,
-          note: '非发图场景仅展示最新6条候选；需要完整列表请重新 asset_scan 或切到聊天/相册查看。',
+          items: rawAssetCandidates.items.slice(0, 3),
+          omitted: Math.max(0, rawAssetCandidates.items.length - 3),
+          note: '非发图/发素材场景仅保留3条候选；需要完整图库列表请调用 asset_scan。',
         }
-      : rawAssetCandidates;
+      : (hasRecordedScan || c.freeRoam) && rawAssetCandidates.items.length > 10
+        ? {
+            ...rawAssetCandidates,
+            items: rawAssetCandidates.items.slice(0, 10),
+            omitted: rawAssetCandidates.items.length - 10,
+            note: '仅展示最新10条候选；需要刷新请重新 asset_scan。',
+          }
+        : rawAssetCandidates;
   const lastMediaAudio = c.allowInternalAudio ? (deps.store.get('lastMediaAudio') ?? null) : null;
   const allAssets = deps.assets.context();
   const promptAssets =
-    !inAssetOrChatFlow && allAssets.length > 6
-      ? { total: allAssets.length, recent: allAssets.slice(0, 6) }
+    !mediaIntentInScreen && allAssets.length > 4
+      ? { total: allAssets.length, recent: allAssets.slice(0, 4) }
       : allAssets;
-  const recentMedia = deps.media.recentContext(deps.pendingMedia?.sessionId);
+  const rawRecentMedia = deps.media.recentContext(deps.pendingMedia?.sessionId);
+  const videoGapRecap = buildVideoGapRecap({
+    observation: o,
+    hasPendingMedia: Boolean(deps.pendingMedia),
+    recentSessions: deps.media.sessions(),
+    hearing: deps.hearing,
+    screenChangesSinceLastDecision: deps.timingContext?.screenChangesSinceLastDecision,
+  });
+  const recentMedia = c.freeRoam
+    ? rawRecentMedia.slice(0, 2).map((s) => ({
+        id: s.id,
+        title: s.title,
+        package: s.package,
+        startedAt: s.startedAt,
+        endedAt: s.endedAt,
+        status: s.status,
+        ...(s.summary ? { summary: s.summary.slice(0, 240) } : {}),
+        ...(s.samples?.length
+          ? {
+              samples: s.samples
+                .slice(-2)
+                .map((sample) => ({ at: sample.at, text: sample.text.slice(0, 120) })),
+            }
+          : {}),
+      }))
+    : rawRecentMedia;
   const rawInstalledApps =
     deps.store.get<Array<{ package: string; label?: string }>>('installedApps') ?? [];
   const compactInstalledApps = c.freeRoam
@@ -631,10 +741,14 @@ export function buildDecisionPrompt(
       ? {
           mode: deps.cognitiveContext.mode,
           hits: promptCognitiveHits,
-          interests: deps.cognition.interests(memoryContext),
-          suggestions: deps.cognition.suggestions(memoryContext),
+          interests: c.freeRoam
+            ? deps.cognition
+                .interests(memoryContext)
+                .map(({ sourceIds: _ids, ...rest }) => rest)
+            : deps.cognition.interests(memoryContext),
+          suggestions: deps.cognition.suggestions(memoryContext).slice(0, 3),
           proposalSources:
-            deps.inlineCognitionBatch?.sources.slice(0, 4).map((s) =>
+            deps.inlineCognitionBatch?.sources.slice(0, c.freeRoam ? 2 : 4).map((s) =>
               cognitiveHits.some((h) => h.id === s.id)
                 ? {
                     id: s.id,
@@ -662,7 +776,7 @@ export function buildDecisionPrompt(
                       sourceMomentId: s.id.slice(7),
                       contentReference: 'workingMemory',
                     }
-                  : { ...s, text: s.text.slice(0, 200) },
+                  : { ...s, text: s.text.slice(0, c.freeRoam ? 120 : 200) },
             ) ?? [],
           localOnly: true,
         }
@@ -776,6 +890,7 @@ export function buildDecisionPrompt(
         }
       : {}),
     ...(recentMedia.length ? { recentMedia } : {}),
+    ...(videoGapRecap ? { videoGapRecap } : {}),
     goal: deps.store.activeGoal() ?? null,
     observation: {
       serial: o.serial,

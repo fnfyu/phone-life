@@ -137,7 +137,7 @@ export class CognitiveMemory {
   private cachedVectorsKey = '';
   private cachedVectors: {
     ids: string[];
-    isActive: Uint8Array;
+    hashes: string[];
     dim: number;
     data: Float32Array;
   } | null = null;
@@ -326,51 +326,58 @@ export class CognitiveMemory {
     queryVec: readonly number[],
     activeOnly: boolean,
   ): { scores: Map<string, number>; totalRows: number } {
-    const key = `${modelKey}|${this.tableVersion('vectors')}|${this.tableVersion('nodes')}`;
+    // Key vector cache strictly on cognitive_vectors version (not cognitive_nodes) so new episodic
+    // nodes do not invalidate and re-copy 20k+ BLOB embeddings from SQLite on every turn.
+    const key = `${modelKey}|${this.tableVersion('vectors')}`;
     if (this.cachedVectorsKey !== key || !this.cachedVectors) {
       const rows = this.store.db
         .prepare(
-          "SELECT v.nodeId,v.vector,v.dimensions,n.status FROM cognitive_vectors v JOIN cognitive_nodes n ON n.id=v.nodeId WHERE v.modelKey=? AND v.hash=n.hash AND n.status IN ('active','contested')",
+          'SELECT nodeId,hash,vector,dimensions FROM cognitive_vectors WHERE modelKey=?',
         )
         .all(modelKey) as Array<{
         nodeId: string;
+        hash: string;
         vector: Uint8Array;
         dimensions: number;
-        status: string;
       }>;
       const dim = rows.length ? rows[0].dimensions : 0;
       const validRows = dim > 0 ? rows.filter((r) => r.dimensions === dim) : [];
       const ids: string[] = new Array(validRows.length);
-      const isActive = new Uint8Array(validRows.length);
+      const hashes: string[] = new Array(validRows.length);
       const data = new Float32Array(validRows.length * dim);
       const dataBytes = new Uint8Array(data.buffer);
       const rowByteLen = dim * 4;
       for (let i = 0; i < validRows.length; i++) {
         const r = validRows[i];
         ids[i] = r.nodeId;
-        isActive[i] = r.status === 'active' ? 1 : 0;
+        hashes[i] = r.hash;
         const src = r.vector;
         if (src.byteLength >= rowByteLen) {
           dataBytes.set(src.subarray(0, rowByteLen), i * rowByteLen);
         }
       }
       this.cachedVectorsKey = key;
-      this.cachedVectors = { ids, isActive, dim, data };
+      this.cachedVectors = { ids, hashes, dim, data };
     }
     const cache = this.cachedVectors;
     const scores = new Map<string, number>();
     if (!cache.ids.length || cache.dim !== queryVec.length) {
       return { scores, totalRows: 0 };
     }
-    const { ids, isActive, dim, data } = cache;
+    const { byId } = this.loadActiveNodes();
+    const { ids, hashes, dim, data } = cache;
+    const qVec = Float32Array.from(queryVec);
     let totalRows = 0;
     for (let idx = 0; idx < ids.length; idx++) {
-      if (activeOnly && !isActive[idx]) continue;
+      const id = ids[idx];
+      const nodeEntry = byId.get(id);
+      if (!nodeEntry || nodeEntry.node.hash !== hashes[idx]) continue;
+      if (activeOnly && nodeEntry.node.status !== 'active') continue;
       totalRows++;
       const base = idx * dim;
       let dot = 0;
-      for (let j = 0; j < dim; j++) dot += data[base + j] * queryVec[j];
-      if (Number.isFinite(dot)) scores.set(ids[idx], dot < 0 ? 0 : dot > 1 ? 1 : dot);
+      for (let j = 0; j < dim; j++) dot += data[base + j] * qVec[j];
+      if (Number.isFinite(dot)) scores.set(id, dot < 0 ? 0 : dot > 1 ? 1 : dot);
     }
     return { scores, totalRows };
   }

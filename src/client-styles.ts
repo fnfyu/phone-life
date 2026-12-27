@@ -987,13 +987,16 @@ export const clientCss = `
   font-size:13px;font-weight:650;background:var(--panel-solid);border:1px solid var(--line);
 }
 .pl .legend-tag{font-size:11px;color:var(--accent);padding:1px 7px;border-radius:99px;background:var(--soft)}
-.pl .provider-status-bar{margin-bottom:8px}
+.pl .provider-status-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}
 .pl .status-pill{
   display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:550;
   padding:3px 10px;border-radius:999px;border:1px solid var(--line);
 }
 .pl .status-pill.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 40%,transparent);background:color-mix(in srgb,var(--ok) 10%,transparent)}
 .pl .status-pill.idle{color:var(--muted);background:color-mix(in srgb,var(--panel-solid) 60%,transparent)}
+.pl .status-pill.dirty{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 44%,transparent);background:color-mix(in srgb,var(--warn) 12%,transparent)}
+.pl .inline-detect-hint{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:2px}
+.pl .inline-detect-hint small{margin:0;flex:1;min-width:180px}
 .pl .test-badge.ok{
   display:flex;align-items:center;gap:8px;padding:9px 12px;border-radius:11px;font-size:12.5px;
   color:var(--ok);background:color-mix(in srgb,var(--ok) 12%,transparent);
@@ -1382,6 +1385,8 @@ export const clientCss = `
   cursor:pointer;user-select:none;
 }
 .pl .close-remember input{width:15px;height:15px;min-height:15px;margin:0;accent-color:var(--accent)}
+.pl .confirm-message{color:var(--text)!important;font-size:14px!important;line-height:1.65!important;white-space:pre-wrap}
+.pl .confirm-modal-actions{display:flex;justify-content:flex-end;gap:10px;padding-top:6px;border-top:1px solid var(--line)}
 
 /* ========== COMPANION STUDIO / RHYTHM / POSTCARD / TELEMETRY ========== */
 .pl .studio-stack{display:flex;flex-direction:column;gap:18px}

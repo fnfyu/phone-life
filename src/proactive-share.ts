@@ -41,6 +41,57 @@ const DEFAULT_COOLDOWN_MS = 5 * 60_000;
 const DEDUP_WINDOW_MS = 30 * 60_000;
 const UNREAD_TTL_MS = 30 * 60_000;
 
+const CHROME_UI_TITLE_RE =
+  /^(?:\d+[:.]\d+|\d+%|\d+%[,，\s]*进度条|已加载\s*\d+%|加载\s*\d+%|进度条|播放|暂停|重新播放|重播|继续播放|跳过片头|返回|关闭|登录|注册|取消|确定|完成|更多|分享|收藏|点赞|评论|投币|转发|关注|已关注|刷新|搜索|全屏|小窗播放|倍速|清晰度|弹幕设置|静音|取消静音|缓存|投屏|加载中|正在加载|正在缓冲|正在打开|正在跳转|页面加载中|网络异常|展开更多|收起|换一换|网页防护|安全网址|安全访问|隐私保护|无痕浏览|大家都在搜|搜索历史|热门搜索|猜你想搜|搜索或输入网址|请输入搜索内容|输入网址|更多选项|新建标签页|添加书签|复制链接|打开\s*App|打开客户端|立即下载|去下载|去打开|下载\s*App)$/i;
+
+const CHROME_UI_SUBSTR_RE =
+  /第\s*\d+\s*个标签|共\s*\d+\s*个|进度条|网页防护|安全防护|搜索或输入网址/;
+
+const CHANNEL_STAT_TAIL_RE =
+  /\s+\d+(?:\.\d+)?[万亿]?粉丝(?:\s+\d+(?:\.\d+)?[万亿]?(?:视频|作品|投稿|动态))?$/;
+
+export function isChromeUiTitle(raw: string): boolean {
+  const text = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  if (text.length < 4 || text.length > 48) return true;
+  if (CHROME_UI_TITLE_RE.test(text) || CHROME_UI_SUBSTR_RE.test(text)) return true;
+  if (/^https?:\/\/\S+$/i.test(text) || /^[\d\s.,:%/+-]+$/.test(text)) return true;
+  return false;
+}
+
+export function cleanShareTitle(raw: string): string {
+  const cleaned = redact(String(raw ?? ''))
+    .replace(/\s+/g, ' ')
+    .replace(/^认证机构\s+/, '')
+    .replace(CHANNEL_STAT_TAIL_RE, '')
+    .trim();
+  if (!cleaned || isChromeUiTitle(cleaned)) return '';
+  return cleaned.slice(0, 80);
+}
+
+export function pickShareScreenTitle(
+  nodes: ReadonlyArray<{ text?: string; description?: string; visible?: boolean; password?: boolean; clickable?: boolean }>,
+  fallbackLabel: string,
+): string {
+  const candidates: Array<{ text: string; score: number }> = [];
+  for (const n of nodes) {
+    if (n.visible === false || n.password) continue;
+    const raw = (n.text || n.description || '').replace(/\s+/g, ' ').trim();
+    const text = cleanShareTitle(raw);
+    if (!text || text.length > 42) continue;
+    const hadStatTail = CHANNEL_STAT_TAIL_RE.test(raw);
+    // Prefer real page/article/video titles over short chrome buttons or uploader stat badges.
+    let score = 0;
+    if (text.length >= 8) score += 3;
+    else if (text.length >= 6) score += 1;
+    if (!n.clickable) score += 2;
+    if (hadStatTail) score -= 3;
+    candidates.push({ text, score });
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  if (candidates[0]) return candidates[0].text;
+  return redact(String(fallbackLabel ?? '')).trim().slice(0, 80) || '刚看到的画面';
+}
+
 function polishShareMessage(raw: string): string {
   return redact(String(raw ?? ''))
     .replace(/\s+/g, ' ')
@@ -97,7 +148,8 @@ export class ProactiveShareHub {
 
   propose(input: ProactiveShareProposal): ProactiveShareItem | null {
     if (input.sensitive || input.hasCredentialInput) return null;
-    const title = redact(String(input.title ?? '')).replace(/\s+/g, ' ').trim().slice(0, 80);
+    const rawTitle = redact(String(input.title ?? '')).replace(/\s+/g, ' ').trim().slice(0, 80);
+    const title = isChromeUiTitle(rawTitle) ? '' : cleanShareTitle(rawTitle) || rawTitle;
     const message = polishShareMessage(input.message);
     if (!message || message.length < 4) return null;
     const pkg = String(input.package ?? '').trim().slice(0, 160);

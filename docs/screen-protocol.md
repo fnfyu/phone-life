@@ -1,6 +1,6 @@
 # 统一屏幕协议
 
-本文件是现有 JSONL / 本地 Socket / Android Provider 的接线合同；交付与验收说明见项目根目录 [重点](../重点.md)。不另开控制循环。旧 `observe` / `tap` / `text` / `send_chat` 保留；新观察字段、传输通道与语义 `target` 均为兼容性扩展。
+本文件是现有 JSONL / 本地 Socket / Android Provider 的接线合同；交付与验收说明见 [屏幕验收与现行合同](screen-acceptance.md)。不另开控制循环。旧 `observe` / `tap` / `text` / `send_chat` 保留；新观察字段、传输通道与语义 `target` 均为兼容性扩展。
 
 ## Android 桥接传输与方法（`uiProtocolVersion = 1`，APK `0.9.0`）
 
@@ -20,6 +20,9 @@ Android 侧同时提供两条受控通道（均为 `SHELL_UID` / `INJECT_EVENTS`
 - `device_senses {}`：只读获取媒体音量、输出设备、电量、温度、屏幕方向等设备感知状态。
 - `ui_pinch {...}`：双指缩放手势。
 - `ui_drag {...}`：按住拖动/滑块手势。
+- `ui_multi_gesture {...}`：1–5 指并发自定义多点触控路径（支持独立起始偏移与持续时长）。
+- `ui_global_action {name}`：`AccessibilityService.performGlobalAction` 系统全局动作（通知栏、快捷设置、收起通知、分屏、系统截屏、锁屏、电源菜单等）。
+- `ui_clipboard_set {text}` / `ui_clipboard_get {}`：系统剪贴板受控写入与有界读取。
 
 `eventSequence` 与 `generation` 只反映当前快照窗口相关事件；窗口/前台/键盘拓扑变化和来源不明事件仍全局失效，已知其他窗口的内容变化（如状态栏时钟）不作当前树变更。`rawEventSequence` 是独立全局计数，`eventSummary` 最多 8 条固定事件类型/窗口 ID/延迟，不包含节点正文。离屏无效范围不导出引用，仍检查子节点与密码标记。
 
@@ -49,6 +52,7 @@ Android 侧同时提供两条受控通道（均为 `SHELL_UID` / `INJECT_EVENTS`
 - `cancel-target {serial,requestId}`：对应 `ui_cancel`，无手机动作。
 - `tap-preview {serial,...}`（`controller/tap_preview.py`）：在当前截图上绘制落点预览标记，供多轮视觉落点复看核对。
 - `crop-region {serial,...}`：按区域裁剪当前缓存观察图像用于局部放大（`zoom_region`）。
+- `timeline-status {serial}`：只读查询当前硬件帧时间线的画面内容变动计数、连续稳定时长与已解码帧数，供前台聊天连发合并与无缝视频回补使用。
 - `stop-frames {serial}`：停止当前设备的常驻帧流/硬件流。
 
 Python 控件树观察优先级为：**自有 Accessibility（`ui_snapshot`）→ Portal（`state_full`）→ 有超时与 15 秒失败冷却的 UIAutomator**；`dump` 返回 0 不证明生成了 XML。读不到树时保留明确安全/采集状态，合法截图仍可返回空树，不把 `unknown` 当成密码阴性。

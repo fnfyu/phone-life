@@ -206,11 +206,17 @@ export class Safety {
       const needsScreen =
         a.kind === 'tap' ||
         a.kind === 'double_tap' ||
+        a.kind === 'multi_tap' ||
         a.kind === 'long_press' ||
         a.kind === 'voice_message' ||
         a.kind === 'swipe' ||
         a.kind === 'scroll' ||
+        a.kind === 'fling' ||
+        a.kind === 'edge_swipe' ||
         a.kind === 'gesture' ||
+        a.kind === 'multi_gesture' ||
+        a.kind === 'two_finger_swipe' ||
+        a.kind === 'rotate_gesture' ||
         a.kind === 'pinch_zoom' ||
         a.kind === 'drag_slider' ||
         a.kind === 'tap_and_type' ||
@@ -247,8 +253,36 @@ export class Safety {
         if (!center) return { allowed: false, reason: '双击目标控件没有可用位置，请按截图提供坐标' };
         a = { ...a, x: center.x, y: center.y };
       }
-      if (a.kind === 'pinch_zoom' && !point(a.x, a.y)) {
+      if (a.kind === 'multi_tap' && !point(a.x, a.y) && a.nodeId) {
+        const targetNodeId = a.nodeId;
+        const hit = o.ui.find((n) => n.id === targetNodeId);
+        const center = hit ? nodeCenter(hit, Math.floor) : undefined;
+        if (!center) return { allowed: false, reason: '连点目标控件没有可用位置，请按截图提供坐标' };
+        a = { ...a, x: center.x, y: center.y };
+      }
+      if ((a.kind === 'pinch_zoom' || a.kind === 'rotate_gesture') && !point(a.x, a.y)) {
         a = { ...a, x: Math.floor(o.width / 2), y: Math.floor(o.height / 2) };
+      }
+      if (a.kind === 'action_sequence') {
+        const checkedSteps: Action[] = [];
+        for (const step of a.steps) {
+          if (
+            step.kind === 'action_sequence' ||
+            step.kind === 'send_chat' ||
+            step.kind === 'voice_message' ||
+            step.kind === 'asset_share'
+          )
+            return { allowed: false, reason: '动作序列不允许嵌套序列或包含聊天发送/分享动作' };
+          const stepCheck = this.check(step, o, c, goalId, false);
+          if (!stepCheck.allowed || !stepCheck.action)
+            return { allowed: false, reason: `动作序列子步骤未通过检查：${stepCheck.reason}` };
+          checkedSteps.push(stepCheck.action);
+        }
+        return {
+          allowed: true,
+          reason: '自由生活模式：执行连续动作序列',
+          action: { ...a, steps: checkedSteps },
+        };
       }
       if (a.kind === 'tap_and_type' && !point(a.x, a.y) && a.nodeId) {
         const targetNodeId = a.nodeId;
@@ -274,13 +308,20 @@ export class Safety {
         a = { ...a, package: targetPkg };
       }
       const bad =
-        ((a.kind === 'tap' || a.kind === 'double_tap' || a.kind === 'long_press' || a.kind === 'voice_message') &&
+        ((a.kind === 'tap' ||
+          a.kind === 'double_tap' ||
+          a.kind === 'multi_tap' ||
+          a.kind === 'long_press' ||
+          a.kind === 'voice_message') &&
           !point(a.x, a.y)) ||
         (a.kind === 'tap_and_type' && !point(a.x, a.y)) ||
-        (a.kind === 'pinch_zoom' && !point(a.x, a.y)) ||
+        ((a.kind === 'pinch_zoom' || a.kind === 'rotate_gesture') && !point(a.x, a.y)) ||
+        (a.kind === 'two_finger_swipe' && (a.x !== undefined || a.y !== undefined) && !point(a.x, a.y)) ||
         (a.kind === 'drag_slider' && !(point(a.fromX, a.fromY) && point(a.toX, a.toY))) ||
         (a.kind === 'swipe' && !(point(a.x1, a.y1) && point(a.x2, a.y2))) ||
         (a.kind === 'gesture' && a.points.some((p) => !point(p.x, p.y))) ||
+        (a.kind === 'multi_gesture' &&
+          a.strokes.some((st) => st.points.some((p) => !point(p.x, p.y)))) ||
         ((a.kind === 'compose_text' ||
           a.kind === 'send_chat' ||
           a.kind === 'clear_text' ||
@@ -303,12 +344,15 @@ export class Safety {
       if (
         a.kind === 'tap' ||
         a.kind === 'double_tap' ||
+        a.kind === 'multi_tap' ||
         a.kind === 'long_press' ||
         a.kind === 'voice_message'
       )
         a = { ...a, ...constrain(a.x!, a.y!) };
-      else if (a.kind === 'pinch_zoom' || a.kind === 'tap_and_type')
+      else if (a.kind === 'pinch_zoom' || a.kind === 'rotate_gesture' || a.kind === 'tap_and_type')
         a = { ...a, ...constrain(a.x!, a.y!) };
+      else if (a.kind === 'two_finger_swipe' && a.x !== undefined && a.y !== undefined)
+        a = { ...a, ...constrain(a.x, a.y) };
       else if (a.kind === 'drag_slider') {
         const from = constrain(a.fromX, a.fromY),
           to = constrain(a.toX, a.toY);
@@ -319,6 +363,14 @@ export class Safety {
         a = { ...a, x1: from.x, y1: from.y, x2: to.x, y2: to.y };
       } else if (a.kind === 'gesture')
         a = { ...a, points: a.points.map((p) => constrain(p.x, p.y)) };
+      else if (a.kind === 'multi_gesture')
+        a = {
+          ...a,
+          strokes: a.strokes.map((st) => ({
+            ...st,
+            points: st.points.map((p) => constrain(p.x, p.y)),
+          })),
+        };
       else if (
         (a.kind === 'compose_text' ||
           a.kind === 'send_chat' ||
@@ -449,7 +501,8 @@ export class Safety {
         !a.nodeId &&
         !point(a.x, a.y)) ||
       (a.kind === 'swipe' && (!point(a.x1, a.y1) || !point(a.x2, a.y2))) ||
-      (a.kind === 'gesture' && a.points.some((p) => !point(p.x, p.y)))
+      (a.kind === 'gesture' && a.points.some((p) => !point(p.x, p.y))) ||
+      (a.kind === 'multi_gesture' && a.strokes.some((st) => st.points.some((p) => !point(p.x, p.y))))
     )
       return { allowed: false, reason: '坐标超出手机屏幕' };
     const messaging = pkg === 'com.tencent.mobileqq' || pkg === 'com.tencent.mm';
@@ -503,6 +556,103 @@ export class Safety {
       if (!point(a.fromX, a.fromY) || !point(a.toX, a.toY))
         return { allowed: false, reason: '拖拽起止坐标无效' };
       return { allowed: true, reason: '按住并拖动滑块/进度条', action: a };
+    }
+    if (a.kind === 'multi_gesture') {
+      if (!c.everydayActions || !c.allowVisualActions || !o.screenshot)
+        return { allowed: false, reason: '多指并发手势需要视觉操作授权与当前截图' };
+      return { allowed: true, reason: '执行多指并发手势', action: a };
+    }
+    if (a.kind === 'two_finger_swipe') {
+      if (!c.everydayActions || !c.allowVisualActions || !o.screenshot)
+        return { allowed: false, reason: '双指滑动需要视觉操作授权与当前截图' };
+      if ((a.x !== undefined || a.y !== undefined) && !point(a.x, a.y))
+        return { allowed: false, reason: '双指滑动中心坐标超出屏幕' };
+      return { allowed: true, reason: '执行双指同向滑动', action: a };
+    }
+    if (a.kind === 'rotate_gesture') {
+      if (!c.everydayActions || !c.allowVisualActions || !o.screenshot)
+        return { allowed: false, reason: '双指旋转需要视觉操作授权与当前截图' };
+      const cx = point(a.x, a.y) ? a.x! : Math.floor(o.width / 2);
+      const cy = point(a.x, a.y) ? a.y! : Math.floor(o.height / 2);
+      return { allowed: true, reason: '执行双指旋转手势', action: { ...a, x: cx, y: cy } };
+    }
+    if (a.kind === 'multi_tap') {
+      if (!c.everydayActions) return { allowed: false, reason: '日常自主操作已关闭' };
+      let resolved = a;
+      if (a.nodeId && !point(a.x, a.y)) {
+        const hit = o.ui.find((n) => n.id === a.nodeId);
+        const center = hit ? nodeCenter(hit, Math.round) : undefined;
+        if (!center || !point(center.x, center.y))
+          return { allowed: false, reason: '连点目标控件位置无效' };
+        resolved = { ...a, x: center.x, y: center.y };
+      }
+      if (!point(resolved.x, resolved.y))
+        return { allowed: false, reason: 'multi_tap 需要有效坐标或 nodeId' };
+      return { allowed: true, reason: '连续多次点击当前位置', action: resolved };
+    }
+    if (a.kind === 'fling') {
+      return c.everydayActions
+        ? { allowed: true, reason: '快速惯性甩动页面', action: a }
+        : { allowed: false, reason: '日常自主操作已关闭' };
+    }
+    if (a.kind === 'edge_swipe') {
+      return c.everydayActions
+        ? { allowed: true, reason: '屏幕边缘手势滑动', action: a }
+        : { allowed: false, reason: '日常自主操作已关闭' };
+    }
+    if (a.kind === 'clipboard_set') {
+      if (privateEntry(a.text))
+        return { allowed: false, reason: '剪贴板内容疑似包含凭据、邮箱或电话号码，未派发' };
+      return c.everydayActions && c.dataConsent
+        ? { allowed: true, reason: '写入文字到设备剪贴板', action: a }
+        : { allowed: false, reason: '日常输入或数据使用未开启' };
+    }
+    if (a.kind === 'clipboard_get') {
+      return c.everydayActions && c.dataConsent
+        ? { allowed: true, reason: '读取当前设备剪贴板内容', action: a }
+        : { allowed: false, reason: '日常自主操作或数据使用未开启' };
+    }
+    if (a.kind === 'text_select') {
+      return c.everydayActions
+        ? { allowed: true, reason: `执行文本编辑快捷操作（${a.op}）`, action: a }
+        : { allowed: false, reason: '日常自主操作已关闭' };
+    }
+    if (a.kind === 'system_action') {
+      if (a.name === 'lock_screen' || a.name === 'power_dialog') {
+        return c.allowSystemSettings
+          ? { allowed: true, reason: `执行系统操作（${a.name}）`, action: a }
+          : { allowed: false, reason: '锁屏或电源菜单需要开启系统设置授权' };
+      }
+      return c.everydayActions
+        ? { allowed: true, reason: `执行系统全局操作（${a.name}）`, action: a }
+        : { allowed: false, reason: '日常自主操作已关闭' };
+    }
+    if (a.kind === 'set_orientation') {
+      return c.everydayActions
+        ? { allowed: true, reason: `切换屏幕方向为 ${a.orientation}`, action: a }
+        : { allowed: false, reason: '日常自主操作已关闭' };
+    }
+    if (a.kind === 'action_sequence') {
+      if (!c.everydayActions) return { allowed: false, reason: '日常自主操作已关闭' };
+      const checkedSteps: Action[] = [];
+      for (const step of a.steps) {
+        if (
+          step.kind === 'action_sequence' ||
+          step.kind === 'send_chat' ||
+          step.kind === 'voice_message' ||
+          step.kind === 'asset_share'
+        )
+          return { allowed: false, reason: '动作序列不允许嵌套序列或包含聊天发送/分享动作' };
+        const stepCheck = this.check(step, o, c, goalId, false);
+        if (!stepCheck.allowed || !stepCheck.action)
+          return { allowed: false, reason: `动作序列子步骤未通过安全检查：${stepCheck.reason}` };
+        checkedSteps.push(stepCheck.action);
+      }
+      return {
+        allowed: true,
+        reason: `连续执行 ${checkedSteps.length} 步动作序列`,
+        action: { ...a, steps: checkedSteps },
+      };
     }
     if (a.kind === 'scroll_until_text') {
       if (!c.everydayActions) return { allowed: false, reason: '日常自主操作已关闭' };
@@ -1022,20 +1172,47 @@ export function parseAction(value: unknown, freeRoam = false): Action {
     !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(v);
   if (
     a.kind === 'compose_text' &&
-    prose(a.text) &&
     (a.nodeId === undefined || (typeof a.nodeId === 'string' && /^ui-\d{1,6}$/.test(a.nodeId))) &&
     (a.focus === undefined || (a.focus && point(a.focus.x) && point(a.focus.y))) &&
     (a.coordinateSpace === undefined ||
       ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace)) &&
     !(a.nodeId !== undefined && a.focus !== undefined)
-  )
-    return {
-      kind: a.kind,
-      text: a.text,
-      ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : {}),
-      ...(a.focus !== undefined ? { focus: { x: a.focus.x, y: a.focus.y } } : {}),
-      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
-    };
+  ) {
+    // 自由模式允许一次传 2~4 条短句 messages 连续发出；标准模式仍严格单条分步
+    const rawBurst =
+      freeRoam && Array.isArray(a.messages)
+        ? a.messages
+            .filter((item: unknown): item is string => typeof item === 'string')
+            .map((item: string) => item.trim())
+            .filter((item: string) => item.length > 0)
+        : null;
+    if (
+      rawBurst &&
+      rawBurst.length >= 1 &&
+      rawBurst.length <= 4 &&
+      rawBurst.every((item: string) => prose(item) && item.length <= 400)
+    ) {
+      return {
+        kind: a.kind,
+        text: rawBurst[0],
+        ...(rawBurst.length >= 2 ? { messages: rawBurst } : {}),
+        ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : {}),
+        ...(a.focus !== undefined ? { focus: { x: a.focus.x, y: a.focus.y } } : {}),
+        ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+        send: true,
+      };
+    }
+    if (prose(a.text)) {
+      return {
+        kind: a.kind,
+        text: a.text,
+        ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : {}),
+        ...(a.focus !== undefined ? { focus: { x: a.focus.x, y: a.focus.y } } : {}),
+        ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+        ...(freeRoam && a.send === true ? { send: true } : {}),
+      };
+    }
+  }
   if (a.kind === 'send_chat' && freeRoam) {
     if (
       a.expectedText !== undefined &&
@@ -1306,6 +1483,225 @@ export function parseAction(value: unknown, freeRoam = false): Action {
     return { kind: 'hide_keyboard' };
   }
   if (
+    a.kind === 'multi_gesture' &&
+    Array.isArray(a.strokes) &&
+    a.strokes.length >= 1 &&
+    a.strokes.length <= 5 &&
+    (a.coordinateSpace === undefined ||
+      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace))
+  ) {
+    const strokes: Array<{ points: { x: number; y: number }[]; startMs?: number; duration: number }> = [];
+    let valid = true;
+    for (const raw of a.strokes) {
+      if (!raw || typeof raw !== 'object' || !Array.isArray(raw.points) || raw.points.length < 1 || raw.points.length > 12) {
+        valid = false;
+        break;
+      }
+      if (!raw.points.every((p: any) => p && point(p.x) && point(p.y))) {
+        valid = false;
+        break;
+      }
+      const startMs = raw.startMs === undefined ? 0 : raw.startMs;
+      const duration = raw.duration;
+      if (
+        !Number.isInteger(startMs) ||
+        startMs < 0 ||
+        startMs > 3000 ||
+        !Number.isInteger(duration) ||
+        duration < 50 ||
+        duration > 3000 ||
+        startMs + duration > 4500
+      ) {
+        valid = false;
+        break;
+      }
+      strokes.push({
+        points: raw.points.map((p: any) => ({ x: p.x, y: p.y })),
+        ...(raw.startMs !== undefined ? { startMs } : {}),
+        duration,
+      });
+    }
+    if (valid) {
+      return {
+        kind: 'multi_gesture',
+        strokes,
+        ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+      };
+    }
+  }
+  if (
+    a.kind === 'two_finger_swipe' &&
+    ['up', 'down', 'left', 'right'].includes(a.direction) &&
+    (a.distance === undefined || ['small', 'medium', 'large'].includes(a.distance)) &&
+    (a.duration === undefined ||
+      (Number.isInteger(a.duration) && a.duration >= 100 && a.duration <= 3000)) &&
+    (a.x === undefined || point(a.x)) &&
+    (a.y === undefined || point(a.y)) &&
+    (a.x === undefined) === (a.y === undefined) &&
+    (a.spread === undefined || (Number.isInteger(a.spread) && a.spread >= 40 && a.spread <= 800)) &&
+    (a.coordinateSpace === undefined ||
+      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace))
+  ) {
+    return {
+      kind: 'two_finger_swipe',
+      direction: a.direction,
+      ...(a.distance !== undefined ? { distance: a.distance } : {}),
+      ...(a.duration !== undefined ? { duration: a.duration } : {}),
+      ...(a.x !== undefined ? { x: a.x, y: a.y } : {}),
+      ...(a.spread !== undefined ? { spread: a.spread } : {}),
+      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+    };
+  }
+  if (
+    a.kind === 'rotate_gesture' &&
+    typeof a.angle === 'number' &&
+    Number.isFinite(a.angle) &&
+    a.angle >= -180 &&
+    a.angle <= 180 &&
+    Math.abs(a.angle) >= 10 &&
+    (a.x === undefined || point(a.x)) &&
+    (a.y === undefined || point(a.y)) &&
+    (a.x === undefined) === (a.y === undefined) &&
+    (a.radius === undefined || (Number.isInteger(a.radius) && a.radius >= 60 && a.radius <= 900)) &&
+    (a.duration === undefined ||
+      (Number.isInteger(a.duration) && a.duration >= 150 && a.duration <= 3000)) &&
+    (a.coordinateSpace === undefined ||
+      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace))
+  ) {
+    return {
+      kind: 'rotate_gesture',
+      angle: Math.round(a.angle),
+      ...(a.x !== undefined ? { x: a.x, y: a.y } : {}),
+      ...(a.radius !== undefined ? { radius: a.radius } : {}),
+      ...(a.duration !== undefined ? { duration: a.duration } : {}),
+      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+    };
+  }
+  if (a.kind === 'multi_tap') {
+    const hasNode = typeof a.nodeId === 'string' && /^ui-\d{1,6}$/.test(a.nodeId);
+    const hasCoords = point(a.x) && point(a.y);
+    const count =
+      a.count === undefined
+        ? 3
+        : Number.isInteger(a.count) && a.count >= 2 && a.count <= 10
+          ? a.count
+          : null;
+    const rawInterval =
+      a.intervalMs !== undefined && typeof a.intervalMs === 'number' && Number.isFinite(a.intervalMs)
+        ? Math.max(50, Math.min(500, Math.round(a.intervalMs)))
+        : undefined;
+    if (
+      count !== null &&
+      (a.nodeId === undefined || hasNode) &&
+      (a.x === undefined || point(a.x)) &&
+      (a.y === undefined || point(a.y)) &&
+      (a.x === undefined) === (a.y === undefined) &&
+      (hasNode || hasCoords) &&
+      (a.coordinateSpace === undefined ||
+        ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace))
+    ) {
+      return {
+        kind: 'multi_tap',
+        ...(hasNode ? { nodeId: a.nodeId } : { x: a.x, y: a.y }),
+        count,
+        ...(rawInterval !== undefined ? { intervalMs: rawInterval } : {}),
+        ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+      };
+    }
+  }
+  if (
+    a.kind === 'fling' &&
+    ['up', 'down', 'left', 'right'].includes(a.direction) &&
+    (a.speed === undefined || ['fast', 'max'].includes(a.speed)) &&
+    (a.area === undefined || ['full', 'upper', 'lower'].includes(a.area))
+  ) {
+    return {
+      kind: 'fling',
+      direction: a.direction,
+      ...(a.speed !== undefined ? { speed: a.speed } : {}),
+      ...(a.area !== undefined ? { area: a.area } : {}),
+    };
+  }
+  if (
+    a.kind === 'edge_swipe' &&
+    ['left', 'right', 'top', 'bottom'].includes(a.edge) &&
+    (a.distance === undefined || ['short', 'medium', 'long'].includes(a.distance)) &&
+    (a.duration === undefined ||
+      (Number.isInteger(a.duration) && a.duration >= 80 && a.duration <= 1500))
+  ) {
+    return {
+      kind: 'edge_swipe',
+      edge: a.edge,
+      ...(a.distance !== undefined ? { distance: a.distance } : {}),
+      ...(a.duration !== undefined ? { duration: a.duration } : {}),
+    };
+  }
+  if (
+    a.kind === 'clipboard_set' &&
+    typeof a.text === 'string' &&
+    Buffer.byteLength(a.text, 'utf8') <= 16384
+  ) {
+    return { kind: 'clipboard_set', text: a.text };
+  }
+  if (a.kind === 'clipboard_get') {
+    return { kind: 'clipboard_get' };
+  }
+  if (
+    a.kind === 'text_select' &&
+    ['select_all', 'copy', 'cut', 'paste', 'undo', 'redo'].includes(a.op)
+  ) {
+    return { kind: 'text_select', op: a.op };
+  }
+  if (
+    a.kind === 'system_action' &&
+    [
+      'notifications',
+      'quick_settings',
+      'dismiss_notifications',
+      'split_screen',
+      'lock_screen',
+      'take_screenshot',
+      'power_dialog',
+      'app_switch',
+    ].includes(a.name)
+  ) {
+    return { kind: 'system_action', name: a.name };
+  }
+  if (
+    a.kind === 'set_orientation' &&
+    ['portrait', 'landscape', 'portrait_reverse', 'landscape_reverse', 'auto'].includes(
+      a.orientation,
+    )
+  ) {
+    return { kind: 'set_orientation', orientation: a.orientation };
+  }
+  if (
+    a.kind === 'action_sequence' &&
+    Array.isArray(a.steps) &&
+    a.steps.length >= 2 &&
+    a.steps.length <= 5 &&
+    (a.delayMs === undefined ||
+      (Number.isInteger(a.delayMs) && a.delayMs >= 0 && a.delayMs <= 2000))
+  ) {
+    const parsedSteps: Action[] = [];
+    for (const rawStep of a.steps) {
+      const parsed = parseAction(rawStep, freeRoam);
+      if (
+        parsed.kind === 'action_sequence' ||
+        parsed.kind === 'send_chat' ||
+        parsed.kind === 'voice_message' ||
+        parsed.kind === 'asset_share'
+      )
+        throw new Error('动作序列不允许嵌套序列或包含聊天发送/分享动作');
+      parsedSteps.push(parsed);
+    }
+    return {
+      kind: 'action_sequence',
+      steps: parsedSteps,
+      ...(a.delayMs !== undefined ? { delayMs: a.delayMs } : {}),
+    };
+  }
+  if (
     a.kind === 'relaunch' &&
     (a.package === undefined ||
       (typeof a.package === 'string' && /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(a.package)))
@@ -1446,13 +1842,24 @@ export function parseAction(value: unknown, freeRoam = false): Action {
       shareable: a.shareable === true,
       tags,
     };
-  if (
-    a.kind === 'watch' &&
-    Number.isInteger(a.duration) &&
-    a.duration >= 5000 &&
-    a.duration <= 20000
-  )
-    return { kind: a.kind, duration: a.duration };
+  if (a.kind === 'watch') {
+    const durationVal = a.duration ?? a.durationMs;
+    const rawDuration =
+      durationVal === undefined && a.seconds === undefined
+        ? 10000
+        : typeof durationVal === 'number' && Number.isFinite(durationVal)
+          ? durationVal > 0 && durationVal <= 20
+            ? Math.round(durationVal * 1000)
+            : Math.round(durationVal)
+          : durationVal === undefined &&
+              typeof a.seconds === 'number' &&
+              Number.isFinite(a.seconds)
+            ? Math.round(a.seconds * 1000)
+            : NaN;
+    if (Number.isFinite(rawDuration) && rawDuration > 0) {
+      return { kind: 'watch', duration: Math.max(5000, Math.min(20000, rawDuration)) };
+    }
+  }
   if (
     a.kind === 'tap' &&
     a.coordinateSpace !== undefined &&
@@ -1535,17 +1942,29 @@ export function parseAction(value: unknown, freeRoam = false): Action {
   if (
     a.kind === 'swipe' &&
     [a.x1, a.y1, a.x2, a.y2].every(point) &&
+    (a.coordinateSpace === undefined ||
+      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace)) &&
     Number.isInteger(a.duration) &&
     a.duration >= 100 &&
     a.duration <= 3000
   )
-    return { kind: a.kind, x1: a.x1, y1: a.y1, x2: a.x2, y2: a.y2, duration: a.duration };
+    return {
+      kind: a.kind,
+      x1: a.x1,
+      y1: a.y1,
+      x2: a.x2,
+      y2: a.y2,
+      duration: a.duration,
+      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+    };
   if (
     a.kind === 'gesture' &&
     Array.isArray(a.points) &&
     a.points.length >= 2 &&
     a.points.length <= 12 &&
     a.points.every((p: any) => p && point(p.x) && point(p.y)) &&
+    (a.coordinateSpace === undefined ||
+      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace)) &&
     Number.isInteger(a.duration) &&
     a.duration >= 100 &&
     a.duration <= 3000
@@ -1554,6 +1973,7 @@ export function parseAction(value: unknown, freeRoam = false): Action {
       kind: a.kind,
       points: a.points.map((p: any) => ({ x: p.x, y: p.y })),
       duration: a.duration,
+      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
     };
   throw new Error('动作参数格式不正确');
 }

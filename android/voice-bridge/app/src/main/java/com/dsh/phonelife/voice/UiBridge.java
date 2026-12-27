@@ -1,25 +1,34 @@
 package com.dsh.phonelife.voice;
 
+import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageInfo;
 import android.content.res.Configuration;
+import android.graphics.Point;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Base64;
 import android.view.Surface;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityManager;
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -28,12 +37,13 @@ import java.util.concurrent.atomic.AtomicReference;
 final class UiBridge {
     static boolean handles(String method){return "ui_capabilities".equals(method)||"ui_snapshot".equals(method)||"ui_click".equals(method)
         ||"ui_cancel".equals(method)||"ui_screenshot".equals(method)||"ui_screenshot_read".equals(method)||"ui_socket_info".equals(method)
-        ||"device_senses".equals(method)||"ui_pinch".equals(method)||"ui_drag".equals(method);}
+        ||"device_senses".equals(method)||"ui_pinch".equals(method)||"ui_drag".equals(method)
+        ||"ui_multi_gesture".equals(method)||"ui_global_action".equals(method)||"ui_clipboard_set".equals(method)||"ui_clipboard_get".equals(method);}
     static JSONObject status(String status){try{return new JSONObject().put("status",status).put("uiProtocolVersion",1);}catch(JSONException impossible){throw new AssertionError(impossible);}}
     static Bundle envelope(JSONObject data){Bundle out=new Bundle();out.putString("result_b64",Base64.encodeToString(data.toString().getBytes(StandardCharsets.UTF_8),Base64.URL_SAFE|Base64.NO_WRAP));return out;}
     static Bundle call(Context context,String method,String arg){
         try{
-            if(arg!=null && arg.length()>16384)return envelope(failure(method,"","invalid-request"));
+            if(arg!=null && arg.length()>32768)return envelope(failure(method,"","invalid-request"));
             JSONObject req=new JSONObject(new String(Base64.decode(arg==null?"e30=":arg,Base64.URL_SAFE|Base64.NO_WRAP),StandardCharsets.UTF_8));
             return envelope(callJson(context,method,req));
         }catch(Exception invalid){
@@ -48,8 +58,51 @@ final class UiBridge {
             if("device_senses".equals(method))return deviceSenses(context);
             if("ui_socket_info".equals(method))return UiLocalSocketServer.ensureStarted(context);
             if("ui_screenshot_read".equals(method))return UiScreenshot.read(req);
+            if("ui_clipboard_set".equals(method))return clipboardSet(context,req);
+            if("ui_clipboard_get".equals(method))return clipboardGet(context);
             PhoneLifeAccessibilityService service=PhoneLifeAccessibilityService.connected();
             if(service==null)return failure(method,requestId,"accessibility-disconnected");
+            if("ui_multi_gesture".equals(method)){
+                JSONArray rawStrokes=req.getJSONArray("strokes");
+                if(rawStrokes.length()<1||rawStrokes.length()>5)return status("invalid-request");
+                List<PhoneLifeAccessibilityService.StrokeSpec> strokes=new ArrayList<>(rawStrokes.length());
+                int maxEnd=0;
+                for(int i=0;i<rawStrokes.length();i++){
+                    JSONObject stObj=rawStrokes.getJSONObject(i);
+                    JSONArray rawPoints=stObj.getJSONArray("points");
+                    if(rawPoints.length()<1||rawPoints.length()>12)return status("invalid-request");
+                    List<Point> pts=new ArrayList<>(rawPoints.length());
+                    for(int j=0;j<rawPoints.length();j++){
+                        JSONObject ptObj=rawPoints.getJSONObject(j);
+                        int px=integer(ptObj,"x"),py=integer(ptObj,"y");
+                        if(px<0||py<0||px>20000||py>20000)return status("invalid-request");
+                        pts.add(new Point(px,py));
+                    }
+                    int startMs=stObj.has("startMs")?integer(stObj,"startMs"):0;
+                    int duration=integer(stObj,"duration");
+                    if(startMs<0||startMs>3000||duration<50||duration>3000||startMs+duration>4500)return status("invalid-request");
+                    if(startMs+duration>maxEnd)maxEnd=startMs+duration;
+                    strokes.add(new PhoneLifeAccessibilityService.StrokeSpec(pts,startMs,duration));
+                }
+                UiActionSession.Ticket ticket=new UiActionSession.Ticket(SystemClock.elapsedRealtime()+maxEnd+5000L);
+                CountDownLatch finished=new CountDownLatch(1);AtomicReference<String> st=new AtomicReference<>("uncertain");
+                boolean queued=PhoneLifeAccessibilityService.dispatchMultiGesture(strokes,ticket,value->{st.set(value);finished.countDown();});
+                if(!queued)return status("accessibility-disconnected");
+                if(!finished.await(maxEnd+5000L,TimeUnit.MILLISECONDS)){ticket.timeout();return status("uncertain");}
+                return status(st.get());
+            }
+            if("ui_global_action".equals(method)){
+                String act=string(req,"action");
+                int code=resolveGlobalActionCode(act);
+                if(code==-1)return status("invalid-request");
+                if(code==-2)return status("unsupported-api");
+                UiActionSession.Ticket ticket=new UiActionSession.Ticket(SystemClock.elapsedRealtime()+5000L);
+                CountDownLatch finished=new CountDownLatch(1);AtomicReference<String> st=new AtomicReference<>("uncertain");
+                boolean queued=PhoneLifeAccessibilityService.performGlobal(code,ticket,value->{st.set(value);finished.countDown();});
+                if(!queued)return status("accessibility-disconnected");
+                if(!finished.await(5000L,TimeUnit.MILLISECONDS)){ticket.timeout();return status("uncertain");}
+                return status(st.get());
+            }
             if("ui_pinch".equals(method)){
                 int cx=integer(req,"cx"),cy=integer(req,"cy"),startSpan=integer(req,"startSpan"),endSpan=integer(req,"endSpan"),duration=integer(req,"duration");
                 if(cx<0||cy<0||cx>20000||cy>20000||startSpan<20||startSpan>20000||endSpan<20||endSpan>20000||duration<100||duration>3000)return status("invalid-request");
@@ -113,6 +166,61 @@ final class UiBridge {
             }
             return failure(method,requestId,"invalid-request");
         }
+    }
+    private static int resolveGlobalActionCode(String name){
+        if("notifications".equals(name))return AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS;
+        if("quick_settings".equals(name))return AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS;
+        if("split_screen".equals(name))return AccessibilityService.GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN;
+        if("power_dialog".equals(name))return AccessibilityService.GLOBAL_ACTION_POWER_DIALOG;
+        if("recents".equals(name))return AccessibilityService.GLOBAL_ACTION_RECENTS;
+        if("home".equals(name))return AccessibilityService.GLOBAL_ACTION_HOME;
+        if("back".equals(name))return AccessibilityService.GLOBAL_ACTION_BACK;
+        if("lock_screen".equals(name))return Build.VERSION.SDK_INT>=28?AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN:-2;
+        if("take_screenshot".equals(name))return Build.VERSION.SDK_INT>=28?AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT:-2;
+        if("dismiss_notifications".equals(name))return Build.VERSION.SDK_INT>=31?AccessibilityService.GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE:-2;
+        return -1;
+    }
+    private static JSONObject clipboardSet(Context context,JSONObject req)throws Exception {
+        if(!req.has("text")||!(req.get("text") instanceof String))return status("invalid-request");
+        String text=req.getString("text");
+        if(text.getBytes(StandardCharsets.UTF_8).length>16384)return status("invalid-request");
+        CountDownLatch latch=new CountDownLatch(1);
+        AtomicReference<String> st=new AtomicReference<>("failed");
+        new Handler(Looper.getMainLooper()).post(()->{
+            try{
+                ClipboardManager cm=context.getSystemService(ClipboardManager.class);
+                if(cm==null){st.set("unavailable");return;}
+                cm.setPrimaryClip(ClipData.newPlainText("phone-life",text));
+                st.set("completed");
+            }catch(RuntimeException e){st.set("failed");}
+            finally{latch.countDown();}
+        });
+        if(!latch.await(3000L,TimeUnit.MILLISECONDS))return status("timeout");
+        return status(st.get());
+    }
+    private static JSONObject clipboardGet(Context context)throws Exception {
+        CountDownLatch latch=new CountDownLatch(1);
+        AtomicReference<String> st=new AtomicReference<>("failed");
+        AtomicReference<String> textRef=new AtomicReference<>("");
+        AtomicReference<Boolean> hasClipRef=new AtomicReference<>(false);
+        new Handler(Looper.getMainLooper()).post(()->{
+            try{
+                ClipboardManager cm=context.getSystemService(ClipboardManager.class);
+                if(cm==null){st.set("unavailable");return;}
+                ClipData clip=cm.getPrimaryClip();
+                if(clip!=null && clip.getItemCount()>0){
+                    CharSequence cs=clip.getItemAt(0).coerceToText(context);
+                    String val=cs==null?"":cs.toString();
+                    if(val.length()>8192)val=val.substring(0,8192);
+                    textRef.set(val);
+                    hasClipRef.set(!val.isEmpty());
+                }
+                st.set("completed");
+            }catch(RuntimeException e){st.set("failed");}
+            finally{latch.countDown();}
+        });
+        if(!latch.await(3000L,TimeUnit.MILLISECONDS))return status("timeout");
+        return status(st.get()).put("text",textRef.get()).put("hasClip",hasClipRef.get());
     }
     private static JSONObject failure(String method,String id,String reason){
         if(!"ui_click".equals(method) && !"ui_cancel".equals(method))return status(reason);

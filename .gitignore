@@ -48,6 +48,7 @@ voice-worker/installed-models.json
 integrations/wechat/*.tgz
 
 # 私人角色卡与个人音频素材
+docs/private/
 person.md
 person.*.md
 assets/*.mp3

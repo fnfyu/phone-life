@@ -4,7 +4,7 @@
 > - 已脱离 DeepSeek Harness（DSH）宿主，演进为独立 Electron 桌面端 + 本地 HTTP 服务（不再依赖 DSH 原生插件界面）。
 > - 连续内部音轨听觉（`PlaybackCaptureService` + `ContinuousHearingSession` + 本机 `sensevoice-small`/`faster-whisper-small` ASR）与连续 H.264/硬件帧时间线视频切片解码（`ScreenStreamDaemon` + `video_capture.py`）均已实现。
 > - `runtime.snapshot.version` 已改为从根目录 `package.json` 动态读取（当前 `0.8.0`），不再硬编码为 `0.2.0`。
-> - 现行能力、界面与架构以根目录 [README.md](../README.md) 与 [重点.md](../重点.md) 为准。
+> - 现行能力、界面与架构以根目录 [README.md](../../README.md) 与 [screen-acceptance.md](../screen-acceptance.md) 为准。
 
 本文件记录早期用户确认的长期方向和核心约束；本文不是功能实机验收完成的证明。
 
@@ -33,4 +33,4 @@
 
 ## 历史验收边界（0.3.0 阶段记录，已由 0.8.0 演进覆盖）
 
-0.3.0 阶段曾记录：安全无密码唤醒、Markdown 生成/索引/冲突保护与召回、跨天计划、限时多帧媒体片段观察正在集成，内部视频音轨与连续视频切片尚未实现，且 `runtime.snapshot.version` 曾硬编码为 `0.2.0`。上述阻塞项均已在后续版本至 `0.8.0`（Android 桥接 `0.9.0`）中解决或替代；实现本身仍不等于真机端到端验收，实机验收基线请查阅 [重点.md](../重点.md)。
+0.3.0 阶段曾记录：安全无密码唤醒、Markdown 生成/索引/冲突保护与召回、跨天计划、限时多帧媒体片段观察正在集成，内部视频音轨与连续视频切片尚未实现，且 `runtime.snapshot.version` 曾硬编码为 `0.2.0`。上述阻塞项均已在后续版本至 `0.8.0`（Android 桥接 `0.9.0`）中解决或替代；实现本身仍不等于真机端到端验收，实机验收基线请查阅 [screen-acceptance.md](../screen-acceptance.md)。

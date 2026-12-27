@@ -25,6 +25,7 @@ import type { Config, Selection } from './types.js';
 import { ModelSettings } from './model-settings.js';
 import { Toggle } from './toggle.js';
 import { reconcileDraft } from './settings-draft.js';
+import { requestConfirm } from './confirm-dialog.js';
 
 const deviceIdentity = (config: Pick<Config, 'serial' | 'adbPath' | 'pythonPath'>) =>
   JSON.stringify([config.serial, config.adbPath, config.pythonPath]);
@@ -311,8 +312,13 @@ export function SettingsPanel({
   };
 
   const confirmCapability = (key: keyof typeof capabilityPrompts, enabled: boolean) => {
-    if (enabled && !window.confirm(capabilityPrompts[key])) return;
-    update(key, enabled);
+    if (!enabled) {
+      update(key, enabled);
+      return;
+    }
+    void requestConfirm(capabilityPrompts[key]).then((ok) => {
+      if (ok && mounted.current) update(key, enabled);
+    });
   };
 
   const setBudget = (key: keyof ConfigDraft['budget'], value: number | null) =>
@@ -704,7 +710,7 @@ export function SettingsPanel({
                 disabled={busy}
                 onClick={() =>
                   run(async () => {
-                    if (!window.confirm('安装连续手势与辅助输入组件到当前手机？')) return;
+                    if (!(await requestConfirm('安装连续手势与辅助输入组件到当前手机？'))) return;
                     await persistConfig();
                     await deviceOperation(() => rpc('install-phone-bridge'));
                     if (mounted.current) {
@@ -719,7 +725,7 @@ export function SettingsPanel({
                 disabled={busy || !config.allowVoice}
                 onClick={() =>
                   run(async () => {
-                    if (!window.confirm('安装本地语音桥接组件到当前手机？')) return;
+                    if (!(await requestConfirm('安装本地语音桥接组件到当前手机？'))) return;
                     await persistConfig();
                     await deviceOperation(() => rpc('install-voice-bridge'));
                     if (mounted.current) setNotice('内置语音桥接已安装。');
@@ -1028,14 +1034,15 @@ export function SettingsPanel({
                 risk: true,
                 checked: !!config.freeRoam,
                 onChange: (v) => {
-                  if (
-                    v &&
-                    !window.confirm(
-                      '开启自由生活模式将放开应用层限制，她可自主在应用内操作。确认开启？',
-                    )
-                  )
+                  if (!v) {
+                    update('freeRoam', v);
                     return;
-                  update('freeRoam', v);
+                  }
+                  void requestConfirm(
+                    '开启自由生活模式将放开应用层限制，她可自主在应用内操作。确认开启？',
+                  ).then((ok) => {
+                    if (ok && mounted.current) update('freeRoam', v);
+                  });
                 },
               })}
             </div>
@@ -1136,14 +1143,19 @@ export function SettingsPanel({
                 help: '静默时段内不自主发送聊天消息。',
                 checked: socialQuietHours.enabled,
                 onChange: (v) => {
-                  if (
-                    v &&
-                    !window.confirm(
-                      `启用 ${socialQuietHours.start}–${socialQuietHours.end} 社交静默时段？`,
-                    )
-                  )
+                  if (!v) {
+                    update('socialQuietHours', { ...socialQuietHours, enabled: v });
                     return;
-                  update('socialQuietHours', { ...socialQuietHours, enabled: v });
+                  }
+                  void requestConfirm(
+                    `启用 ${socialQuietHours.start}–${socialQuietHours.end} 社交静默时段？`,
+                  ).then((ok) => {
+                    if (ok && mounted.current)
+                      setConfig((current) => ({
+                        ...current,
+                        socialQuietHours: { ...current.socialQuietHours, enabled: v },
+                      }));
+                  });
                 },
               })}
             </div>

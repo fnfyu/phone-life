@@ -161,40 +161,111 @@ class Keyframes:
         return pages
 
 
+def _parse_iso_epoch(value) -> float | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def _build_timeline_result(package, sliced, frame_cap, *, source, time_basis, started_mono=None, started_wall=None, ended_wall=None, catchup_ms=None):
+    selected = Keyframes(frame_cap)
+    anchor_mono = started_mono if started_mono is not None else sliced[0][1]
+    for png, mono, iso, _sha in sliced:
+        with Image.open(io.BytesIO(png)) as img:
+            selected.add(img.convert('RGB'), max(0.0, (mono - anchor_mono) * 1000.0), iso)
+    if not selected.samples:
+        return None
+    result = {
+        'source': source,
+        'package': package,
+        'startedAt': (
+            dt.datetime.fromtimestamp(started_wall, dt.timezone.utc).isoformat()
+            if started_wall is not None
+            else sliced[0][2]
+        ),
+        'endedAt': (
+            dt.datetime.fromtimestamp(ended_wall, dt.timezone.utc).isoformat()
+            if ended_wall is not None
+            else sliced[-1][2]
+        ),
+        'timeBasis': time_basis,
+        'decodedFrames': len(sliced),
+        'duplicateFrames': selected.duplicates,
+        'droppedFrames': selected.dropped,
+        'encodedBytes': sum(len(s[0]) for s in sliced),
+        'maxDecodeGapMs': round(selected.max_gap, 3),
+        'frames': selected.storyboards(compress_level=1),
+        'samples': [{k: v for k, v in s.items() if k not in {'img', 'bytes'}} | {'text': ''} for s in selected.samples],
+    }
+    if catchup_ms is not None:
+        result['catchupMs'] = round(max(0.0, float(catchup_ms)))
+    return result
+
+
 def _capture_from_timeline(controller, serial, stream, package, params, duration, maximum):
     from android_controller import ControllerError
     lookback_ms = params.get('lookbackMs')
     frame_cap = min(maximum, 12)
     now_mono = time.monotonic()
     wall = time.time()
-    if isinstance(lookback_ms, int) and 500 <= lookback_ms <= 30000:
+    max_window_ms = int(getattr(stream, 'timeline_seconds', 90.0) * 1000)
+    if isinstance(lookback_ms, int) and 500 <= lookback_ms <= max(30000, max_window_ms):
         since_mono = now_mono - (lookback_ms / 1000.0)
         sliced = stream.slice(since_mono, now_mono, max_frames=frame_cap)
         if sliced:
-            selected = Keyframes(frame_cap)
-            first_mono = sliced[0][1]
-            for png, mono, iso, _sha in sliced:
-                with Image.open(io.BytesIO(png)) as img:
-                    selected.add(img.convert('RGB'), (mono - first_mono) * 1000.0, iso)
-            if selected.samples:
-                return {
-                    'source': 'screen-timeline-slice',
-                    'package': package,
-                    'startedAt': sliced[0][2],
-                    'endedAt': sliced[-1][2],
-                    'timeBasis': 'host-timeline-ring-buffer; deduplicated frames',
-                    'decodedFrames': len(sliced),
-                    'duplicateFrames': selected.duplicates,
-                    'droppedFrames': selected.dropped,
-                    'encodedBytes': sum(len(s[0]) for s in sliced),
-                    'maxDecodeGapMs': round(selected.max_gap, 3),
-                    'frames': selected.storyboards(compress_level=1),
-                    'samples': [{k: v for k, v in s.items() if k not in {'img', 'bytes'}} | {'text': ''} for s in selected.samples],
-                }
+            res = _build_timeline_result(
+                package,
+                sliced,
+                frame_cap,
+                source='screen-timeline-slice',
+                time_basis='host-timeline-ring-buffer; deduplicated frames',
+            )
+            if res is not None:
+                return res
+
+    # Gapless catch-up: when continuing a watch session in the same app, slice frames
+    # that accumulated in RAM while the model was thinking instead of skipping them.
+    since_wall = _parse_iso_epoch(params.get('sinceAt'))
+    catchup_since_mono = None
+    catchup_gap_ms = 0.0
+    if since_wall is not None and hasattr(stream, 'wall_to_mono'):
+        candidate_mono = stream.wall_to_mono(since_wall)
+        gap_s = now_mono - candidate_mono
+        if 1.2 <= gap_s <= float(getattr(stream, 'timeline_seconds', 90.0)):
+            catchup_since_mono = candidate_mono
+            catchup_gap_ms = gap_s * 1000.0
+            catchup_frames = stream.slice(catchup_since_mono, now_mono, max_frames=frame_cap)
+            if catchup_gap_ms >= min(duration, 8000) and len(catchup_frames) >= 2:
+                print(
+                    json.dumps({'event': 'video-ready', 'serial': serial, 'traceId': params.get('traceId'), 'basis': 'timeline-catchup'}),
+                    flush=True,
+                )
+                res = _build_timeline_result(
+                    package,
+                    catchup_frames,
+                    frame_cap,
+                    source='screen-timeline-catchup',
+                    time_basis='host-hardware-timeline; gapless catch-up slice covering model think gap',
+                    catchup_ms=catchup_gap_ms,
+                )
+                if res is not None:
+                    return res
+
     # Live continuous-timeline forward window without tearing down the hardware stream.
     started_mono = now_mono
     print(json.dumps({'event': 'video-ready', 'serial': serial, 'traceId': params.get('traceId'), 'basis': 'live-hardware-timeline'}), flush=True)
-    deadline = started_mono + (duration / 1000.0)
+    forward_ms = (
+        max(1500.0, float(duration) - catchup_gap_ms)
+        if catchup_since_mono is not None and catchup_gap_ms > 0
+        else float(duration)
+    )
+    deadline = started_mono + (forward_ms / 1000.0)
     next_check = started_mono + 1.2
     while True:
         now_loop = time.monotonic()
@@ -213,32 +284,33 @@ def _capture_from_timeline(controller, serial, stream, package, params, duration
         return None
     ended_mono = time.monotonic()
     ended_wall = time.time()
-    sliced = stream.slice(started_mono, ended_mono, max_frames=frame_cap)
+    slice_start = catchup_since_mono if catchup_since_mono is not None else started_mono
+    sliced = stream.slice(slice_start, ended_mono, max_frames=frame_cap)
     if not sliced and stream.latest is not None:
         png, mono, iso = stream.latest
         sliced = [(png, mono, iso, '')]
     if not sliced:
         return None
-    selected = Keyframes(frame_cap)
-    for png, mono, iso, _sha in sliced:
-        with Image.open(io.BytesIO(png)) as img:
-            selected.add(img.convert('RGB'), max(0.0, (mono - started_mono) * 1000.0), iso)
-    if not selected.samples:
-        return None
-    return {
-        'source': 'adb-hw-timeline',
-        'package': package,
-        'startedAt': dt.datetime.fromtimestamp(wall, dt.timezone.utc).isoformat(),
-        'endedAt': dt.datetime.fromtimestamp(ended_wall, dt.timezone.utc).isoformat(),
-        'timeBasis': 'host-hardware-timeline; live ring buffer without recorder restart',
-        'decodedFrames': len(sliced),
-        'duplicateFrames': selected.duplicates,
-        'droppedFrames': selected.dropped,
-        'encodedBytes': sum(len(s[0]) for s in sliced),
-        'maxDecodeGapMs': round(selected.max_gap, 3),
-        'frames': selected.storyboards(compress_level=1),
-        'samples': [{k: v for k, v in s.items() if k not in {'img', 'bytes'}} | {'text': ''} for s in selected.samples],
-    }
+    if catchup_since_mono is not None and sliced[0][1] < started_mono:
+        return _build_timeline_result(
+            package,
+            sliced,
+            frame_cap,
+            source='screen-timeline-catchup',
+            time_basis='host-hardware-timeline; gapless catch-up plus forward live window',
+            started_mono=slice_start,
+            catchup_ms=catchup_gap_ms,
+        )
+    return _build_timeline_result(
+        package,
+        sliced,
+        frame_cap,
+        source='adb-hw-timeline',
+        time_basis='host-hardware-timeline; live ring buffer without recorder restart',
+        started_mono=started_mono,
+        started_wall=wall,
+        ended_wall=ended_wall,
+    )
 
 
 def capture(controller, serial, params):

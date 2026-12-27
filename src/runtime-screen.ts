@@ -616,7 +616,12 @@ export async function prepareRuntimeScreenAction(
     return imageRegionToDevice(s.image, s.geometry, undefined, imagePoint, freeRoam).pointPx;
   };
   if (
-    (action.kind === 'pinch_zoom' || action.kind === 'tap_and_type' || action.kind === 'double_tap') &&
+    (action.kind === 'pinch_zoom' ||
+      action.kind === 'rotate_gesture' ||
+      action.kind === 'two_finger_swipe' ||
+      action.kind === 'tap_and_type' ||
+      action.kind === 'double_tap' ||
+      action.kind === 'multi_tap') &&
     action.x !== undefined &&
     action.y !== undefined &&
     action.coordinateSpace &&
@@ -627,6 +632,83 @@ export async function prepareRuntimeScreenAction(
     const { coordinateSpace: _dropped, ...rest } = action;
     return {
       action: { ...rest, x: converted.x, y: converted.y } as Action,
+      observation: o,
+      resolution: undefined,
+      tapOrigin: undefined,
+    };
+  }
+  if (
+    action.kind === 'swipe' &&
+    action.coordinateSpace &&
+    action.coordinateSpace !== 'device-px'
+  ) {
+    const from = convertPoint({ x: action.x1, y: action.y1 }, action.coordinateSpace);
+    const to = convertPoint({ x: action.x2, y: action.y2 }, action.coordinateSpace);
+    if (!from || !to) return { action: undefined, observation: o, resolution: undefined, tapOrigin: undefined };
+    const { coordinateSpace: _dropped, ...rest } = action;
+    return {
+      action: { ...rest, x1: from.x, y1: from.y, x2: to.x, y2: to.y } as Action,
+      observation: o,
+      resolution: undefined,
+      tapOrigin: undefined,
+    };
+  }
+  if (
+    action.kind === 'gesture' &&
+    action.coordinateSpace &&
+    action.coordinateSpace !== 'device-px'
+  ) {
+    const points: { x: number; y: number }[] = [];
+    for (const pt of action.points) {
+      const converted = convertPoint(pt, action.coordinateSpace);
+      if (!converted) return { action: undefined, observation: o, resolution: undefined, tapOrigin: undefined };
+      points.push(converted);
+    }
+    const { coordinateSpace: _dropped, ...rest } = action;
+    return {
+      action: { ...rest, points } as Action,
+      observation: o,
+      resolution: undefined,
+      tapOrigin: undefined,
+    };
+  }
+  if (
+    action.kind === 'multi_gesture' &&
+    action.coordinateSpace &&
+    action.coordinateSpace !== 'device-px'
+  ) {
+    const strokes: Array<{ points: { x: number; y: number }[]; startMs?: number; duration: number }> = [];
+    for (const st of action.strokes) {
+      const points: { x: number; y: number }[] = [];
+      for (const pt of st.points) {
+        const converted = convertPoint(pt, action.coordinateSpace);
+        if (!converted) return { action: undefined, observation: o, resolution: undefined, tapOrigin: undefined };
+        points.push(converted);
+      }
+      strokes.push({
+        points,
+        ...(st.startMs !== undefined ? { startMs: st.startMs } : {}),
+        duration: st.duration,
+      });
+    }
+    const { coordinateSpace: _dropped, ...rest } = action;
+    return {
+      action: { ...rest, strokes } as Action,
+      observation: o,
+      resolution: undefined,
+      tapOrigin: undefined,
+    };
+  }
+  if (action.kind === 'action_sequence') {
+    const convertedSteps: Action[] = [];
+    for (const step of action.steps) {
+      const prepared = await prepareRuntimeScreenAction(deps, step, o, signal, basis, allowCoordinateFallback);
+      if (!prepared.action)
+        return { action: undefined, observation: o, resolution: undefined, tapOrigin: undefined };
+      convertedSteps.push(prepared.action);
+    }
+    return {
+      action: { ...action, steps: convertedSteps },
       observation: o,
       resolution: undefined,
       tapOrigin: undefined,
@@ -992,7 +1074,12 @@ export async function previewRuntimeTap(
     const initial = await deps.device.renderTapPreview(frame, { x: tap.x!, y: tap.y! }, signal);
     check();
     const familiar = deps.tapPractice.placement(tap, frame, initial.layout, false);
-    if (deps.tapPractice.familiar(familiar)) {
+    if (
+      deps.tapPractice.familiar(familiar) ||
+      (c.freeRoam &&
+        c.perception.tapPreviewPolicy === 'smart' &&
+        deps.tapPractice.familiarFixedBottomAnchor(familiar))
+    ) {
       traceStage('tap-preview', {
         status: 'skipped-familiar',
         key: familiar.key,

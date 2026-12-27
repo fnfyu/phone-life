@@ -167,6 +167,7 @@ async function postViaProxy(
           );
         },
       );
+      req.setTimeout(0);
       const onAbort = () => {
         req.destroy();
         done(signal.reason instanceof Error ? signal.reason : new Error('aborted'));
@@ -218,7 +219,16 @@ async function postViaProxy(
     signal.addEventListener('abort', onAbort, { once: true });
     connectReq.on('error', (err) => done(err));
     connectReq.on('connect', (res, socket) => {
+      if (settled) {
+        socket.destroy();
+        return;
+      }
       activeSocket = socket;
+      socket.on('error', (err) => {
+        activeReq?.destroy();
+        socket.destroy();
+        done(err);
+      });
       if (res.statusCode !== 200) {
         socket.destroy();
         done(new Error(`代理 CONNECT 失败：HTTP ${res.statusCode ?? 0}`));
@@ -226,6 +236,11 @@ async function postViaProxy(
       }
       const tlsSocket = tls.connect({ socket, servername: target.hostname });
       activeSocket = tlsSocket;
+      tlsSocket.on('error', (err) => {
+        activeReq?.destroy();
+        tlsSocket.destroy();
+        done(err);
+      });
       const req = https.request(
         {
           hostname: target.hostname,
@@ -248,10 +263,73 @@ async function postViaProxy(
         },
       );
       activeReq = req;
+      req.setTimeout(0);
       req.on('error', (err) => done(err));
       req.end(payload);
     });
     connectReq.end();
+  });
+}
+
+// 直连使用 Node 原生 http/https，绕开 undici fetch 默认 5 分钟 headersTimeout/bodyTimeout 限制，
+// 让模型连接超时完全由上层 AbortSignal.timeout(p.timeoutMs) 精确控制（支持 7–10 分钟慢思考模型）。
+function postDirectNode(
+  target: URL,
+  headers: Record<string, string>,
+  body: string,
+  signal: AbortSignal,
+  startedAt: number,
+  onChunk?: (text: string) => void,
+): Promise<JsonPostResult> {
+  const payload = Buffer.from(body, 'utf8');
+  const client = target.protocol === 'https:' ? https : http;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (err?: unknown, value?: JsonPostResult) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      if (err) reject(err);
+      else resolve(value!);
+    };
+    const req = client.request(
+      target,
+      {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Length': String(payload.length),
+        },
+      },
+      (res) => {
+        if (
+          res.statusCode &&
+          res.statusCode >= 300 &&
+          res.statusCode < 400 &&
+          res.headers.location
+        ) {
+          res.resume();
+          done(new Error(`拒绝重定向响应（HTTP ${res.statusCode}）`));
+          return;
+        }
+        readNodeResponse(res, signal, startedAt, onChunk).then(
+          (r) => done(undefined, { ...r, proxyUsed: false }),
+          (err) => done(err),
+        );
+      },
+    );
+    req.setTimeout(0);
+    const onAbort = () => {
+      req.destroy();
+      done(signal.reason instanceof Error ? signal.reason : new Error('aborted'));
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    req.on('error', (err) => done(err));
+    req.end(payload);
   });
 }
 
@@ -266,46 +344,5 @@ export async function postJson(
   const startedAt = performance.now();
   const proxy = resolveProxyUrl(target, explicitProxyUrl);
   if (proxy) return postViaProxy(target, proxy, headers, body, signal, startedAt, onChunk);
-
-  const response = await fetch(target.href, {
-    method: 'POST',
-    redirect: 'error',
-    signal,
-    headers,
-    body,
-  });
-  const contentType = response.headers.get('content-type') ?? undefined;
-  const limit = response.ok ? MAX_RESPONSE_BYTES : MAX_ERROR_BYTES;
-  const reader = response.body?.getReader();
-  if (!reader) return { status: response.status, body: '', proxyUsed: false, contentType };
-  const chunks: Uint8Array[] = [];
-  const decoder = onChunk ? new TextDecoder() : undefined;
-  let size = 0;
-  let firstChunkMs: number | undefined;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (firstChunkMs === undefined && value.length > 0)
-        firstChunkMs = performance.now() - startedAt;
-      size += value.length;
-      if (size > limit) {
-        if (response.ok)
-          throw Object.assign(new Error('模型响应超过2 MiB'), { code: 'RESPONSE_TOO_LARGE' });
-        chunks.push(value.subarray(0, Math.max(0, limit - (size - value.length))));
-        break;
-      }
-      chunks.push(value);
-      if (onChunk && decoder && response.ok) onChunk(decoder.decode(value, { stream: true }));
-    }
-    return {
-      status: response.status,
-      body: Buffer.concat(chunks).toString('utf8'),
-      proxyUsed: false,
-      contentType,
-      firstChunkMs,
-    };
-  } finally {
-    await reader.cancel().catch(() => {});
-  }
+  return postDirectNode(target, headers, body, signal, startedAt, onChunk);
 }

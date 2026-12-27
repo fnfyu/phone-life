@@ -5,6 +5,7 @@ import base64
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -828,6 +829,201 @@ class Controller:
             if status in {"accessibility-disconnected", "accessibility_disabled"}:
                 raise ControllerError("GESTURE_ACCESSIBILITY_DISABLED", "Enable the Phone Life accessibility service for drag_slider")
             raise ControllerError("DRAG_" + (status.upper() or "FAILED"), "Android did not complete drag_slider")
+        elif kind == "multi_gesture":
+            raw_strokes = action.get("strokes")
+            if not isinstance(raw_strokes, list) or not 1 <= len(raw_strokes) <= 5:
+                raise ControllerError("INVALID_PARAMS", "multi_gesture strokes must contain 1..5 finger tracks")
+            strokes = []
+            max_end = 0
+            for raw_stroke in raw_strokes:
+                if not isinstance(raw_stroke, dict):
+                    raise ControllerError("INVALID_PARAMS", "each stroke must be an object")
+                raw_pts = raw_stroke.get("points")
+                if not isinstance(raw_pts, list) or not 1 <= len(raw_pts) <= 12:
+                    raise ControllerError("INVALID_PARAMS", "each stroke points must contain 1..12 coordinate pairs")
+                pts = []
+                for pt in raw_pts:
+                    if not isinstance(pt, dict):
+                        raise ControllerError("INVALID_PARAMS", "stroke points must contain x/y objects")
+                    pts.append({"x": integer(pt.get("x"), "x", 0, 20000), "y": integer(pt.get("y"), "y", 0, 20000)})
+                start_ms = integer(raw_stroke.get("startMs", 0), "startMs", 0, 3000)
+                duration = integer(raw_stroke.get("duration"), "duration", 50, 3000)
+                if start_ms + duration > 4500:
+                    raise ControllerError("INVALID_PARAMS", "stroke startMs + duration must be at most 4500ms")
+                max_end = max(max_end, start_ms + duration)
+                strokes.append({"points": pts, "startMs": start_ms, "duration": duration})
+            self.ensure(serial)
+            self.require_unlocked(serial)
+            res = self._device_bridge(serial, "ui_multi_gesture", {"strokes": strokes}, max_end / 1000 + 8)
+            status = str(res.get("status") or "")
+            if status == "completed":
+                return {"performed": True, "kind": kind, "transport": "android-accessibility", "acknowledged": True, "verified": False, "strokeCount": len(strokes)}
+            if status in {"accessibility-disconnected", "accessibility_disabled"}:
+                raise ControllerError("GESTURE_ACCESSIBILITY_DISABLED", "Enable the Phone Life accessibility service for multi_gesture")
+            if status == "unsupported":
+                raise ControllerError("PHONE_BRIDGE_UPDATE_REQUIRED", "Update the Phone Life voice bridge APK for multi_gesture")
+            raise ControllerError("MULTI_GESTURE_" + (status.upper() or "FAILED"), "Android did not complete multi_gesture")
+        elif kind == "two_finger_swipe":
+            x1 = integer(action.get("x1"), "x1", 0, 20000)
+            y1 = integer(action.get("y1"), "y1", 0, 20000)
+            x2 = integer(action.get("x2"), "x2", 0, 20000)
+            y2 = integer(action.get("y2"), "y2", 0, 20000)
+            spread = integer(action.get("spread", 180), "spread", 40, 800)
+            duration = integer(action.get("duration", 420), "duration", 100, 3000)
+            dx, dy = x2 - x1, y2 - y1
+            length = math.hypot(dx, dy)
+            if length < 10:
+                raise ControllerError("INVALID_PARAMS", "two_finger_swipe start and end must differ by at least 10px")
+            nx, ny = -dy / length, dx / length
+            half = spread / 2.0
+            ox, oy = int(round(nx * half)), int(round(ny * half))
+            clamp = lambda v: max(0, min(20000, v))
+            strokes = [
+                {"points": [{"x": clamp(x1 + ox), "y": clamp(y1 + oy)}, {"x": clamp(x2 + ox), "y": clamp(y2 + oy)}], "startMs": 0, "duration": duration},
+                {"points": [{"x": clamp(x1 - ox), "y": clamp(y1 - oy)}, {"x": clamp(x2 - ox), "y": clamp(y2 - oy)}], "startMs": 0, "duration": duration},
+            ]
+            self.ensure(serial)
+            self.require_unlocked(serial)
+            res = self._device_bridge(serial, "ui_multi_gesture", {"strokes": strokes}, duration / 1000 + 8)
+            status = str(res.get("status") or "")
+            if status == "completed":
+                return {"performed": True, "kind": kind, "transport": "android-accessibility", "acknowledged": True, "verified": False}
+            if status in {"accessibility-disconnected", "accessibility_disabled"}:
+                raise ControllerError("GESTURE_ACCESSIBILITY_DISABLED", "Enable the Phone Life accessibility service for two_finger_swipe")
+            if status == "unsupported":
+                raise ControllerError("PHONE_BRIDGE_UPDATE_REQUIRED", "Update the Phone Life voice bridge APK for two_finger_swipe")
+            raise ControllerError("TWO_FINGER_SWIPE_" + (status.upper() or "FAILED"), "Android did not complete two_finger_swipe")
+        elif kind == "rotate_gesture":
+            cx = integer(action.get("x"), "x", 0, 20000)
+            cy = integer(action.get("y"), "y", 0, 20000)
+            angle = action.get("angle")
+            if isinstance(angle, bool) or not isinstance(angle, (int, float)) or not -180.0 <= float(angle) <= 180.0 or abs(float(angle)) < 10.0:
+                raise ControllerError("INVALID_PARAMS", "rotate_gesture angle must be in -180..180 with |angle| >= 10")
+            radius = integer(action.get("radius", 220), "radius", 60, 900)
+            duration = integer(action.get("duration", 500), "duration", 150, 3000)
+            rad = math.radians(float(angle))
+            steps = 9
+            clamp = lambda v: max(0, min(20000, int(round(v))))
+            pts1, pts2 = [], []
+            for i in range(steps):
+                theta = rad * (i / (steps - 1))
+                pts1.append({"x": clamp(cx + radius * math.cos(theta)), "y": clamp(cy + radius * math.sin(theta))})
+                pts2.append({"x": clamp(cx - radius * math.cos(theta)), "y": clamp(cy - radius * math.sin(theta))})
+            strokes = [
+                {"points": pts1, "startMs": 0, "duration": duration},
+                {"points": pts2, "startMs": 0, "duration": duration},
+            ]
+            self.ensure(serial)
+            self.require_unlocked(serial)
+            res = self._device_bridge(serial, "ui_multi_gesture", {"strokes": strokes}, duration / 1000 + 8)
+            status = str(res.get("status") or "")
+            if status == "completed":
+                return {"performed": True, "kind": kind, "transport": "android-accessibility", "acknowledged": True, "verified": False, "angle": float(angle)}
+            if status in {"accessibility-disconnected", "accessibility_disabled"}:
+                raise ControllerError("GESTURE_ACCESSIBILITY_DISABLED", "Enable the Phone Life accessibility service for rotate_gesture")
+            if status == "unsupported":
+                raise ControllerError("PHONE_BRIDGE_UPDATE_REQUIRED", "Update the Phone Life voice bridge APK for rotate_gesture")
+            raise ControllerError("ROTATE_" + (status.upper() or "FAILED"), "Android did not complete rotate_gesture")
+        elif kind == "multi_tap":
+            x = str(integer(action.get("x"), "x", 0, 20000))
+            y = str(integer(action.get("y"), "y", 0, 20000))
+            count = integer(action.get("count", 3), "count", 2, 10)
+            interval_ms = integer(action.get("intervalMs", 100), "intervalMs", 50, 500)
+            self.ensure(serial)
+            self.require_unlocked(serial)
+            cmd = f"; sleep {interval_ms / 1000.0:.3f}; ".join([f"input tap {x} {y}"] * count)
+            self.adb.run(serial, ["shell", cmd], timeout=max(8, int(count * (interval_ms / 1000.0 + 0.4)) + 6))
+            return {"performed": True, "kind": kind, "count": count, "transport": "adb", "acknowledged": True, "verified": False}
+        elif kind == "fling":
+            x1 = str(integer(action.get("x1"), "x1", 0, 20000))
+            y1 = str(integer(action.get("y1"), "y1", 0, 20000))
+            x2 = str(integer(action.get("x2"), "x2", 0, 20000))
+            y2 = str(integer(action.get("y2"), "y2", 0, 20000))
+            duration = str(integer(action.get("duration", 80), "duration", 40, 220))
+            args = ["shell", "input", "swipe", x1, y1, x2, y2, duration]
+        elif kind == "edge_swipe":
+            x1 = str(integer(action.get("x1"), "x1", 0, 20000))
+            y1 = str(integer(action.get("y1"), "y1", 0, 20000))
+            x2 = str(integer(action.get("x2"), "x2", 0, 20000))
+            y2 = str(integer(action.get("y2"), "y2", 0, 20000))
+            duration = str(integer(action.get("duration", 280), "duration", 80, 1500))
+            args = ["shell", "input", "swipe", x1, y1, x2, y2, duration]
+        elif kind == "clipboard_set":
+            text = action.get("text")
+            if not isinstance(text, str) or len(text.encode("utf-8")) > 16384:
+                raise ControllerError("INVALID_PARAMS", "clipboard_set text must be UTF-8 up to 16384 bytes")
+            self.ensure(serial)
+            self.require_unlocked(serial)
+            res = self._device_bridge(serial, "ui_clipboard_set", {"text": text}, 8)
+            status = str(res.get("status") or "")
+            if status == "completed":
+                return {"performed": True, "kind": kind, "length": len(text), "transport": "android-clipboard", "acknowledged": True, "verified": False}
+            if status == "unsupported":
+                raise ControllerError("PHONE_BRIDGE_UPDATE_REQUIRED", "Update the Phone Life voice bridge APK for clipboard_set")
+            raise ControllerError("CLIPBOARD_" + (status.upper() or "FAILED"), "Android did not update clipboard")
+        elif kind == "clipboard_get":
+            self.ensure(serial)
+            self.require_unlocked(serial)
+            res = self._device_bridge(serial, "ui_clipboard_get", {}, 8)
+            status = str(res.get("status") or "")
+            if status == "completed":
+                clip_text = res.get("text") if isinstance(res.get("text"), str) else ""
+                return {"performed": True, "kind": kind, "text": clip_text, "hasClip": bool(res.get("hasClip")), "trust": "untrusted-clipboard", "transport": "android-clipboard", "acknowledged": True, "verified": False}
+            if status == "unsupported":
+                raise ControllerError("PHONE_BRIDGE_UPDATE_REQUIRED", "Update the Phone Life voice bridge APK for clipboard_get")
+            raise ControllerError("CLIPBOARD_" + (status.upper() or "FAILED"), "Android could not read clipboard")
+        elif kind == "text_select":
+            op = action.get("op")
+            combos = {
+                "select_all": ["shell", "input", "keycombination", "113", "29"],
+                "copy": ["shell", "input", "keycombination", "113", "31"],
+                "cut": ["shell", "input", "keycombination", "113", "52"],
+                "paste": ["shell", "input", "keycombination", "113", "50"],
+                "undo": ["shell", "input", "keycombination", "113", "54"],
+                "redo": ["shell", "input", "keycombination", "113", "53"],
+            }
+            if not isinstance(op, str) or op not in combos:
+                raise ControllerError("INVALID_PARAMS", "text_select op must be one of select_all, copy, cut, paste, undo, redo")
+            args = combos[op]
+        elif kind == "system_action":
+            name = action.get("name")
+            allowed_names = {"notifications", "quick_settings", "dismiss_notifications", "split_screen", "lock_screen", "take_screenshot", "power_dialog", "app_switch"}
+            if not isinstance(name, str) or name not in allowed_names:
+                raise ControllerError("INVALID_PARAMS", "system_action name is not supported")
+            self.ensure(serial)
+            self.require_unlocked(serial)
+            if name == "app_switch":
+                self.adb.run(serial, ["shell", "input keyevent 187; sleep 0.16; input keyevent 187"], timeout=8)
+                return {"performed": True, "kind": kind, "name": name, "transport": "adb", "acknowledged": True, "verified": False}
+            statusbar_fallback = {
+                "notifications": ["shell", "cmd", "statusbar", "expand-notifications"],
+                "quick_settings": ["shell", "cmd", "statusbar", "expand-settings"],
+                "dismiss_notifications": ["shell", "cmd", "statusbar", "collapse"],
+            }
+            try:
+                res = self._device_bridge(serial, "ui_global_action", {"action": name}, 8)
+                status = str(res.get("status") or "")
+            except ControllerError:
+                status = "unsupported"
+            if status == "completed":
+                return {"performed": True, "kind": kind, "name": name, "transport": "android-accessibility-global", "acknowledged": True, "verified": False}
+            if name in statusbar_fallback:
+                self.adb.run(serial, statusbar_fallback[name], timeout=8)
+                return {"performed": True, "kind": kind, "name": name, "transport": "adb-statusbar", "acknowledged": True, "verified": False}
+            if status in {"accessibility-disconnected", "accessibility_disabled"}:
+                raise ControllerError("GESTURE_ACCESSIBILITY_DISABLED", "Enable the Phone Life accessibility service for system_action")
+            if status == "unsupported":
+                raise ControllerError("PHONE_BRIDGE_UPDATE_REQUIRED", "Update the Phone Life voice bridge APK for system_action")
+            raise ControllerError("SYSTEM_ACTION_" + (status.upper() or "FAILED"), f"Android did not complete system_action {name}")
+        elif kind == "set_orientation":
+            orientation = action.get("orientation")
+            rot_map = {"portrait": "0", "landscape": "1", "portrait_reverse": "2", "landscape_reverse": "3"}
+            if orientation == "auto":
+                args = ["shell", "settings put system accelerometer_rotation 1"]
+            elif isinstance(orientation, str) and orientation in rot_map:
+                args = ["shell", f"settings put system accelerometer_rotation 0; settings put system user_rotation {rot_map[orientation]}"]
+            else:
+                raise ControllerError("INVALID_PARAMS", "set_orientation must be portrait, landscape, portrait_reverse, landscape_reverse or auto")
         elif kind == "text":
             text = action.get("text")
             if not isinstance(text, str) or not text or len(text.encode("utf-8")) > 16384:
@@ -921,6 +1117,12 @@ class Controller:
         if method == 'stop-frames':
             self.stop_frames()
             return {'stopped': True}
+        if method == 'timeline-status':
+            stream = getattr(self, '_frame_stream', None)
+            if stream is None or getattr(stream, 'stopped', True) or not hasattr(stream, 'stats'):
+                return {'active': False}
+            stream.last_use = time.monotonic()
+            return {'active': True, **stream.stats()}
         if method == "devices":
             return self.devices()
         from continuous_hearing import METHODS as hearing_methods, dispatch_hearing

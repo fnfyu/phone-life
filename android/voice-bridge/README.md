@@ -48,6 +48,9 @@ All calls enter through `content://com.dsh.phonelife.voice.gesture` (gated by ma
 - `device_senses`: read-only media volume, audio output device, battery, temperature, and screen orientation.
 - `ui_pinch`: two-finger pinch/zoom gesture.
 - `ui_drag`: press-and-drag / slider gesture.
+- `ui_multi_gesture`: concurrent 1–5 finger custom multi-touch paths with independent start offsets and durations.
+- `ui_global_action`: `AccessibilityService.performGlobalAction` for notifications, quick settings, dismiss notifications, split screen, system screenshot, lock screen, and power dialog.
+- `ui_clipboard_set` / `ui_clipboard_get`: system clipboard write and bounded read.
 
 ### 3. Notifications, playback capture, continuous hearing, audio playback & apps (`BridgeCommands`, `protocolVersion = 1`)
 
@@ -63,7 +66,7 @@ All calls enter through `content://com.dsh.phonelife.voice.gesture` (gated by ma
 ### 4. Standalone daemons & diagnostic Activity
 
 - `ScreenStreamDaemon`: invoked via `adb shell app_process` to stream hardware-encoded H.264 frames (`PLVS` framing; uses `DisplayManager.createVirtualDisplay` on API 34+ with `SurfaceControl` fallback, always `secure=false` so `FLAG_SECURE` windows remain protected).
-- `UiDiagnosticActivity`: isolated native test Activity with zero persistent storage, network, ASR, or TTS side effects for reproducible screen acceptance checks (see [重点](../../重点.md)).
+- `UiDiagnosticActivity`: isolated native test Activity with zero persistent storage, network, ASR, or TTS side effects for reproducible screen acceptance checks (see [screen-acceptance.md](../../docs/screen-acceptance.md)).
 
 ## Verification
 

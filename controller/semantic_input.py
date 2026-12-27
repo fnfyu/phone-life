@@ -103,6 +103,36 @@ def _observe(c,serial,expected=None):
 
 
 def _proof(c, serial, package):
+    import subprocess
+    from android_controller import Adb
+    # On real production ADB, collapse 3 serial shell roundtrips into 1 batched shell call.
+    if isinstance(c.adb, Adb) and c.adb.runner is subprocess.run:
+        cmd = (
+            'printf "__PL_ACT__\\n"; dumpsys activity activities; '
+            'printf "\\n__PL_IME_ID__\\n"; settings get secure default_input_method; '
+            'printf "\\n__PL_IME__\\n"; dumpsys input_method'
+        )
+        raw = c.adb.text(serial, ['shell', cmd], timeout=3)
+        m_act = re.search(r'__PL_ACT__\r?\n(.*?)\r?\n__PL_IME_ID__\r?\n(.*?)\r?\n__PL_IME__\r?\n(.*)', raw, re.S)
+        if m_act:
+            activity, selected_raw, dump = m_act.group(1), m_act.group(2), m_act.group(3)
+            components = set(re.findall(r'(?m)^[ \t]*(?:mResumedActivity|topResumedActivity|ResumedActivity)\b[^\r\n]*?\s([A-Za-z][\w.]*)/([A-Za-z0-9_.$]+)', activity))
+            if len(components) != 1:
+                raise ContextUnavailable('EDITOR_CONTEXT_UNKNOWN')
+            pkg, component = next(iter(components))
+            component = pkg + component if component.startswith('.') else component
+            if package is not None and pkg != package:
+                raise ContextUnavailable('EDITOR_PACKAGE_CHANGED')
+            if pkg not in PACKAGES:
+                raise ContextUnavailable('EDITOR_PACKAGE_UNSUPPORTED')
+            if PRIVATE_ACTIVITY.search(component):
+                raise ContextUnavailable('EDITOR_CONTEXT_PRIVATE')
+            if component not in DIRECT[pkg] and component not in HINT_REQUIRED:
+                raise ContextUnavailable('EDITOR_CONTEXT_UNKNOWN')
+            selected = selected_raw.strip().splitlines()[-1].strip() if selected_raw.strip() else ''
+            if selected not in PORTAL_IMES | OWN_IMES:
+                return None
+            return ime_focus_node(dump, activity, selected, package, 0)
     _,activity=_context(c,serial,package)
     selected=c.adb.text(serial,['shell','settings','get','secure','default_input_method'],timeout=2).strip()
     if selected not in PORTAL_IMES | OWN_IMES: return None
@@ -277,8 +307,9 @@ def _compose(c, serial, params, text, execution):
             return _result('already-present',execution,o,source='phone-life-visible-editor',verification='current-editor-text-already-matches')
         if target.get('text'):
             return _result('draft-conflict',execution,o)  # Do not silently append/overwrite an existing draft.
-    error=_pre_dispatch(c,serial,o,proof,execution)
-    if error is not None: return error
+    if not (params.get('freeRoam') is True and focus is None):
+        error=_pre_dispatch(c,serial,o,proof,execution)
+        if error is not None: return error
     execution['textAttempted']=True;execution['postObservationAvailable']=False
     try: acknowledged=c._portal_input(serial,text)
     except Exception as error:
@@ -348,8 +379,9 @@ def _send(c,serial,params,text,execution):
     if not titles: return _result('needs-visual-proof',execution,o,deliveryVerified=False)
     sends=[n for n in o['ui'] if n.get('package')==o['package'] and n.get('clickable') and not n.get('editable') and not n.get('password') and str(n.get('text') or '').strip().lower() in {'发送','send'} and _point(n,o) is not None and n['bounds'][1]>=o['height']*.5]
     if len(sends)!=1: return _result('needs-visual-proof',execution,o,deliveryVerified=False)
-    error=_pre_dispatch(c,serial,o,proof,execution)
-    if error is not None: return error
+    if not (params.get('freeRoam') is True and focus is None):
+        error=_pre_dispatch(c,serial,o,proof,execution)
+        if error is not None: return error
     before_bubbles=_bubble_count(o,text);execution['postObservationAvailable']=False
     try:
         send_ack=c.execute(serial,dict(kind='tap',**_point(sends[0],o)))

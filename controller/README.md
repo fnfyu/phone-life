@@ -35,12 +35,12 @@ python -B controller/server.py --adb C:\approved\platform-tools\adb.exe stdio
 Requests `{id, method, params}`; replies `{id, ok:true, result}` or `{id, ok:false, error:{code, message}}`. All methods except `devices` require an explicit `params.serial`:
 
 - **Device & bridge setup**: `devices`, `status`, `apps`, `install-phone-bridge`, `install-voice-bridge`, `prepare-device`, `restore-accessibility`, `bridge-status`, `bridge-config`, `bridge-notifications`, `bridge-settings`.
-- **Observation & screen perception**: `observe` (supports `includeScreenshot`, `sensitivePackages`, `freeRoam`, `dataConsent`, `postAction`, `baselineVisualSha`, perception options), `perception-status`, `screen-ocr`, `tap-preview`, `crop-region`, `stop-frames`, `capture-video`.
+- **Observation & screen perception**: `observe` (supports `includeScreenshot`, `sensitivePackages`, `freeRoam`, `dataConsent`, `postAction`, `baselineVisualSha`, perception options), `perception-status`, `screen-ocr`, `tap-preview`, `crop-region`, `timeline-status`, `stop-frames`, `capture-video`.
 - **Action & verified execution**: `execute`, `execute-target`, `cancel-target`, `semantic-input`, `semantic-send`.
 - **Audio, speech & hearing**: `capture-audio`, `capture-control`, `tts-export`, `tts-read`, `voice-message`, `play-audio`, `hearing-start`, `hearing-renew`, `hearing-poll`, `hearing-stop`.
 - **Phone assets**: `asset-list-phone`, `asset-read-phone`, `asset-share`.
 
-`execute` action kinds: `launch`, `relaunch`, `open_url`, `tap`, `double_tap`, `long_press`, `swipe`, `gesture`, `pinch_zoom`, `drag_slider`, `text`, `clear_text`, `hide_keyboard`, `key`, `speak`, `listen`, `inspect`.
+`execute` action kinds: `launch`, `relaunch`, `open_url`, `tap`, `double_tap`, `multi_tap`, `long_press`, `swipe`, `fling`, `edge_swipe`, `gesture`, `pinch_zoom`, `drag_slider`, `multi_gesture`, `two_finger_swipe`, `rotate_gesture`, `text`, `clear_text`, `text_select`, `clipboard_set`, `clipboard_get`, `hide_keyboard`, `key`, `system_action`, `set_orientation`, `speak`, `listen`, `inspect`.
 
 Continuous gestures, node inspection/clicks, and focused Accessibility text input run through the bundled **Phone Life Gestures and Focused Input** AccessibilityService (`com.dsh.phonelife.voice`), which declares `canRetrieveWindowContent="true"`, `canTakeScreenshot="true"`, and `flagRetrieveInteractiveWindows`, gated on `INJECT_EVENTS` and `Process.SHELL_UID`.
 
@@ -72,4 +72,4 @@ pnpm test:controller
 python -B -m unittest discover -s controller/tests -v
 ```
 
-Offline unit tests use mocked subprocess/HTTP fixtures and do not touch a real phone; passing unit tests does not replace real-device verification (see [重点](../重点.md) and [docs/screen-protocol.md](../docs/screen-protocol.md)).
+Offline unit tests use mocked subprocess/HTTP fixtures and do not touch a real phone; passing unit tests does not replace real-device verification (see [docs/screen-acceptance.md](../docs/screen-acceptance.md) and [docs/screen-protocol.md](../docs/screen-protocol.md)).

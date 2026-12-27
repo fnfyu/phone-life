@@ -38,7 +38,7 @@ function harness(overrides: Record<string, any> = {}, initialProps: Record<strin
     useEffect(callback: () => any, deps?: any[]) {const i = cursor++; const slot = slots[i] ??= {kind: 'effect'}; if (!slot.deps || !deps || deps.some((value, index) => !Object.is(value, slot.deps[index]))) {slot.deps = deps; pending.push({slot, callback});}},
   };
   const exports: any = {};
-  runInNewContext(code, {exports, require: (name: string) => name === 'react' ? hooks : name === './memory-graph.js' ? {MemoryGraph:()=>null} : name === './memory-maintenance.js' ? {MemoryRecordEditor:()=>null,MemoryMaintenance:()=>null} : require(name), console});
+  runInNewContext(code, {exports, require: (name: string) => name === 'react' ? hooks : name === './memory-graph.js' ? {MemoryGraph:()=>null} : name === './memory-maintenance.js' ? {MemoryRecordEditor:()=>null,MemoryMaintenance:()=>null} : name === './confirm-dialog.js' ? {ConfirmDialogHost:()=>null,requestConfirm:async()=>true} : require(name), console});
   const render = () => {cursor = 0; pending = []; tree = exports.CognitionPanel(props); for (const item of pending) {item.slot.cleanup?.(); item.slot.cleanup = item.callback();} return tree;};
   const entries = (root = tree, ancestors: any[] = []): any[] => root == null || typeof root !== 'object' ? [] : Array.isArray(root) ? root.flatMap(child => entries(child ?? null, ancestors)) : [{element: root, ancestors}, ...entries(root.props?.children ?? null, [...ancestors, root])];
   const text = (root: any = tree): string => root == null || typeof root === 'boolean' ? '' : Array.isArray(root) ? root.map(child => text(child ?? null)).join('') : typeof root !== 'object' ? String(root) : text(root.props?.children ?? null);

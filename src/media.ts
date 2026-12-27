@@ -10,7 +10,11 @@ export interface TimedFrame {
   audioCaption?: string;
 }
 export interface CapturedVideo {
-  source: 'adb-screenrecord-h264' | 'screen-timeline-slice' | 'adb-hw-timeline';
+  source:
+    | 'adb-screenrecord-h264'
+    | 'screen-timeline-slice'
+    | 'screen-timeline-catchup'
+    | 'adb-hw-timeline';
   package: string;
   startedAt: string;
   endedAt: string;
@@ -20,6 +24,7 @@ export interface CapturedVideo {
   droppedFrames: number;
   encodedBytes: number;
   maxDecodeGapMs: number;
+  catchupMs?: number;
   samples: { at: string; text: string; index: number; offsetMs: number }[];
   frames: TimedFrame[];
 }

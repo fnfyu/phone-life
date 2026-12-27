@@ -33,6 +33,24 @@ export function useManualControls({
     [gesturePath, setGesturePath] = useState(
       '[{"x":100,"y":100},{"x":260,"y":120},{"x":260,"y":300}]',
     ),
+    [multiStrokesJson, setMultiStrokesJson] = useState(
+      '[{"points":[{"x":220,"y":1200},{"x":420,"y":1200}],"startMs":0,"duration":500},{"points":[{"x":860,"y":1200}],"startMs":120,"duration":120}]',
+    ),
+    [pinchScale, setPinchScale] = useState(1.6),
+    [rotateAngle, setRotateAngle] = useState(45),
+    [tapCount, setTapCount] = useState(3),
+    [swipeDir, setSwipeDir] = useState<'up' | 'down' | 'left' | 'right'>('up'),
+    [systemActionName, setSystemActionName] = useState<
+      | 'notifications'
+      | 'quick_settings'
+      | 'dismiss_notifications'
+      | 'split_screen'
+      | 'take_screenshot'
+      | 'app_switch'
+    >('notifications'),
+    [orientationVal, setOrientationVal] = useState<
+      'portrait' | 'landscape' | 'portrait_reverse' | 'landscape_reverse' | 'auto'
+    >('auto'),
     [manualConsent, setManualConsent] = useState(false),
     [manualResult, setManualResult] = useState<any>(null);
   const [url, setUrl] = useState(''),
@@ -47,6 +65,13 @@ export function useManualControls({
     key,
     launchPackage,
     gesturePath,
+    multiStrokesJson,
+    pinchScale,
+    rotateAngle,
+    tapCount,
+    swipeDir,
+    systemActionName,
+    orientationVal,
     url,
     listenDuration,
     screen?.fingerprint,
@@ -102,7 +127,12 @@ export function useManualControls({
     !config?.denyApps?.includes(observation.package) &&
     (!config?.sensitiveApps?.includes(observation.package) || explicitlyEnabledSurface);
   const coordinateAction =
-    manualKind === 'tap-coordinate' || manualKind === 'swipe' || manualKind === 'long_press';
+    manualKind === 'tap-coordinate' ||
+    manualKind === 'double_tap' ||
+    manualKind === 'multi_tap' ||
+    manualKind === 'swipe' ||
+    manualKind === 'drag_slider' ||
+    manualKind === 'long_press';
   const routineKey =
     ['back', 'home'].includes(key) ||
     (config?.everydayActions &&
@@ -111,7 +141,7 @@ export function useManualControls({
           !observation?.ui?.some((n: any) => n.editable))));
   const requiresConfirmation =
     coordinateAction ||
-    manualKind === 'gesture' ||
+    ['gesture', 'multi_gesture', 'pinch_zoom', 'two_finger_swipe', 'rotate_gesture', 'system_action', 'set_orientation', 'clipboard_set'].includes(manualKind) ||
     ['listen', 'speak', 'open_url'].includes(manualKind) ||
     manualSendConfirmation ||
     (manualKind === 'key' && !routineKey);
@@ -128,32 +158,68 @@ export function useManualControls({
               ? { kind: 'launch', package: launchPackage }
               : manualKind === 'text'
                 ? { kind: 'text', nodeId, text: manualText }
-                : manualKind === 'tap-node'
-                  ? { kind: 'tap', nodeId }
-                  : manualKind === 'tap-coordinate'
-                    ? { kind: 'tap', x: coords.x, y: coords.y }
-                    : manualKind === 'long_press'
-                      ? { kind: 'long_press', x: coords.x, y: coords.y, duration: coords.duration }
-                      : manualKind === 'gesture'
-                        ? {
-                            kind: 'gesture',
-                            points: (() => {
-                              try {
-                                return JSON.parse(gesturePath);
-                              } catch {
-                                return [];
-                              }
-                            })(),
-                            duration: coords.duration,
-                          }
-                        : {
-                            kind: 'swipe',
-                            x1: coords.x,
-                            y1: coords.y,
-                            x2: coords.x2,
-                            y2: coords.y2,
-                            duration: coords.duration,
-                          };
+                : manualKind === 'clipboard_set'
+                  ? { kind: 'clipboard_set', text: manualText }
+                  : manualKind === 'system_action'
+                    ? { kind: 'system_action', name: systemActionName }
+                    : manualKind === 'set_orientation'
+                      ? { kind: 'set_orientation', orientation: orientationVal }
+                      : manualKind === 'tap-node'
+                        ? { kind: 'tap', nodeId }
+                        : manualKind === 'tap-coordinate'
+                          ? { kind: 'tap', x: coords.x, y: coords.y }
+                          : manualKind === 'double_tap'
+                            ? { kind: 'double_tap', x: coords.x, y: coords.y }
+                            : manualKind === 'multi_tap'
+                              ? { kind: 'multi_tap', x: coords.x, y: coords.y, count: tapCount }
+                              : manualKind === 'long_press'
+                                ? { kind: 'long_press', x: coords.x, y: coords.y, duration: coords.duration }
+                                : manualKind === 'drag_slider'
+                                  ? {
+                                      kind: 'drag_slider',
+                                      fromX: coords.x,
+                                      fromY: coords.y,
+                                      toX: coords.x2,
+                                      toY: coords.y2,
+                                      duration: coords.duration,
+                                    }
+                                  : manualKind === 'pinch_zoom'
+                                    ? { kind: 'pinch_zoom', scale: pinchScale, duration: coords.duration }
+                                    : manualKind === 'two_finger_swipe'
+                                      ? { kind: 'two_finger_swipe', direction: swipeDir, duration: coords.duration }
+                                      : manualKind === 'rotate_gesture'
+                                        ? { kind: 'rotate_gesture', angle: rotateAngle, duration: coords.duration }
+                                        : manualKind === 'multi_gesture'
+                                          ? {
+                                              kind: 'multi_gesture',
+                                              strokes: (() => {
+                                                try {
+                                                  return JSON.parse(multiStrokesJson);
+                                                } catch {
+                                                  return [];
+                                                }
+                                              })(),
+                                            }
+                                          : manualKind === 'gesture'
+                                            ? {
+                                                kind: 'gesture',
+                                                points: (() => {
+                                                  try {
+                                                    return JSON.parse(gesturePath);
+                                                  } catch {
+                                                    return [];
+                                                  }
+                                                })(),
+                                                duration: coords.duration,
+                                              }
+                                            : {
+                                                kind: 'swipe',
+                                                x1: coords.x,
+                                                y1: coords.y,
+                                                x2: coords.x2,
+                                                y2: coords.y2,
+                                                duration: coords.duration,
+                                              };
 
   const coordField = (name: 'x' | 'y' | 'x2' | 'y2' | 'duration', label: string) => (
     <label key={name}>
@@ -187,11 +253,122 @@ export function useManualControls({
             <option value="speak">通过手机朗读文字</option>
             <option value="listen">手机单次听写</option>
             <option value="tap-coordinate">坐标点击（单次确认）</option>
+            <option value="double_tap">坐标双击（单次确认）</option>
+            <option value="multi_tap">连续多击（单次确认）</option>
             <option value="swipe">坐标滑动（单次确认）</option>
+            <option value="drag_slider">按住拖动 / 滑块（单次确认）</option>
             <option value="long_press">坐标长按（单次确认）</option>
             <option value="gesture">连续路径手势（单次确认）</option>
+            <option value="pinch_zoom">双指缩放（单次确认）</option>
+            <option value="two_finger_swipe">双指平行滑动（单次确认）</option>
+            <option value="rotate_gesture">双指旋转（单次确认）</option>
+            <option value="multi_gesture">多指并发手势（单次确认）</option>
+            <option value="system_action">系统全局操作（单次确认）</option>
+            <option value="set_orientation">屏幕方向（单次确认）</option>
+            <option value="clipboard_set">写入剪贴板（单次确认）</option>
           </select>
         </label>
+        {manualKind === 'multi_gesture' && (
+          <label>
+            多指轨道 JSON
+            <input
+              value={multiStrokesJson}
+              onChange={(e) => setMultiStrokesJson(e.target.value)}
+            />
+            <small>1–5 指并发轨迹，每条含 points、startMs、duration。</small>
+          </label>
+        )}
+        {manualKind === 'pinch_zoom' && (
+          <>
+            <label>
+              缩放倍率（0.25–4.0）
+              <input
+                type="number"
+                min={0.25}
+                max={4}
+                step={0.1}
+                value={pinchScale}
+                onChange={(e) => setPinchScale(Number(e.target.value))}
+              />
+            </label>
+            {coordField('duration', '持续毫秒')}
+          </>
+        )}
+        {manualKind === 'two_finger_swipe' && (
+          <>
+            <label>
+              滑动方向
+              <select
+                value={swipeDir}
+                onChange={(e) => setSwipeDir(e.target.value as 'up' | 'down' | 'left' | 'right')}
+              >
+                <option value="up">向上</option>
+                <option value="down">向下</option>
+                <option value="left">向左</option>
+                <option value="right">向右</option>
+              </select>
+            </label>
+            {coordField('duration', '持续毫秒')}
+          </>
+        )}
+        {manualKind === 'rotate_gesture' && (
+          <>
+            <label>
+              旋转角度（-180–180°）
+              <input
+                type="number"
+                min={-180}
+                max={180}
+                step={15}
+                value={rotateAngle}
+                onChange={(e) => setRotateAngle(Number(e.target.value))}
+              />
+            </label>
+            {coordField('duration', '持续毫秒')}
+          </>
+        )}
+        {manualKind === 'system_action' && (
+          <label>
+            系统动作
+            <select
+              value={systemActionName}
+              onChange={(e) => setSystemActionName(e.target.value as any)}
+            >
+              <option value="notifications">下拉通知栏</option>
+              <option value="quick_settings">展开快捷面板</option>
+              <option value="dismiss_notifications">收起通知栏</option>
+              <option value="split_screen">切换分屏</option>
+              <option value="take_screenshot">系统截屏</option>
+              <option value="app_switch">切回上个应用</option>
+            </select>
+          </label>
+        )}
+        {manualKind === 'set_orientation' && (
+          <label>
+            屏幕方向
+            <select
+              value={orientationVal}
+              onChange={(e) => setOrientationVal(e.target.value as any)}
+            >
+              <option value="auto">自动旋转</option>
+              <option value="portrait">竖屏</option>
+              <option value="landscape">横屏</option>
+              <option value="portrait_reverse">倒置竖屏</option>
+              <option value="landscape_reverse">反向横屏</option>
+            </select>
+          </label>
+        )}
+        {manualKind === 'clipboard_set' && (
+          <label>
+            剪贴板文字
+            <input
+              value={manualText}
+              onChange={(e) => setManualText(e.target.value)}
+              maxLength={1000}
+            />
+            <small>不要写入账户、验证码、密码或支付信息。</small>
+          </label>
+        )}
         {manualKind === 'gesture' && (
           <>
             <label>
@@ -325,7 +502,19 @@ export function useManualControls({
           <>
             {coordField('x', '起点 X')}
             {coordField('y', '起点 Y')}
-            {manualKind === 'swipe' && (
+            {manualKind === 'multi_tap' && (
+              <label>
+                连点次数（2–10）
+                <input
+                  type="number"
+                  min={2}
+                  max={10}
+                  value={tapCount}
+                  onChange={(e) => setTapCount(Number(e.target.value))}
+                />
+              </label>
+            )}
+            {(manualKind === 'swipe' || manualKind === 'drag_slider') && (
               <>
                 {coordField('x2', '终点 X')}
                 {coordField('y2', '终点 Y')}

@@ -19,7 +19,7 @@
 7. 不因普通失败新增自由模式自动暂停；沿用已有格式失败退避、设备与预算处理、人工暂停机制。
 8. 保留现有设备身份、坐标有效性、当前观察证据、Android 系统确认，以及同一非幂等请求结果未知不自动重放。不得借“自由”把未知当失败、把猜测当成功。
 
-代码依据：[授权分支](../src/safety.ts#L85-L203)、[动作解析自由分支](../src/safety.ts#L981-L1039)、[社交自由分支](../src/social-policy.ts#L67-L103)、[自由执行上下文](../src/execution-progress.ts#L405)、[自由执行回顾](../src/execution-progress.ts#L969-L970)、[决策提示与上下文](../src/runtime-prompt.ts#L204-L257)、[格式失败处理](../src/runtime-tick.ts#L422-L460)。这些是核对过的接入点，不是全调用链已完成审计的声明。
+代码依据：[授权分支](../../src/safety.ts#L85-L203)、[动作解析自由分支](../../src/safety.ts#L981-L1039)、[社交自由分支](../../src/social-policy.ts#L67-L103)、[自由执行上下文](../../src/execution-progress.ts#L405)、[自由执行回顾](../../src/execution-progress.ts#L969-L970)、[决策提示与上下文](../../src/runtime-prompt.ts#L204-L257)、[格式失败处理](../../src/runtime-tick.ts#L422-L460)。这些是核对过的接入点，不是全调用链已完成审计的声明。
 
 ### 三类约束必须分开
 
@@ -33,18 +33,18 @@
 
 ## 3. 现有基础：优先接通和验证，不重复造轮子
 
-- 当前决策上下文已包含短期经历、认知记忆、兴趣与可选建议、执行记录、经验、待续计划和会话资料：[决策提示组装](../src/runtime-prompt.ts#L204)。
-- 认知层已有来源版本、可选提案、跨日兴趣与记忆引用机制；引用只是模型自报，不证明因果：[认知说明](./cognitive-memory.md)。
-- 执行记录区分未派发、已提交、派发未知、命令确认与有限范围核验：[执行核验](../src/execution-progress.ts#L6-L22)。
-- 待续计划已持久化，并保护并发人工更改：[Continuity](../src/continuity.ts)。
-- 同脑已有每周经验整理入口，并已归入后台维护流水线：[经验整理](../src/runtime-cognition.ts#L469)。
+- 当前决策上下文已包含短期经历、认知记忆、兴趣与可选建议、执行记录、经验、待续计划和会话资料：[决策提示组装](../../src/runtime-prompt.ts#L204)。
+- 认知层已有来源版本、可选提案、跨日兴趣与记忆引用机制；引用只是模型自报，不证明因果：[认知说明](../cognitive-memory.md)。
+- 执行记录区分未派发、已提交、派发未知、命令确认与有限范围核验：[执行核验](../../src/execution-progress.ts#L6-L22)。
+- 待续计划已持久化，并保护并发人工更改：[Continuity](../../src/continuity.ts)。
+- 同脑已有每周经验整理入口，并已归入后台维护流水线：[经验整理](../../src/runtime-cognition.ts#L469)。
 
 以上说明存在接线，不说明这些能力已经在多天真实生活中有效。
 
 优先核对的具体接入细节：
-- 学习校验原来接受保留试验中的真实同应用来源，未限定本轮展示范围；已让即时学习与复盘显式绑定各自的来源快照。仅影响学习提案入库，不成为手机动作审批：[学习校验](../src/experience.ts#L511)。
-- 兴趣参与证据现已收紧为 `m.participation === true && ['watch', 'listen_media', 'read_attachment'].includes(m.actionKind ?? '')`（不再包含 `launch` 或 `asset_import`），且命令确认不等于充分参与：[兴趣来源](../src/cognitive-memory.ts#L867-L872)。
-- 经验既可进入认知召回，又单独作为结构化经验资料注入；跨视图去重与上下文挤占仍持续优化：[上下文组装](../src/runtime-prompt.ts#L204)。
+- 学习校验原来接受保留试验中的真实同应用来源，未限定本轮展示范围；已让即时学习与复盘显式绑定各自的来源快照。仅影响学习提案入库，不成为手机动作审批：[学习校验](../../src/experience.ts#L511)。
+- 兴趣参与证据现已收紧为 `m.participation === true && ['watch', 'listen_media', 'read_attachment'].includes(m.actionKind ?? '')`（不再包含 `launch` 或 `asset_import`），且命令确认不等于充分参与：[兴趣来源](../../src/cognitive-memory.ts#L867-L872)。
+- 经验既可进入认知召回，又单独作为结构化经验资料注入；跨视图去重与上下文挤占仍持续优化：[上下文组装](../../src/runtime-prompt.ts#L204)。
 
 ## 4. 五项增强工作
 
@@ -145,7 +145,7 @@
 5. **会话短期回忆更准确**：同手机、同应用、明确会话 ID 优先；同名不同 ID 不共享自己刚说过的话。标题只保留无歧义的临时线索，不合并账号。未知派发保留为尝试，不能冒充已确认的自我发言证据。
 6. **复盘仍是同一个脑**：保留原整理时机与成功校验，只补回语义前置条件、目标、核验与不确定性资料。没有为“让经验数量变多”放宽证据，也没有自动执行脚本。
 
-源码接入：[经验](<../src/experience.ts>)、[执行回顾](<../src/execution-progress.ts>)、[短期经历](<../src/lived-memory.ts>)、[Runtime](<../src/runtime.ts>)。
+源码接入：[经验](<../../src/experience.ts>)、[执行回顾](<../../src/execution-progress.ts>)、[短期经历](<../../src/lived-memory.ts>)、[Runtime](<../../src/runtime.ts>)。
 
 ### 验证与部署状态
 

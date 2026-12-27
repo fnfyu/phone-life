@@ -24,10 +24,10 @@ TYPE_META = 5
 
 VOICE_BRIDGE_PACKAGE = 'com.dsh.phonelife.voice'
 MAX_PACKET_BYTES = 16 * 1024 * 1024
-DEFAULT_IDLE_TIMEOUT = 45.0
-DEFAULT_TIMELINE_SECONDS = 25.0
-DEFAULT_MAX_TIMELINE_FRAMES = 48
-DEFAULT_MAX_TIMELINE_BYTES = 24 * 1024 * 1024
+DEFAULT_IDLE_TIMEOUT = 90.0
+DEFAULT_TIMELINE_SECONDS = 90.0
+DEFAULT_MAX_TIMELINE_FRAMES = 120
+DEFAULT_MAX_TIMELINE_BYTES = 40 * 1024 * 1024
 
 
 class HardwareScreenTimeline:
@@ -59,13 +59,17 @@ class HardwareScreenTimeline:
         self.latest = None  # (png_bytes, mono, iso)
         self._latest_sha = None
         self._latest_thumb = None
+        self._latest_content_thumb = None
+        self._latest_content_sha = None
         self._timeline = deque()  # (png_bytes, mono, iso, sha)
         self._timeline_bytes = 0
         self.meta = None
         self.decoded_frames = 0
         self.duplicate_frames = 0
         self.change_count = 0
+        self.content_change_count = 0
         self.stable_since = time.monotonic()
+        self.content_stable_since = self.stable_since
         self.stopped = False
         self.error = None
         self.last_use = time.monotonic()
@@ -138,13 +142,36 @@ class HardwareScreenTimeline:
             pil_img.close()
         raw_png = buf.getvalue()
         frame_sha = hashlib.sha256(raw_png).hexdigest()
+        # Exclude top status bar (~7.8%) and bottom gesture bar (~4.7%) so clock/battery ticks
+        # do not count as foreground app content changes (e.g., mid-think chat bubble detection).
+        content_thumb = thumb.crop((0, 10, 128, 122))
         with self.condition:
             self.decoded_frames += 1
             if self._latest_thumb is None:
                 self.stable_since = mono_stamp
+                self.content_stable_since = mono_stamp
+                self._latest_content_thumb = content_thumb
+                self._latest_content_sha = hashlib.sha256(content_thumb.tobytes()).hexdigest()
             else:
                 self.change_count += 1
                 self.stable_since = mono_stamp
+                prev_content = self._latest_content_thumb
+                content_changed = (
+                    prev_content is None
+                    or sum(ImageChops.difference(content_thumb, prev_content).histogram()[18:]) >= 8
+                )
+                if content_changed:
+                    self.content_change_count += 1
+                    self.content_stable_since = mono_stamp
+                    if prev_content is not None:
+                        try:
+                            prev_content.close()
+                        except Exception:
+                            pass
+                    self._latest_content_thumb = content_thumb
+                    self._latest_content_sha = hashlib.sha256(content_thumb.tobytes()).hexdigest()
+                else:
+                    content_thumb.close()
                 try:
                     self._latest_thumb.close()
                 except Exception:
@@ -204,7 +231,7 @@ class HardwareScreenTimeline:
             time.sleep(0.25)
             now = time.monotonic()
             latest_stamp = self.latest[1] if self.latest else self.origin
-            if now - self.last_use > self.idle_timeout or now - latest_stamp > 8.0:
+            if now - self.last_use > self.idle_timeout or now - latest_stamp > 12.0:
                 self.close()
 
     def clear_timeline(self):
@@ -220,7 +247,19 @@ class HardwareScreenTimeline:
                 except Exception:
                     pass
                 self._latest_thumb = None
+            if self._latest_content_thumb is not None:
+                try:
+                    self._latest_content_thumb.close()
+                except Exception:
+                    pass
+                self._latest_content_thumb = None
+            self._latest_content_sha = None
             self.stable_since = time.monotonic()
+            self.content_stable_since = self.stable_since
+
+    def wall_to_mono(self, wall_seconds: float) -> float:
+        """Convert a UTC epoch timestamp (seconds) into this stream's monotonic clock."""
+        return self.origin + (float(wall_seconds) - self.wall)
 
     def slice(self, since_mono: float, until_mono: float | None = None, max_frames: int = 12):
         """Return deduplicated frames captured within [since_mono, until_mono] from RAM."""
@@ -249,7 +288,11 @@ class HardwareScreenTimeline:
                 'decodedFrames': self.decoded_frames,
                 'duplicateFrames': self.duplicate_frames,
                 'changeCount': self.change_count,
+                'latestSha': self._latest_sha,
                 'stableMs': round(max(0.0, (now_mono - self.stable_since) * 1000), 1),
+                'contentChangeCount': self.content_change_count,
+                'contentLatestSha': self._latest_content_sha,
+                'contentStableMs': round(max(0.0, (now_mono - self.content_stable_since) * 1000), 1),
                 'latestAgeMs': (
                     round(max(0.0, (now_mono - latest_stamp) * 1000), 1)
                     if latest_stamp is not None

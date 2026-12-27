@@ -1,6 +1,7 @@
 import { MemoryRecordEditor, MemoryMaintenance } from './memory-maintenance.js';
 import React, { useEffect, useRef, useState } from 'react';
 import { MemoryGraph } from './memory-graph.js';
+import { requestConfirm } from './confirm-dialog.js';
 
 type Props = {
   rpc: (method: string, payload?: any) => Promise<any>;
@@ -185,39 +186,40 @@ export function CognitionPanel({
         });
     });
   const inspect = (hit: RecordValue) => {
-    if (
-      recordDirty &&
-      hit.id !== detail?.node?.id &&
-      !window.confirm('当前修改未保存，切换记录会放弃草稿。继续？')
-    )
-      return;
-    return run('detail', async (valid) => {
-      const result = await rpc('cognition-explain', { id: hit.id });
-      const node = object(result?.node ?? (result?.id ? result : null));
-      if (node.id !== hit.id) throw new Error('详情缺失或 ID 不匹配；保留原选择。');
-      if (!valid()) return;
-      // Merge provenance hints from the hit, but never manufacture a current node revision.
-      const merged = { ...hit, ...node, revision: node.revision };
-      setDetail({
-        node: merged,
-        sources: list(result?.sources),
-        relations: list(result?.relations),
-        revisions: list(result?.revisions),
-        connectionEpoch: life.current.epoch,
+    const proceed = () =>
+      run('detail', async (valid) => {
+        const result = await rpc('cognition-explain', { id: hit.id });
+        const node = object(result?.node ?? (result?.id ? result : null));
+        if (node.id !== hit.id) throw new Error('详情缺失或 ID 不匹配；保留原选择。');
+        if (!valid()) return;
+        // Merge provenance hints from the hit, but never manufacture a current node revision.
+        const merged = { ...hit, ...node, revision: node.revision };
+        setDetail({
+          node: merged,
+          sources: list(result?.sources),
+          relations: list(result?.relations),
+          revisions: list(result?.revisions),
+          connectionEpoch: life.current.epoch,
+        });
+        setEraseConfirmed(false);
+        setErrors((current) => ({ ...current, mutation: '' }));
+        const revision = revisionOf(merged);
+        if (revision !== null)
+          setDrafts((current) =>
+            current[hit.id]
+              ? current
+              : {
+                  ...current,
+                  [hit.id]: { content: contentOf(merged), reason: '', expectedRevision: revision },
+                },
+          );
       });
-      setEraseConfirmed(false);
-      setErrors((current) => ({ ...current, mutation: '' }));
-      const revision = revisionOf(merged);
-      if (revision !== null)
-        setDrafts((current) =>
-          current[hit.id]
-            ? current
-            : {
-                ...current,
-                [hit.id]: { content: contentOf(merged), reason: '', expectedRevision: revision },
-              },
-        );
-    });
+    if (recordDirty && hit.id !== detail?.node?.id) {
+      return requestConfirm('当前修改未保存，切换记录会放弃草稿。继续？').then((ok) =>
+        ok ? proceed() : undefined,
+      );
+    }
+    return proceed();
   };
   const node = object(detail?.node),
     id = text(node.id, ''),

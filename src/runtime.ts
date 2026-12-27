@@ -16,7 +16,7 @@ import { ExperienceMemory, type TipContext } from './experience.js';
 import { ContinuousHearing, type HearingAsrAdapter } from './hearing.js';
 import { LivedMemory } from './lived-memory.js';
 import { MediaJournal, type TimedFrame } from './media.js';
-import { ProactiveShareHub } from './proactive-share.js';
+import { ProactiveShareHub, pickShareScreenTitle } from './proactive-share.js';
 import { AppUiStateGraph } from './ui-state-graph.js';
 import { VisualMemoryVault } from './visual-memory.js';
 import { computeRuntimeTelemetry } from './telemetry-metrics.js';
@@ -95,6 +95,12 @@ export interface RuntimeDependencies {
   hearing?: ContinuousHearing;
   asrAdapter?: HearingAsrAdapter;
   desktopAsrAdapter?: HearingAsrAdapter;
+  chatBurst?: {
+    settleStableMs?: number;
+    maxWaitMs?: number;
+    pollMs?: number;
+    watchIntervalMs?: number;
+  };
 }
 type LegacyNotify = (text: string, signal?: AbortSignal) => Promise<unknown>;
 const PLUGIN_VERSION: string = createRequire(import.meta.url)('../package.json').version;
@@ -201,6 +207,18 @@ export class Runtime {
   private screenChangesSinceLastDecision = 0;
   private lastTimelineChangeCount: number | null = null;
   private inThinkingPhase = false;
+  private chatBurstOptions: {
+    settleStableMs: number;
+    maxWaitMs: number;
+    pollMs: number;
+    watchIntervalMs: number;
+  };
+  private recentChatInterrupts: number[] = [];
+  private sleepingChatBaseline: {
+    package: string;
+    changeCount: number;
+    sha: string | null | undefined;
+  } | null = null;
   private suspendedIntent: {
     goalId?: string | null;
     goalTitle?: string;
@@ -218,6 +236,12 @@ export class Runtime {
     const dependencies = typeof dependenciesOrNotify === 'function' ? {} : dependenciesOrNotify;
     this.notify = typeof dependenciesOrNotify === 'function' ? dependenciesOrNotify : undefined;
     this.localAsrConfigured = dependencies.asrAdapter !== undefined;
+    this.chatBurstOptions = {
+      settleStableMs: dependencies.chatBurst?.settleStableMs ?? 1200,
+      maxWaitMs: dependencies.chatBurst?.maxWaitMs ?? 5500,
+      pollMs: dependencies.chatBurst?.pollMs ?? 300,
+      watchIntervalMs: dependencies.chatBurst?.watchIntervalMs ?? 700,
+    };
     this.tapPractice = new TapPractice(store);
     this.safety = new Safety(store);
     this.notebook = new LifeNotebook(store);
@@ -320,14 +344,26 @@ export class Runtime {
           const carryKinds: ReadonlySet<Action['kind']> = new Set([
             'swipe',
             'scroll',
+            'fling',
+            'edge_swipe',
             'tap',
             'double_tap',
+            'multi_tap',
             'long_press',
             'gesture',
+            'multi_gesture',
+            'two_finger_swipe',
+            'rotate_gesture',
+            'pinch_zoom',
+            'drag_slider',
             'key',
+            'system_action',
+            'set_orientation',
+            'action_sequence',
             'compose_text',
             'clear_text',
             'replace_text',
+            'text_select',
             'hide_keyboard',
             'wait',
             'text',
@@ -510,6 +546,39 @@ export class Runtime {
       )
         this.syncHearing();
       if (
+        !this.busy &&
+        this.phase === 'sleeping' &&
+        this.mode() === 'running' &&
+        this.isForegroundChatWindow(this.lastObservation) &&
+        this.device.timelineStatus
+      ) {
+        const st = await this.device.timelineStatus().catch(() => null);
+        if (st?.active) {
+          const changeCount =
+            typeof st.contentChangeCount === 'number' ? st.contentChangeCount : st.changeCount;
+          const sha = st.contentLatestSha !== undefined ? st.contentLatestSha : st.latestSha;
+          if (typeof changeCount === 'number') {
+            const pkg = this.lastObservation!.package;
+            if (!this.sleepingChatBaseline || this.sleepingChatBaseline.package !== pkg) {
+              this.sleepingChatBaseline = { package: pkg, changeCount, sha };
+            } else {
+              const shaChanged =
+                !this.sleepingChatBaseline.sha || !sha || sha !== this.sleepingChatBaseline.sha;
+              if (changeCount > this.sleepingChatBaseline.changeCount && shaChanged) {
+                this.sleepingChatBaseline = null;
+                this.store.set('sleepUntil', null);
+                this.phase = 'running';
+                this.reason = '聊天窗口收到新消息，立刻醒来回复';
+                this.schedule(250);
+                return;
+              }
+            }
+          }
+        }
+      } else if (this.phase !== 'sleeping') {
+        this.sleepingChatBaseline = null;
+      }
+      if (
         !c.allowNotificationAwareness ||
         !c.dataConsent ||
         !c.serial ||
@@ -562,6 +631,175 @@ export class Runtime {
       Math.min(Math.max(delay, 100), 2147483647),
     );
     this.timer.unref?.();
+  }
+  private isForegroundChatWindow(o: Observation | null): boolean {
+    if (!o || !o.connected || o.sensitive) return false;
+    if (!['com.tencent.mm', 'com.tencent.mobileqq'].includes(o.package)) return false;
+    const act = o.screen?.activity ?? '';
+    if (/Finder|SnsTimeLine|ImproveSns|WebView|Game|MiniProgram|AppBrand|VideoPlayer/i.test(act)) {
+      return false;
+    }
+    return o.ui.some(
+      (n) =>
+        n.visible !== false &&
+        !n.password &&
+        (n.editable ||
+          /^(?:按住\s*说话|按住\s*转文字|发送|语音|切换到按住说话)$/.test(
+            (n.text || n.description || '').trim(),
+          )),
+    );
+  }
+  private isPeerTypingVisible(o: Observation): boolean {
+    return o.ui.some(
+      (n) =>
+        n.visible !== false &&
+        /对方正在输入|正在输入中|正在讲话/.test(`${n.text || ''} ${n.description || ''}`),
+    );
+  }
+  /**
+   * Skydive chat burst coalescing: when in a foreground WeChat/QQ chat and either the peer
+   * is still typing or a burst of short messages just landed, wait briefly on the zero-ADB
+   * hardware frame timeline until the screen stays stable so she reads all messages together.
+   */
+  private async settleChatBurst(
+    o: Observation,
+    c: Config,
+    canObserveCurrent: boolean,
+    canUseImage: boolean,
+    signal: AbortSignal,
+  ): Promise<Observation> {
+    if (!this.isForegroundChatWindow(o) || !this.device.timelineStatus) return o;
+    const peerTyping = this.isPeerTypingVisible(o);
+    const initial = await this.device.timelineStatus(signal).catch(() => null);
+    const readContentMetrics = (st: Awaited<ReturnType<NonNullable<DevicePort['timelineStatus']>>>) => {
+      if (!st?.active) return null;
+      const changeCount =
+        typeof st.contentChangeCount === 'number' ? st.contentChangeCount : st.changeCount;
+      const stableMs =
+        typeof st.contentStableMs === 'number' ? st.contentStableMs : st.stableMs;
+      if (typeof changeCount !== 'number') return null;
+      return { changeCount, stableMs };
+    };
+    const initialMetrics = readContentMetrics(initial);
+    if (!initialMetrics) return o;
+    const { settleStableMs, maxWaitMs, pollMs } = this.chatBurstOptions;
+    // Cold-started stream with only the initial frame (e.g. waking from rest onto an existing single message):
+    // don't burn settleStableMs waiting; mid-think watcher will still interrupt if a burst arrives next.
+    if (!peerTyping && typeof initial?.decodedFrames === 'number' && initial.decodedFrames <= 1) {
+      return o;
+    }
+    const stableMs =
+      typeof initialMetrics.stableMs === 'number' ? initialMetrics.stableMs : settleStableMs;
+    if (!peerTyping && stableMs >= settleStableMs) return o;
+
+    const started = Date.now();
+    const baseChanges = initialMetrics.changeCount;
+    let latestChanges = baseChanges;
+    const typingMinWaitMs = Math.min(1200, settleStableMs);
+    while (Date.now() - started < maxWaitMs) {
+      await new Promise<void>((resolve, reject) => {
+        const t = setTimeout(resolve, pollMs);
+        const onAbort = () => {
+          clearTimeout(t);
+          reject(signal.reason ?? new Error('aborted'));
+        };
+        if (signal.aborted) {
+          clearTimeout(t);
+          reject(signal.reason ?? new Error('aborted'));
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+      signal.throwIfAborted();
+      const st = await this.device.timelineStatus(signal).catch(() => null);
+      const metrics = readContentMetrics(st);
+      if (!metrics) break;
+      latestChanges = metrics.changeCount;
+      const curStable = typeof metrics.stableMs === 'number' ? metrics.stableMs : settleStableMs;
+      if (curStable >= settleStableMs && (!peerTyping || Date.now() - started >= typingMinWaitMs)) {
+        break;
+      }
+    }
+    const frameChanges = Math.max(0, latestChanges - baseChanges);
+    if (frameChanges > 0 || peerTyping) {
+      const fresh = await this.screenObservation(
+        canObserveCurrent && (canUseImage || c.perception.ocrEnabled),
+        c,
+        signal,
+        { visionReady: canUseImage },
+      );
+      this.store.event(
+        'chat-burst-coalesced',
+        {
+          package: fresh.package,
+          waitedMs: Date.now() - started,
+          frameChanges,
+          peerTyping,
+        },
+        null,
+        fresh.package,
+      );
+      return fresh;
+    }
+    return o;
+  }
+  private startMidThinkChatWatcher(
+    o: Observation,
+    signal: AbortSignal,
+  ): () => Promise<void> {
+    if (!this.isForegroundChatWindow(o) || !this.device.timelineStatus) return async () => {};
+    const now = Date.now();
+    this.recentChatInterrupts = this.recentChatInterrupts.filter((t) => now - t < 15_000);
+    if (this.recentChatInterrupts.length >= 2) return async () => {};
+
+    let stopped = false;
+    let baseChanges: number | null = null;
+    let baseSha: string | null | undefined;
+    let inFlight: Promise<void> | null = null;
+    const cancelTimer = () => {
+      stopped = true;
+      clearInterval(timer);
+      signal.removeEventListener('abort', cancelTimer);
+    };
+    const check = () => {
+      if (stopped || signal.aborted || !this.inThinkingPhase || this.store.get('inFlight') || inFlight)
+        return;
+      inFlight = (async () => {
+        try {
+          const st = await this.device.timelineStatus?.(signal).catch(() => null);
+          if (stopped || signal.aborted || !this.inThinkingPhase || !st?.active) return;
+          const changeCount =
+            typeof st.contentChangeCount === 'number' ? st.contentChangeCount : st.changeCount;
+          const sha =
+            st.contentLatestSha !== undefined ? st.contentLatestSha : st.latestSha;
+          if (typeof changeCount !== 'number') return;
+          if (baseChanges === null) {
+            baseChanges = changeCount;
+            baseSha = sha;
+            return;
+          }
+          const shaChanged = !baseSha || !sha || sha !== baseSha;
+          if (changeCount > baseChanges && shaChanged) {
+            this.recentChatInterrupts.push(Date.now());
+            cancelTimer();
+            this.interruptThinkingForPriority(
+              'chat-new-bubble',
+              '聊天窗口刚冒出新消息，先看完新气泡再一起回',
+            );
+          }
+        } finally {
+          inFlight = null;
+        }
+      })();
+    };
+    const timer = setInterval(() => check(), this.chatBurstOptions.watchIntervalMs);
+    timer.unref?.();
+    signal.addEventListener('abort', cancelTimer, { once: true });
+    check();
+    return async () => {
+      cancelTimer();
+      await inFlight;
+    };
   }
   private trackScreenStability(o: Observation, nowMs = Date.now()) {
     const combined = `${o.package}|${o.fingerprint}|${o.visualFingerprint ?? ''}`;
@@ -1412,7 +1650,7 @@ export class Runtime {
       }
     }
     const conversationHistory =
-      !summary && !previewCrop ? this.buildDecisionHistory(16, 18000) : undefined;
+      !summary && !previewCrop ? this.buildDecisionHistory(10, 8000) : undefined;
     return requestDecisionModel(this.store, this.model, {
       prompt,
       ...(conversationHistory?.length ? { conversationHistory } : {}),
@@ -1433,8 +1671,8 @@ export class Runtime {
    * 让主决策模型像连续多轮对话一样自然记住刚才看过什么、说过什么、操作了什么以及结果。
    */
   private buildDecisionHistory(
-    maxTurns = 16,
-    maxChars = 18000,
+    maxTurns = 10,
+    maxChars = 8000,
   ): Array<{ role: 'user' | 'assistant'; content: string }> {
     const sinceIso = new Date(Date.now() - 24 * 3600_000).toISOString();
     const rows = (
@@ -1467,6 +1705,13 @@ export class Runtime {
       const out: Record<string, unknown> = { kind: action.kind };
       if (typeof action.package === 'string') out.package = action.package;
       if (typeof action.text === 'string') out.text = redact(action.text).slice(0, 180);
+      if (Array.isArray(action.messages) && action.messages.length >= 2) {
+        out.messages = action.messages
+          .filter((m: unknown): m is string => typeof m === 'string')
+          .slice(0, 4)
+          .map((m: string) => redact(m).slice(0, 100));
+      }
+      if (action.send === true) out.send = true;
       if (typeof action.expectedText === 'string')
         out.expectedText = redact(action.expectedText).slice(0, 100);
       if (typeof action.conversationId === 'string') out.conversationId = action.conversationId;
@@ -1487,6 +1732,36 @@ export class Runtime {
     }
     const turns: TurnPair[] = [];
     let prevResultNote = '';
+    // 折叠连续的 rest 轮次为单条汇总，避免多轮纯“休息/瘫”形成 few-shot 惯性复读
+    let restStreakCount = 0;
+    let restFirstStamp = '';
+    let restLastStamp = '';
+    let restLastPkg: string | null = null;
+    let restLastReason = '';
+    const flushRestStreak = () => {
+      if (restStreakCount <= 0) return;
+      if (restStreakCount === 1) {
+        turns.push({
+          user: `[${restLastStamp} | ${formatPkg(restLastPkg)}] 历史画面轮次（纯文本回顾，无旧图）`,
+          assistant: JSON.stringify({ outcome: 'rest', reason: restLastReason }),
+        });
+      } else {
+        turns.push({
+          user: `[${restFirstStamp}–${restLastStamp} | ${formatPkg(restLastPkg)}] 历史休息区间（已连续休息 ${restStreakCount} 轮，折叠为一条）`,
+          assistant: JSON.stringify({
+            outcome: 'rest',
+            consecutiveRests: restStreakCount,
+            reason: restLastReason,
+          }),
+        });
+      }
+      restStreakCount = 0;
+      restFirstStamp = '';
+      restLastStamp = '';
+      restLastPkg = null;
+      restLastReason = '';
+      prevResultNote = '';
+    };
 
     for (let i = 0; i < rows.length; i++) {
       const ev = rows[i];
@@ -1501,6 +1776,25 @@ export class Runtime {
       const evaluation =
         typeof dec.evaluation === 'string' ? redact(dec.evaluation).trim().slice(0, 220) : '';
       if (!reason && !evaluation) continue;
+
+      const localStamp = new Date(ev.at).toLocaleString('zh-CN', {
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      });
+      const outcome = dec.outcome ?? 'continue';
+      if (outcome === 'rest') {
+        if (restStreakCount === 0) restFirstStamp = localStamp;
+        restStreakCount += 1;
+        restLastStamp = localStamp;
+        restLastPkg = ev.package;
+        restLastReason = reason || evaluation;
+        prevResultNote = '';
+        continue;
+      }
+      flushRestStreak();
 
       let actObj: Record<string, unknown> | undefined;
       let outcomeNote = '';
@@ -1531,18 +1825,11 @@ export class Runtime {
         }
       }
 
-      const localStamp = new Date(ev.at).toLocaleString('zh-CN', {
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false,
-      });
       const userLine =
         `[${localStamp} | ${formatPkg(ev.package)}] 历史画面轮次（纯文本回顾，无旧图）` +
         (prevResultNote ? `。${prevResultNote}` : '');
       const assistantObj: Record<string, unknown> = {
-        outcome: dec.outcome ?? 'continue',
+        outcome,
         reason,
         ...(evaluation ? { evaluation } : {}),
         ...(actObj ? { action: actObj } : {}),
@@ -1550,6 +1837,7 @@ export class Runtime {
       turns.push({ user: userLine, assistant: JSON.stringify(assistantObj) });
       prevResultNote = outcomeNote;
     }
+    flushRestStreak();
 
     const recentTurns = turns.slice(-maxTurns);
     const selected: TurnPair[] = [];
@@ -1732,6 +2020,7 @@ export class Runtime {
     let delay = this.store.config().intervalSeconds * 1000;
     let attentionAtDecision: Set<string> | undefined;
     let discardedObservation = false;
+    let skipIdleMaintenance = false;
     try {
       const c = this.store.config();
       if (!c.serial || !c.dedicatedDeviceConfirmed || !c.dataConsent || !c.models.planning) {
@@ -1889,6 +2178,10 @@ export class Runtime {
         delay = 30000;
         return;
       }
+      if (!canReuseCarried || this.isPeerTypingVisible(o)) {
+        o = await this.settleChatBurst(o, c, canObserveCurrent, canUseImage, ac.signal);
+        ac.signal.throwIfAborted();
+      }
       await this.collectPreRoll(c, ac.signal);
       ac.signal.throwIfAborted();
       this.releaseClosedApprovals();
@@ -1947,6 +2240,7 @@ export class Runtime {
       this.currentVerifiedRecalls = [];
       this.inThinkingPhase = true;
       const thinkPhaseStarted = performance.now();
+      let stopChatWatcher: () => Promise<void> = async () => {};
       let perceived;
       let d;
       try {
@@ -1980,6 +2274,9 @@ export class Runtime {
         this.currentVerifiedRecalls = perceived.verifiedRecalls;
         this.currentAttentionCue = perceived.attentionCue;
         attentionAtDecision = perceived.attentionAtDecision;
+        // Start mid-think watcher only after local synchronous cognition search completes so
+        // event-loop CPU work cannot delay timeline-status heartbeats.
+        stopChatWatcher = this.startMidThinkChatWatcher(o, ac.signal);
         d = await thinkTick(
           {
             store: this.store,
@@ -1994,6 +2291,7 @@ export class Runtime {
         );
       } finally {
         this.inThinkingPhase = false;
+        await stopChatWatcher();
       }
       this.lastThinkMs = performance.now() - thinkPhaseStarted;
       this.screenChangesSinceLastDecision = 0;
@@ -2102,25 +2400,12 @@ export class Runtime {
       if (!o.sensitive && !this.safety.hasCredentialInput(o)) {
         const mood = d.life?.mood || d.mood || this.store.life().mood || '好奇';
         const pickScreenTitle = () => {
-          const visible = o.ui
-            .filter((n) => n.visible !== false && !n.password)
-            .map((n) => (n.text || n.description || '').replace(/\s+/g, ' ').trim())
-            .filter(
-              (t) =>
-                t.length >= 4 &&
-                t.length <= 42 &&
-                !/^\d+[:.]\d+$|^\d+%$/.test(t) &&
-                !/^\d+%[,，\s]*进度条|^进度条$|^播放$|^暂停$|^返回$|^关闭$|^登录|第\s*\d+\s*个标签|共\s*\d+\s*个/.test(
-                  t,
-                ),
-            );
-          if (visible[0]) return visible[0];
           const app = (
             this.store.get<Array<{ package: string; label?: string }>>('installedApps') ?? []
           )
             .find((a) => a.package === o.package)
             ?.label?.trim();
-          return app || o.package.split('.').pop() || '刚看到的画面';
+          return pickShareScreenTitle(o.ui, app || o.package.split('.').pop() || '刚看到的画面');
         };
         if (d.mediaReflection?.summary && d.mediaReflection.summary.trim().length >= 8) {
           const rawSummary = d.mediaReflection.summary.trim();
@@ -2201,13 +2486,35 @@ export class Runtime {
         const requestedSeconds = Math.min(86400, Math.max(30, d.restSeconds ?? 60));
         const manualWake = this.manualWakeContext();
         const configuredLimit = this.store.config().maxRestSeconds;
-        const seconds = c.freeRoam
-          ? requestedSeconds
+        // 统计本轮之前紧邻的连续 rest 次数（直接查 decision 事件避免被 trace 事件稀释），第 3 轮起指数退避
+        const recentDecisions = this.store.db
+          .prepare("SELECT data FROM events WHERE kind='decision' AND id<? ORDER BY id DESC LIMIT 10")
+          .all(decisionEvent) as Array<{ data: string }>;
+        let priorRests = 0;
+        for (const row of recentDecisions) {
+          let parsed: { outcome?: string } | null = null;
+          try {
+            parsed = JSON.parse(row.data);
+          } catch {
+            break;
+          }
+          if (parsed?.outcome === 'rest') priorRests++;
+          else break;
+        }
+        const backoffFloor =
+          priorRests >= 2 && (c.freeRoam || !manualWake)
+            ? Math.min(900, 120 * 2 ** Math.min(3, priorRests - 2))
+            : 0;
+        let seconds = c.freeRoam
+          ? Math.max(requestedSeconds, backoffFloor)
           : Math.min(
               requestedSeconds,
               configuredLimit,
               manualWake?.maxRestSeconds ?? configuredLimit,
             );
+        if (!c.freeRoam && backoffFloor > 0) {
+          seconds = Math.max(seconds, Math.min(backoffFloor, configuredLimit));
+        }
         if (seconds < requestedSeconds)
           this.store.event(manualWake ? 'manual-wake-rest-shortened' : 'routine-rest-shortened', {
             requestedSeconds,
@@ -2215,6 +2522,14 @@ export class Runtime {
             configuredLimit,
             activeUntil: manualWake?.activeUntil ?? null,
           });
+        else if (seconds > requestedSeconds)
+          this.store.event('rest-backoff-applied', {
+            priorRests,
+            requestedSeconds,
+            restSeconds: seconds,
+          });
+        // 仅首次进入 rest 时顺带触发后台记忆整理；连续空休期间不重复拉起 summary 整理
+        if (priorRests >= 1) skipIdleMaintenance = true;
         this.rest(
           seconds,
           seconds < requestedSeconds
@@ -2222,6 +2537,7 @@ export class Runtime {
               ? '刚被叫醒，先等一小会儿再看做什么'
               : '按设置缩短了休息时间，稍后再接着活动'
             : d.reason,
+          !skipIdleMaintenance,
         );
         return;
       }
@@ -2291,6 +2607,16 @@ export class Runtime {
         acknowledge,
       );
       if (nextDelay !== undefined) delay = nextDelay;
+      // After composing a chat draft in a foreground chat window, proceed immediately to send
+      // while the post-action screenshot is still fresh in carryOverObservation.
+      if (
+        d.action.kind === 'compose_text' &&
+        d.action.send !== true &&
+        outcome.kind === 'executed' &&
+        this.isForegroundChatWindow(o)
+      ) {
+        delay = Math.min(delay, 300);
+      }
     } catch (e) {
       if (this.mode() !== 'running' || epoch !== this.epoch) return;
       const handled = handleRuntimeTickError(
@@ -2356,7 +2682,7 @@ export class Runtime {
       this.busy = false;
       if (this.operation === ac) this.operation = undefined;
       this.schedule(delay);
-      if (!discardedObservation) this.queueMemoryMaintenance();
+      if (!discardedObservation && !skipIdleMaintenance) this.queueMemoryMaintenance();
     }
   }
   private async executeApprovedTickAction(
@@ -2514,8 +2840,9 @@ export class Runtime {
       this.returnToAutonomous(g.source);
     }
   }
-  private rest(seconds: number, reason: string) {
+  private rest(seconds: number, reason: string, queueMaintenance = true) {
     const wakeAt = new Date(Date.now() + seconds * 1000).toISOString();
+    this.sleepingChatBaseline = null;
     this.store.set('sleepUntil', wakeAt);
     this.store.set('wakeAt', wakeAt);
     this.store.set('activeSince', wakeAt);
@@ -2525,7 +2852,7 @@ export class Runtime {
     const event = this.store.event('rest', { wakeAt, reason: this.reason });
     this.livedMemory.recordRest(event, wakeAt, this.reason, this.lastObservation ?? undefined);
     // Quiet rest intervals are ideal for resuming checkpointed background reflection.
-    this.queueMemoryMaintenance();
+    if (queueMaintenance) this.queueMemoryMaintenance();
   }
   addHumanGoal(title: string) {
     this.captureSuspendedIntent('owner-goal');

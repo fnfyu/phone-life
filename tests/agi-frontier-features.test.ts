@@ -692,3 +692,187 @@ test('free-roam decision prompt strips redundant interpretations, pointer shells
     }
   });
 });
+
+test('consecutive rest streak collapses history turns and applies exponential sleep backoff in freeRoam', async () => {
+  await withStore(async (store) => {
+    store.saveConfig({
+      ...defaultConfig,
+      serial: 'FIXTURE',
+      dataConsent: true,
+      dedicatedDeviceConfirmed: true,
+      freeRoam: true,
+      models: { planning: { provider: 'fixture', model: 'decision' }, vision: null, summary: null },
+    });
+    store.set('maintenanceDay', new Date().toISOString().slice(0, 10));
+    store.set('lastBackup', new Date().toISOString());
+    store.set('installedAppsAt', new Date().toISOString());
+    store.set('installedApps', [{ package: 'com.example.piliplus', label: 'PiliPlus' }]);
+
+    const histories: Array<Array<{ role: 'user' | 'assistant'; content: string }> | undefined> = [];
+    const sleepSeconds: number[] = [];
+    const obs: Observation = {
+      serial: 'FIXTURE',
+      connected: true,
+      package: 'com.example.piliplus',
+      battery: 90,
+      temperature: 25,
+      width: 1080,
+      height: 2408,
+      observedAt: new Date().toISOString(),
+      fingerprint: 'pili-idle',
+      ui: [],
+    };
+    const runtime = new Runtime(
+      store,
+      {
+        status: async () => obs,
+        observe: async () => obs,
+        execute: async () => ({ acknowledged: true }),
+        abort() {},
+      },
+      {
+        catalog: () => [],
+        resolve: () => null,
+        visionReady: () => false,
+        generate: async (input) => {
+          histories.push(input.conversationHistory);
+          return {
+            text: JSON.stringify({ outcome: 'rest', reason: '瘫。' }),
+            inputTokens: 1,
+            outputTokens: 1,
+            usageKnown: true,
+          };
+        },
+      },
+    );
+    try {
+      runtime.control('running');
+      for (let i = 0; i < 4; i++) {
+        store.set('sleepUntil', null);
+        await runtime.tick();
+        const wakeAt = Date.parse(store.get<string>('sleepUntil') ?? '');
+        sleepSeconds.push(Math.round((wakeAt - Date.now()) / 1000));
+      }
+      // 第 1、2 轮维持默认 60s；第 3 轮退避至 120s，第 4 轮退避至 240s
+      assert.ok(sleepSeconds[0] >= 55 && sleepSeconds[0] <= 65, `1st rest: ${sleepSeconds[0]}s`);
+      assert.ok(sleepSeconds[1] >= 55 && sleepSeconds[1] <= 65, `2nd rest: ${sleepSeconds[1]}s`);
+      assert.ok(sleepSeconds[2] >= 115 && sleepSeconds[2] <= 125, `3rd rest: ${sleepSeconds[2]}s`);
+      assert.ok(sleepSeconds[3] >= 235 && sleepSeconds[3] <= 245, `4th rest: ${sleepSeconds[3]}s`);
+
+      // 第 4 轮看到的对话历史中，前 3 轮连续 rest 被折叠成单条（2 条消息），不形成多轮复读
+      const fourthHistory = histories[3] ?? [];
+      assert.equal(fourthHistory.length, 2);
+      assert.match(fourthHistory[0].content, /已连续休息 3 轮/);
+      assert.match(fourthHistory[1].content, /"consecutiveRests":3/);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+});
+
+test('LivedMemory deduplicates consecutive rest moments and bounds workingMemory size', async () => {
+  await withStore((store) => {
+    store.saveConfig({ ...store.config(), serial: 'FIXTURE' });
+    let clock = Date.parse('2026-12-25T05:00:00.000Z');
+    const lived = new LivedMemory(store, () => clock);
+    const bigText = '列表页长文本内容'.repeat(90);
+    const obs: Observation = {
+      serial: 'FIXTURE',
+      connected: true,
+      package: 'com.example.piliplus',
+      battery: 90,
+      temperature: 25,
+      width: 1080,
+      height: 2408,
+      observedAt: new Date(clock).toISOString(),
+      fingerprint: 'pili-1',
+      ui: [
+        {
+          id: 'u1',
+          text: bigText,
+          description: '',
+          resourceId: 'body',
+          className: 'TextView',
+          package: 'com.example.piliplus',
+          bounds: [0, 100, 1080, 500],
+          clickable: false,
+          editable: false,
+          password: false,
+        },
+      ],
+    };
+    for (let i = 1; i <= 6; i++) {
+      clock += 60_000;
+      lived.recordRest(i, new Date(clock + 60_000).toISOString(), '瘫。' + i, {
+        ...obs,
+        observedAt: new Date(clock).toISOString(),
+      });
+    }
+    const ctx = lived.context({ ...obs, observedAt: new Date(clock).toISOString() }, null);
+    const rests = ctx.recent.filter((m) => m.kind === 'rest');
+    assert.equal(rests.length, 1);
+    assert.equal(rests[0].reason, '瘫。6');
+    assert.ok((rests[0].scene?.text.length ?? 0) <= 180);
+    assert.ok(JSON.stringify(ctx).length < 10_000);
+  });
+});
+
+test('companion can rename, rewrite recovery rules, and retire living skills directly and via dreamCycle', async () => {
+  await withStore(async (store) => {
+    const agi = new AgiCognitionEngine(store);
+    const s1 = agi.applySkillProposal(
+      {
+        package: 'com.example.piliplus',
+        name: 'piliplus_comment_compose',
+        triggerCondition: '在 PiliPlus 评论区写评论',
+        steps: ['点评论框', '输入文字', '点发布'],
+        recoveryRules: ['旧避坑条1', '旧避坑条2'],
+      },
+      'com.example.piliplus',
+    )!;
+    const s2 = agi.applySkillProposal(
+      {
+        package: 'com.vivo.browser',
+        name: '避坑：蓝宝石观察窗短片播完自动切到下一条',
+        triggerCondition: '看某条蓝宝石短片时',
+        steps: ['不要重复翻找'],
+      },
+      'com.vivo.browser',
+    )!;
+
+    // 1. 自主改名 + 重写避坑规则
+    const renamed = agi.applySkillProposal(
+      {
+        id: s1.id,
+        name: 'PiliPlus评论安全发送',
+        recoveryRules: ['未登录弹窗直接返回，不反复点发布'],
+      },
+      'com.example.piliplus',
+    )!;
+    assert.equal(renamed.name, 'PiliPlus评论安全发送');
+    assert.deepEqual(renamed.recoveryRules, ['未登录弹窗直接返回，不反复点发布']);
+
+    // 2. 夜间复盘 dreamCycle 看到 activeSkills 后淘汰一次性事件技能 s2
+    let capturedDreamPrompt = '';
+    await agi.runDreamCycle(
+      async (prompt) => {
+        capturedDreamPrompt = prompt;
+        return JSON.stringify({
+          counterfactualLessons: [],
+          retireSkills: [{ id: s2.id, reason: '一次性具体视频事件，不具跨次复用价值' }],
+          dreamNarrative: '清理了杂乱的小纸条。',
+          morningSpark: '明天轻松逛逛。',
+        });
+      },
+      'test/model',
+    );
+    assert.ok(capturedDreamPrompt.includes(s2.id));
+    assert.equal(agi.listSkills('com.vivo.browser', 20).some((s) => s.id === s2.id), false);
+    assert.ok(store.events(20).some((e) => e.kind === 'living-skill-retired-by-dream'));
+
+    // 3. 日常决策中直接传 { id, status: 'retired' } 主动退役 s1
+    const retired = agi.applySkillProposal({ id: s1.id, status: 'retired' }, 'com.example.piliplus')!;
+    assert.equal(retired.status, 'retired');
+    assert.equal(agi.skillsContextForPackage('com.example.piliplus', 10).some((s) => s.id === s1.id), false);
+  });
+});

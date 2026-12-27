@@ -8,14 +8,16 @@
 - **管理界面与设置重组**：主导航精简为 6 个页面（概览、日记、时间线、长期记忆、记忆星图、设置），设置页重整为 4 组（伙伴设定、设备连接、模型与配额、权限与社交）；新增小纸条信箱、好奇心种子、剪贴手账/每日明信片、外部世界感知源（天气/RSS/GitHub）与体感遥测面板（旧版认知检查、MCP 授权、屏幕诊断与素材面板保留后端 RPC 与源码，当前未挂载到主导航）。
 - **模型接入扩展**：支持自定义 Chat Completions 连接（含代理与快捷预设）、ChatGPT 订阅（本机 Codex）、Antigravity / Gemini 订阅（本机 `agy` CLI）、API 订阅（含本机 Get It For Free 网关，密钥存于 `api-subscription-key.json`）与独立视觉端点。注：开启 `freeRoam`（自由生活模式）现跳过本地每日请求/Token/费用上限，仍保留上游额度耗尽时的自动暂停。
 - **认知记忆、演进引擎与本地 MCP**：在 E5 语义认知记忆基础上，新增三阶段只读记忆查证员（`MemoryAgent` / `recall` 动作）、Cytoscape 记忆星图、L1 核心记忆块、双时间线事实、活体技能、夜间做梦与反事实复盘、视觉记忆相册、App 界面状态图、世界模型惊奇度校准、长期评测、自我演化与代码自迭代流水线，以及独立本地记忆 MCP 服务（`lib/memory-mcp.js` + `/memory-api/*`）。
-- **Android 0.9.0 桥接与媒体/声音能力**：手机端组件升级至 `0.9.0`（`versionCode 9`），新增本地 Unix Socket 观察长连接（`UiLocalSocketServer`）、硬件 H.264 屏幕流（`ScreenStreamDaemon`）、连续内部音轨租约（`ContinuousHearingSession`）、真实应用名查询（`AppCatalog`）、双指缩放/滑块拖动与语音条播放；本机 ASR 运行时优先 `sensevoice-small` 并回退 `faster-whisper-small`；新增云端角色说话（百炼 CosyVoice / MiniMax）与唱歌/本地翻唱（Seed-VC + HDemucs / kie.ai Suno / MiniMax Music）及点击落点预览复看。
+- **Android 0.9.0 桥接与媒体/声音能力**：手机端组件升级至 `0.9.0`（`versionCode 9`），新增本地 Unix Socket 观察长连接（`UiLocalSocketServer`）、硬件 H.264 屏幕流（`ScreenStreamDaemon`）、连续内部音轨租约（`ContinuousHearingSession`）、真实应用名查询（`AppCatalog`）、全量手势与系统控制（`ui_pinch`、`ui_drag`、`ui_multi_gesture`、`ui_global_action`、`ui_clipboard_set`/`ui_clipboard_get`）及语音条播放；本机 ASR 运行时优先 `sensevoice-small` 并回退 `faster-whisper-small`；新增云端角色说话（百炼 CosyVoice / MiniMax）与唱歌/本地翻唱（Seed-VC + HDemucs / kie.ai Suno / MiniMax Music）及点击落点预览复看。
+- **全量手机动作、聊天防打断与无缝观影**：扩展 12 类通用手机原语（`multi_tap`、`fling`、`edge_swipe`、`multi_gesture`、`two_finger_swipe`、`rotate_gesture`、`clipboard_set`/`clipboard_get`、`text_select`、`system_action`、`set_orientation` 与受控动作链 `action_sequence`），并同步接入 `Safety`、界面状态图与手动控制面板；新增 `timeline-status` 实时画面变动查询、聊天连发聚合与思考中监听中断（`settleChatBurst` / `startMidThinkChatWatcher`）、休眠中前台聊天即时唤醒、以及视频思考间隔的音画回补（`buildVideoGapRecap`）。
+- **连接稳定性、桌面体验与文档中心**：Codex 订阅支持自动探测本机路径与 Windows 系统代理，直连模型支持 Node 原生 `http/https` 代理传输、稳定前缀缓存切分与跨应用多轮上下文；前端新增应用内确认弹窗（`ConfirmDialogHost`）替代 `window.confirm` 修复 Electron 无边框窗口失焦问题，主动分享气泡增加系统栏标题去噪；建立 [docs/README.md](docs/README.md) 文档中心与 [docs/archive/README.md](docs/archive/README.md) 历史归档，迁移 `docs/context.md` 与 `docs/screen-acceptance.md` 并将私人角色卡归入被 `.gitignore` 排除的 `docs/private/`。
 - 原 Harness 入口和专用测试归档于 `integrations/deepseek-harness/`。
 
 ## 统一屏幕感知与可信执行（0.7.0）
 
 在原生「感知与阅读」中查看实际手机组件/无障碍/OCR/视觉状态，人工观察与语义定位默认不点击；唯一当前目标还需单次确认。单个 Runtime 沿现有 JSONL 链路使用原生节点、同图 OCR 或既有多模态路由，不另起自主控制脑。`tap.target` 为可选兼容字段；未知、过期、歧义和真正被遮挡的目标不猜点。命令确认、有限 UI 后置条件和网络送达分开记录。
 
-当前手机已获主人安装确认，实际0.7.0桥接已连接。自有诊断页经真实 Runtime→Python→原生 ACTION_CLICK 完成计数0→1与回读；重复确认被拒绝，真实模式保持暂停。状态栏跨窗口内容事件、OEM屏幕边缘手势窗口和滚动离屏范围的实机兼容问题已修复，原始会话/代次/刷新/取消保护不放松。详细变更、验证命令、环境与限制统一见 [重点](重点.md) 和 [屏幕协议](docs/screen-protocol.md)。
+当前手机已获主人安装确认，实际0.7.0桥接已连接。自有诊断页经真实 Runtime→Python→原生 ACTION_CLICK 完成计数0→1与回读；重复确认被拒绝，真实模式保持暂停。状态栏跨窗口内容事件、OEM屏幕边缘手势窗口和滚动离屏范围的实机兼容问题已修复，原始会话/代次/刷新/取消保护不放松。详细变更、验证命令、环境与限制统一见 [屏幕验收与合同](docs/screen-acceptance.md) 和 [屏幕协议](docs/screen-protocol.md)。
 
 ## 认知记忆成品（构建标识 0.6.0）
 
@@ -228,7 +230,7 @@ $env:HF_TOKEN = 'hf_你的token'
 - **个人素材与表达**：自己的图片/表情/文件/合成语音文件，来源和可分享范围可查。通过真实QQ/微信分享界面核对收件人与预览再发送；打开分享界面不等于发送成功。合成音频文件不是QQ/微信语音气泡，后者不作未验证承诺。
 - **一次集成更新**：保留0.3.1截图时间／短暂反馈、0.2.2双序列号恢复不重放、角色关系、预算与暂停。普通探索不逐次询问；支付仍逐次确认，凭据不代输。
 
-实现及验收说明见 `docs/changes/phone-life/autonomous-life.md`；系统授权和实际应用兼容性须真机核实，编译通过不是验收完成。
+实现及验收说明见 [docs/archive/changes/phone-life/autonomous-life.md](docs/archive/changes/phone-life/autonomous-life.md)；系统授权和实际应用兼容性须真机核实，编译通过不是验收完成。
 
 ## 0.3.0 生活闭环（历史基础）
 

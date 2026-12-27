@@ -648,6 +648,27 @@ class ScreenObservationTests(unittest.TestCase):
             cr.dispatch('observe', {'serial': SERIAL, 'includeScreenshot': True, 'freeRoam': False, 'dataConsent': True})
         self.assertEqual(err2.exception.code, 'SCREEN_CHANGED')
 
+    def test_crop_region_succeeds_after_standard_observation_ttl(self):
+        fixture = ScreenFixture()
+        controller = Controller(Adb('OFFLINE_FIXTURE_ADB', runner=fixture))
+        obs = controller.dispatch('observe', {'serial': SERIAL, 'includeScreenshot': True, 'freeRoam': True, 'dataConsent': True})
+        obs_id = obs['screen']['observationId']
+        shot_id = obs['screen']['image']['id']
+        # Age the cached observation past standard maxObservationAgeMs (e.g. 45s slow model turn)
+        controller._screen_cache[obs_id]['evidenceStarted'] -= 45.0
+        cropped = controller.dispatch(
+            'crop-region',
+            {'serial': SERIAL, 'observationId': obs_id, 'screenshotId': shot_id, 'region': [100, 100, 900, 900]},
+        )
+        self.assertEqual(cropped['observationId'], obs_id)
+        self.assertTrue(len(cropped['png']) > 20)
+        # Standard cached_observation (for interactive clicks/OCR) must still reject expired entry
+        from android_controller import ControllerError
+        from screen_observation import cached_observation
+        with self.assertRaises(ControllerError) as err:
+            cached_observation(controller, SERIAL, obs_id, shot_id)
+        self.assertEqual(err.exception.code, 'SCREEN_STALE')
+
 
 if __name__ == '__main__':
     unittest.main()

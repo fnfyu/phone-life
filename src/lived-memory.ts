@@ -240,11 +240,11 @@ export class LivedMemory {
   private brief(m: LivedMoment): LivedMoment {
     return {
       ...m,
-      text: m.text?.slice(0, 600),
-      reason: m.reason?.slice(0, 320),
-      verification: m.verification?.slice(0, 200),
-      scene: m.scene ? { ...m.scene, text: m.scene.text.slice(0, 600) } : undefined,
-      after: m.after ? { ...m.after, text: m.after.text.slice(0, 600) } : undefined,
+      text: m.text?.slice(0, 360),
+      reason: m.reason?.slice(0, 200),
+      verification: m.verification?.slice(0, 160),
+      scene: m.scene ? { ...m.scene, text: m.scene.text.slice(0, 180) } : undefined,
+      after: m.after ? { ...m.after, text: m.after.text.slice(0, 180) } : undefined,
       messages: m.messages?.slice(-4).map((v) => ({ ...v, text: v.text.slice(0, 160) })),
       ...(this.store.config().freeRoam && m.kind === 'action'
         ? { ...commandReceipt(m), verification: undefined }
@@ -378,8 +378,10 @@ export class LivedMemory {
     reason: string,
     thread?: ThreadCue | null,
     facts?: CommandFacts,
+    idSuffix?: string,
   ) {
-    const prior = this.get('action:' + eventId);
+    const momentId = 'action:' + eventId + (idSuffix ? ':' + idSuffix : '');
+    const prior = this.get(momentId);
     // Only the CURRENT decision may supply a thread; never inherit a previous peer.
     const scope = prior
       ? { threadId: prior.threadId, title: prior.title }
@@ -424,7 +426,7 @@ export class LivedMemory {
         ? ([action.x, action.y] as [number, number])
         : undefined;
     return this.put({
-      id: 'action:' + eventId,
+      id: momentId,
       eventId,
       at: prior?.at ?? new Date(this.now()).toISOString(),
       day: prior?.day ?? localMemoryDay(this.now()),
@@ -675,7 +677,7 @@ export class LivedMemory {
     const sameCue = this.threadMatcher(o, title ? { id: threadId, title } : undefined, all);
     const isPreviewNoise = (m: LivedMoment) =>
       m.kind === 'screen-reading' && typeof m.text === 'string' && m.text.startsWith('落点复看：');
-    const recent = all
+    const rawRecent = all
       .filter(
         (m) =>
           !isPreviewNoise(m) &&
@@ -683,7 +685,16 @@ export class LivedMemory {
       )
       .sort((a, b) => (a.rest?.resumedAt ?? a.at).localeCompare(b.rest?.resumedAt ?? b.at))
       .slice(-12);
-    const recentIds = new Set(recent.map((m) => m.id));
+    // 连续的 rest 记录只保留最新一条，防止空闲期间重复 rest 占满近期工作记忆
+    const recent: LivedMoment[] = [];
+    for (const m of rawRecent) {
+      if (m.kind === 'rest' && recent.at(-1)?.kind === 'rest') {
+        recent[recent.length - 1] = m;
+      } else {
+        recent.push(m);
+      }
+    }
+    const recentIds = new Set(rawRecent.map((m) => m.id));
     const cues = [
       title ?? '',
       chat?.visible ?? '',
@@ -758,11 +769,11 @@ export class LivedMemory {
       ? []
       : recallReading(this.store, o.serial, this.scene(o), this.now());
     const readingBudget = JSON.stringify(readingRecall).length;
-    const totalWorkingBudget = 24000;
-    const recalled = project(related, Math.max(0, Math.min(8000, totalWorkingBudget - readingBudget))),
+    const totalWorkingBudget = 8000;
+    const recalled = project(related, Math.max(0, Math.min(3000, totalWorkingBudget - readingBudget))),
       recentView = project(
         [...recent].reverse(),
-        Math.max(8000, totalWorkingBudget - readingBudget - JSON.stringify(recalled).length),
+        Math.max(2500, totalWorkingBudget - readingBudget - JSON.stringify(recalled).length),
       ).reverse();
     // 在 QQ/微信 会话列表页或未识别出当前会话标题时，提供近48小时本应用内自己发过的文字片段，
     // 防止模型把列表预览里自己最后发的语句误认成对方发来的新消息（不暴露他人私聊内容或联系人名）。

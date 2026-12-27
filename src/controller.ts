@@ -16,6 +16,63 @@ import { devicePointToImage } from './screen-geometry.js';
 import type { TapPreviewImage } from './tap-practice.js';
 import type { CapturedVideo } from './media.js';
 import { isInstallerPackage, isSystemPackage } from './safety.js';
+
+export function resolveExecuteTimeoutMs(action: Action | undefined, baseMs: number): number {
+  const floor = Math.max(5000, Number.isFinite(baseMs) ? baseMs : 5000);
+  if (!action) return floor;
+  switch (action.kind) {
+    case 'speak':
+      return 150000;
+    case 'listen':
+      return 110000;
+    case 'inspect':
+      return 45000;
+    case 'scroll_until_text':
+      return Math.max(floor, 25000);
+    case 'compose_text':
+      if (Array.isArray(action.messages) && action.messages.length >= 2) {
+        return Math.max(floor, 15000 + action.messages.length * 10000);
+      }
+      return Math.max(floor, 18000);
+    case 'tap_and_type':
+    case 'replace_text':
+    case 'clear_text':
+    case 'text':
+    case 'send_chat':
+      return Math.max(floor, 18000);
+    case 'wait': {
+      const waitMs = Math.min(20000, Math.max(0, Number(action.duration) || 1500));
+      return Math.max(floor, waitMs + 5000);
+    }
+    case 'relaunch':
+      return Math.max(floor, 15000);
+    case 'action_sequence':
+      return Math.max(floor, 25000);
+    case 'multi_tap':
+      return Math.max(floor, 12000);
+    case 'multi_gesture':
+    case 'two_finger_swipe':
+    case 'rotate_gesture':
+    case 'fling':
+    case 'edge_swipe':
+    case 'system_action':
+    case 'set_orientation':
+    case 'clipboard_set':
+    case 'clipboard_get':
+    case 'text_select':
+    case 'drag_slider':
+    case 'pinch_zoom':
+    case 'gesture':
+    case 'scroll':
+    case 'swipe':
+    case 'open_url':
+    case 'launch':
+      return Math.max(floor, 10000);
+    default:
+      return floor;
+  }
+}
+
 export class Controller {
   private videoPeer?: Controller;
   private videoReady?: () => void;
@@ -138,6 +195,8 @@ export class Controller {
         ? observationTimeoutMs
         : method === 'apps'
           ? 15000
+          : method === 'timeline-status'
+            ? 2500
           : method === 'capture-video'
             ? Number(params.duration) * 3 + 15000
             : method === 'cancel-target'
@@ -166,24 +225,47 @@ export class Controller {
                                 ? 25000
                                 : method.startsWith('install-')
                                   ? 125000
-                                  : action?.kind === 'speak'
-                                    ? 150000
-                                    : action?.kind === 'listen'
-                                      ? 110000
-                                      : method === 'semantic-input' || method === 'semantic-send'
-                                        ? Math.max(c.actionTimeoutSeconds * 1000, 15000)
-                                        : this.configuration().actionTimeoutSeconds * 1000;
+                                  : method === 'execute'
+                                    ? resolveExecuteTimeoutMs(action, c.actionTimeoutSeconds * 1000)
+                                    : action?.kind === 'speak'
+                                      ? 150000
+                                      : action?.kind === 'listen'
+                                        ? 110000
+                                        : method === 'semantic-input' || method === 'semantic-send'
+                                          ? Math.max(c.actionTimeoutSeconds * 1000, 15000)
+                                          : this.configuration().actionTimeoutSeconds * 1000;
     return new Promise<T>((resolve, reject) => {
+      const nonDestructive = method === 'timeline-status';
       const timer = setTimeout(() => {
-        this.abort(
-          Object.assign(new Error('设备操作超时：' + method + '（' + timeoutMs + ' ms）'), {
+        const timeoutErr = Object.assign(
+          new Error('设备操作超时：' + method + '（' + timeoutMs + ' ms）'),
+          {
             code: 'CONTROLLER_TIMEOUT',
             method,
             timeoutMs,
-          }),
+          },
         );
+        if (nonDestructive) {
+          const entry = this.pending.get(id);
+          if (entry) {
+            this.pending.delete(id);
+            entry.reject(timeoutErr);
+          }
+          return;
+        }
+        this.abort(timeoutErr);
       }, timeoutMs);
-      const cancel = () => this.abort('设备操作取消');
+      const cancel = () => {
+        if (nonDestructive) {
+          const entry = this.pending.get(id);
+          if (entry) {
+            this.pending.delete(id);
+            entry.reject(new Error('设备操作取消'));
+          }
+          return;
+        }
+        this.abort('设备操作取消');
+      };
       signal?.addEventListener('abort', cancel, { once: true });
       const clean = () => {
         clearTimeout(timer);
@@ -482,14 +564,15 @@ export class Controller {
     sensitivePackages: string[],
     signal?: AbortSignal,
     allowedSensitivePackages: string[] = [],
-    maxFramesOverride?: number,
+    options?: number | { sinceAt?: string; lookbackMs?: number; maxFrames?: number },
   ) {
     const c = this.configuration();
+    const opts = typeof options === 'number' ? { maxFrames: options } : (options ?? {});
     const maxFrames = Math.max(
       4,
       Math.min(
         c.perception.mediaCaptureMaxFrames,
-        maxFramesOverride ?? 12,
+        opts.maxFrames ?? 12,
       ),
     );
     return this.call<CapturedVideo>(
@@ -503,6 +586,8 @@ export class Controller {
         freeRoam: c.freeRoam,
         sensitivePackages,
         allowedSensitivePackages,
+        ...(opts.sinceAt ? { sinceAt: opts.sinceAt } : {}),
+        ...(typeof opts.lookbackMs === 'number' ? { lookbackMs: opts.lookbackMs } : {}),
       },
       signal,
     );
@@ -654,6 +739,25 @@ export class Controller {
   }
   async stopFrames() {
     if (this.child && !this.pending.size) await this.call('stop-frames', {});
+  }
+  async timelineStatus(signal?: AbortSignal) {
+    if (!this.child || this.pending.size) return { active: false };
+    try {
+      return await this.call<{
+        active: boolean;
+        source?: string;
+        decodedFrames?: number;
+        changeCount?: number;
+        latestSha?: string | null;
+        stableMs?: number;
+        contentChangeCount?: number;
+        contentLatestSha?: string | null;
+        contentStableMs?: number;
+        latestAgeMs?: number | null;
+      }>('timeline-status', {}, signal);
+    } catch {
+      return { active: false };
+    }
   }
   async settleTargetCancellation() {
     await this.targetCancel;

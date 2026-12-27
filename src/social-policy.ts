@@ -50,6 +50,8 @@ export function isChatPackage(packageName: string | undefined): boolean {
 /** Only an actual semantic send or share is a social action; composing a draft is not a reply. */
 export function isSocialComposeAction(action: Action, packageName: string | undefined): boolean {
   if (action.kind === 'asset_share' || action.kind === 'voice_message') return true;
+  if (action.kind === 'compose_text' && action.send === true && isChatPackage(packageName))
+    return true;
   return action.kind === 'send_chat' && isChatPackage(packageName);
 }
 

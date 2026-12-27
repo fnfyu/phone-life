@@ -28,6 +28,7 @@ export type SubscriptionStatus = {
   config: SubscriptionConfig;
   signedIn: boolean;
   plan: string | null;
+  detectedPath?: string;
   error?: string;
 };
 

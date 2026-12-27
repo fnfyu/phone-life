@@ -15,7 +15,21 @@ export interface ModelPort {
   visionReady?(selection: Selection | null): boolean | Promise<boolean>;
   audioReady?(selection: Selection | null): boolean | Promise<boolean>;
 }
+export interface TimelineStatus {
+  active: boolean;
+  source?: string;
+  decodedFrames?: number;
+  changeCount?: number;
+  latestSha?: string | null;
+  stableMs?: number;
+  contentChangeCount?: number;
+  contentLatestSha?: string | null;
+  contentStableMs?: number;
+  latestAgeMs?: number | null;
+}
+
 export interface DevicePort {
+  timelineStatus?(signal?: AbortSignal): Promise<TimelineStatus | null>;
   startVideo?(
     duration: number,
     sensitivePackages: string[],
@@ -27,6 +41,7 @@ export interface DevicePort {
     sensitivePackages: string[],
     signal?: AbortSignal,
     allowedSensitivePackages?: string[],
+    options?: number | { sinceAt?: string; lookbackMs?: number; maxFrames?: number },
   ): Promise<CapturedVideo>;
   renderTapPreview?(
     o: Observation,

@@ -100,6 +100,25 @@ export class TapPractice {
     }
     return false;
   }
+  /**
+   * Bottom-bar controls (e.g. chat Send button at y >= 0.78) stay anchored at the exact same
+   * screen coordinates even as chat bubbles scroll above them and change full-screen layout.
+   */
+  familiarFixedBottomAnchor(placement: TapPlacement): boolean {
+    if (placement.point.y < 0.78) return false;
+    for (const trial of this.trials()) {
+      const p = trial.tapPlacement;
+      if (
+        !p ||
+        p.key !== placement.key ||
+        Math.hypot(p.point.x - placement.point.x, p.point.y - placement.point.y) > 0.025
+      )
+        continue;
+      if (trial.tapOutcome?.hit === false) return false;
+      if (trial.businessEvidence?.verified || trial.tapOutcome?.hit === true) return true;
+    }
+    return false;
+  }
   pending() {
     const trial = this.trials().find((t) => t.tapPlacement && t.resultEventId);
     if (!trial || trial.tapOutcome) return;
