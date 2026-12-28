@@ -6,7 +6,11 @@ import { join } from 'node:path';
 import { Runtime, type DevicePort, type ModelPort } from '../src/runtime.js';
 import { Store } from '../src/store.js';
 import { resolveExecuteTimeoutMs } from '../src/controller.js';
-import { ProactiveShareHub, pickShareScreenTitle } from '../src/proactive-share.js';
+import {
+  ProactiveShareHub,
+  isChromeUiTitle,
+  pickShareScreenTitle,
+} from '../src/proactive-share.js';
 import { parseAction, Safety } from '../src/safety.js';
 import { TapPractice } from '../src/tap-practice.js';
 import { performRuntimeAction } from '../src/runtime-perform.js';
@@ -360,6 +364,9 @@ test('pickShareScreenTitle and ProactiveShareHub filter browser/player chrome ti
 
   const { dir, store } = makeStore();
   try {
+    assert.equal(isChromeUiTitle('11.7万本场点赞'), true);
+    assert.equal(isChromeUiTitle('17.2万 人气'), true);
+
     const hub = new ProactiveShareHub(store, { cooldownMs: 0 });
     const item = hub.propose({
       kind: 'media-highlight',
@@ -370,6 +377,62 @@ test('pickShareScreenTitle and ProactiveShareHub filter browser/player chrome ti
     });
     assert.ok(item);
     assert.equal(item.title, '刚发现的好东西');
+
+    // Clear prior share from uncapped hub so wall-clock vs fakeNow clocks do not collide
+    store.set('proactiveSharesV1', []);
+    let fakeNow = 1_700_000_000_000;
+    const boundedHub = new ProactiveShareHub(store, { cooldownMs: 60_000, now: () => fakeNow });
+    const live1 = boundedHub.propose({
+      kind: 'media-highlight',
+      package: 'com.ss.android.ugc.aweme',
+      title: '11.7万本场点赞',
+      message: '江苏第一、广东第二，弹幕都在喊别摇人',
+    });
+    assert.ok(live1);
+    assert.equal(live1.title, '刚发现的好东西');
+
+    // Past cooldown (6 min), same livestream fallback title / overlapping chatter is suppressed for 20 min
+    fakeNow += 6 * 60_000;
+    assert.equal(
+      boundedHub.propose({
+        kind: 'media-highlight',
+        package: 'com.ss.android.ugc.aweme',
+        title: '17.2万本场点赞',
+        message: '赛程还在跑，北京第三，江苏依然领跑',
+      }),
+      null,
+    );
+
+    // Genuinely different topic with a real title still goes through
+    const origami = boundedHub.propose({
+      kind: 'media-highlight',
+      package: 'com.ss.android.ugc.aweme',
+      title: '手工折纸小鲸鱼教程',
+      message: '用一张正方形彩纸折出立体小鲸鱼',
+    });
+    assert.ok(origami);
+
+    // Different title but high message overlap on same package within 20 min is also suppressed
+    fakeNow += 6 * 60_000;
+    assert.equal(
+      boundedHub.propose({
+        kind: 'media-highlight',
+        package: 'com.ss.android.ugc.aweme',
+        title: '折纸教程第二弹',
+        message: '用一张正方形彩纸折出立体小鲸鱼的尾巴细节',
+      }),
+      null,
+    );
+
+    // Non-media-highlight (scrapbook) on the same package is still allowed
+    assert.ok(
+      boundedHub.propose({
+        kind: 'scrapbook',
+        package: 'com.ss.android.ugc.aweme',
+        title: '手账金句',
+        message: '收下一句今晚格外喜欢的话',
+      }),
+    );
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

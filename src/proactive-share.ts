@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { computeTextOverlap } from './life-rhythm.js';
 import { type Store, redact } from './store.js';
 
 export type ProactiveShareKind =
@@ -39,10 +40,11 @@ const MAX_SHARES = 12;
 const MAX_THUMB_B64_CHARS = 900_000; // ~675 KB PNG data cap (covers 540px phone screenshots)
 const DEFAULT_COOLDOWN_MS = 5 * 60_000;
 const DEDUP_WINDOW_MS = 30 * 60_000;
+const SAME_APP_MEDIA_WINDOW_MS = 20 * 60_000;
 const UNREAD_TTL_MS = 30 * 60_000;
 
 const CHROME_UI_TITLE_RE =
-  /^(?:\d+[:.]\d+|\d+%|\d+%[,，\s]*进度条|已加载\s*\d+%|加载\s*\d+%|进度条|播放|暂停|重新播放|重播|继续播放|跳过片头|返回|关闭|登录|注册|取消|确定|完成|更多|分享|收藏|点赞|评论|投币|转发|关注|已关注|刷新|搜索|全屏|小窗播放|倍速|清晰度|弹幕设置|静音|取消静音|缓存|投屏|加载中|正在加载|正在缓冲|正在打开|正在跳转|页面加载中|网络异常|展开更多|收起|换一换|网页防护|安全网址|安全访问|隐私保护|无痕浏览|大家都在搜|搜索历史|热门搜索|猜你想搜|搜索或输入网址|请输入搜索内容|输入网址|更多选项|新建标签页|添加书签|复制链接|打开\s*App|打开客户端|立即下载|去下载|去打开|下载\s*App)$/i;
+  /^(?:\d+[:.]\d+|\d+%|\d+%[,，\s]*进度条|已加载\s*\d+%|加载\s*\d+%|进度条|播放|暂停|重新播放|重播|继续播放|跳过片头|返回|关闭|登录|注册|取消|确定|完成|更多|分享|收藏|点赞|评论|投币|转发|关注|已关注|刷新|搜索|全屏|小窗播放|倍速|清晰度|弹幕设置|静音|取消静音|缓存|投屏|加载中|正在加载|正在缓冲|正在打开|正在跳转|页面加载中|网络异常|展开更多|收起|换一换|网页防护|安全网址|安全访问|隐私保护|无痕浏览|大家都在搜|搜索历史|热门搜索|猜你想搜|搜索或输入网址|请输入搜索内容|输入网址|更多选项|新建标签页|添加书签|复制链接|打开\s*App|打开客户端|立即下载|去下载|去打开|下载\s*App|\d+(?:\.\d+)?[万亿]?\s*(?:本场点赞|点赞|人气|在线|观看|热度|人看过|人在看))$/i;
 
 const CHROME_UI_SUBSTR_RE =
   /第\s*\d+\s*个标签|共\s*\d+\s*个|进度条|网页防护|安全防护|搜索或输入网址/;
@@ -161,6 +163,26 @@ export class ProactiveShareHub {
     const newest = existing[0];
     if (newest && currentNow - Date.parse(newest.at) < this.cooldownMs()) return null;
 
+    const resolvedTitle = title || '刚发现的好东西';
+    if (input.kind === 'media-highlight' && this.cooldownMs() > 0 && pkg) {
+      const normalizedTitle = resolvedTitle.toLowerCase();
+      const recentSameAppMedia = existing.filter(
+        (item) =>
+          item.kind === 'media-highlight' &&
+          item.package === pkg &&
+          currentNow - Date.parse(item.at) < SAME_APP_MEDIA_WINDOW_MS,
+      );
+      if (
+        recentSameAppMedia.some(
+          (item) =>
+            item.title.trim().toLowerCase() === normalizedTitle ||
+            computeTextOverlap(item.message, message) >= 0.35,
+        )
+      ) {
+        return null;
+      }
+    }
+
     const dedupKey = createHash('sha256')
       .update(`${pkg}|${title.toLowerCase()}|${message.slice(0, 48).toLowerCase()}`)
       .digest('hex')
@@ -187,7 +209,7 @@ export class ProactiveShareHub {
       at: new Date(currentNow).toISOString(),
       kind: input.kind,
       package: pkg,
-      title: title || '刚发现的好东西',
+      title: resolvedTitle,
       message,
       mood,
       ...(thumbnailDataUrl ? { thumbnailDataUrl } : {}),

@@ -3,9 +3,20 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, normalize, relative, resolve } from 'node:path';
 import { parseDecisionJson } from './model-response.js';
+import { humanAppName } from './client-format.js';
 import { redact, type Store } from './store.js';
 
 const HOUR = 3_600_000;
+const OWNER_FEEDBACK_KEY = 'ownerFeedbackQueueV1';
+const OWNER_FEEDBACK_COOLDOWN_MS = 14 * 24 * HOUR;
+const MAX_OWNER_FEEDBACK_ITEMS = 40;
+const PHONE_FRICTION_KINDS = new Set([
+  'action-error',
+  'target-unresolved',
+  'experience-tip-stale',
+  'social-send-blocked',
+]);
+const TRANSIENT_NOISE_RE = /budget|quota|429|503|aborted|model_unavailable|network/i;
 const PROTECTED_FILES = new Set([
   'src/safety.ts',
   'src/memory-access.ts',
@@ -52,6 +63,44 @@ export interface PainPointCluster {
   sampleReason: string;
   eventIds: number[];
   lastAt: string;
+}
+
+export interface OwnerFeedbackItem {
+  id: string;
+  fingerprint: string;
+  source: 'runtime-friction' | 'companion-wish';
+  summary: string;
+  package?: string | null;
+  count: number;
+  status: 'pending' | 'reported' | 'dismissed';
+  createdAt: string;
+  updatedAt: string;
+  reportedAt?: string;
+}
+
+function describePainPointForOwner(cluster: PainPointCluster): string {
+  const appLabel =
+    cluster.package && cluster.package !== '*' ? humanAppName(cluster.package) : '手机操作';
+  const reason = cluster.sampleReason || '';
+  if (/设备操作超时/.test(reason)) {
+    return `${appLabel} 最近执行操作超时了 ${cluster.count} 次（旧手机响应偏慢时容易超时），用着有点卡。`.slice(0, 160);
+  }
+  if (/provide nodeid or visual focus/i.test(reason)) {
+    return `${appLabel} 里自动填字老撞车报错（控件和坐标同时传了），写不进去字。`.slice(0, 160);
+  }
+  if (/observation expired|screen_stale/i.test(reason)) {
+    return `${appLabel} 里想点或看的时候老提示画面过期，得重看一轮。`.slice(0, 160);
+  }
+  if (cluster.kind === 'target-unresolved') {
+    return `${appLabel} 里有按钮或入口经常认不出来（遇到 ${cluster.count} 次），老点不准。`.slice(0, 160);
+  }
+  if (cluster.kind === 'experience-tip-stale') {
+    return `${appLabel} 之前记下的操作窍门连续失效了（${cluster.count} 次），可能软件改版或不太顺手。`.slice(0, 160);
+  }
+  if (cluster.kind === 'social-send-blocked') {
+    return `${appLabel} 发消息连着被拦了 ${cluster.count} 次，沟通不太顺。`.slice(0, 160);
+  }
+  return `${appLabel} 最近连续出错 ${cluster.count} 次：${reason.slice(0, 80)}`.slice(0, 160);
 }
 
 export interface PatchEdit {
@@ -348,6 +397,182 @@ export class SelfIterationPipeline {
     return req;
   }
 
+  listOwnerFeedback(limit = 20): OwnerFeedbackItem[] {
+    const raw = this.store.get<OwnerFeedbackItem[]>(OWNER_FEEDBACK_KEY);
+    if (!Array.isArray(raw)) return [];
+    return raw.slice(0, Math.max(1, Math.min(MAX_OWNER_FEEDBACK_ITEMS, limit)));
+  }
+
+  pendingOwnerFeedback(
+    limit = 2,
+  ): Array<{ id: string; source: OwnerFeedbackItem['source']; summary: string; count: number; since: string }> {
+    const items = this.listOwnerFeedback(MAX_OWNER_FEEDBACK_ITEMS).filter(
+      (item) => item.status === 'pending',
+    );
+    items.sort((a, b) => {
+      if (a.source !== b.source) return a.source === 'companion-wish' ? -1 : 1;
+      return b.count - a.count || b.updatedAt.localeCompare(a.updatedAt);
+    });
+    return items.slice(0, Math.max(1, limit)).map((item) => ({
+      id: item.id,
+      source: item.source,
+      summary: item.summary,
+      count: item.count,
+      since: item.createdAt,
+    }));
+  }
+
+  /** Zero-LLM sync: clusters recurring phone usage friction into owner-facing feedback with 14-day cooldown dedup. */
+  syncOwnerFeedback(windowHours = 72, minCount = 3): OwnerFeedbackItem[] {
+    const clusters = this.minePainPoints(windowHours, minCount).filter(
+      (c) => PHONE_FRICTION_KINDS.has(c.kind) && !TRANSIENT_NOISE_RE.test(c.sampleReason),
+    );
+    if (!clusters.length) return [];
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const queue = this.listOwnerFeedback(MAX_OWNER_FEEDBACK_ITEMS);
+    const added: OwnerFeedbackItem[] = [];
+    let mutated = false;
+
+    for (const cluster of clusters) {
+      const existingIdx = queue.findIndex((item) => item.fingerprint === cluster.key);
+      if (existingIdx >= 0) {
+        const existing = queue[existingIdx];
+        if (existing.status === 'pending') {
+          const nextSummary = describePainPointForOwner(cluster);
+          if (existing.count !== cluster.count || existing.summary !== nextSummary) {
+            queue[existingIdx] = {
+              ...existing,
+              count: cluster.count,
+              summary: nextSummary,
+              updatedAt: nowIso,
+            };
+            mutated = true;
+          }
+          continue;
+        }
+        const closedAtMs = Date.parse(existing.reportedAt ?? existing.updatedAt);
+        if (Number.isFinite(closedAtMs) && nowMs - closedAtMs < OWNER_FEEDBACK_COOLDOWN_MS) {
+          continue;
+        }
+        queue.splice(existingIdx, 1);
+      }
+
+      const item: OwnerFeedbackItem = {
+        id: 'fb:' + randomUUID().slice(0, 10),
+        fingerprint: cluster.key,
+        source: 'runtime-friction',
+        summary: describePainPointForOwner(cluster),
+        package: cluster.package,
+        count: cluster.count,
+        status: 'pending',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      queue.unshift(item);
+      added.push(item);
+      mutated = true;
+      this.store.event(
+        'owner-feedback-queued',
+        { id: item.id, source: item.source, package: item.package, count: item.count },
+        null,
+        'companion.self-iteration',
+      );
+    }
+
+    if (mutated) {
+      this.store.set(OWNER_FEEDBACK_KEY, queue.slice(0, MAX_OWNER_FEEDBACK_ITEMS));
+    }
+    return added;
+  }
+
+  /** Stores a companion-initiated wish/complaint to mention naturally to the owner in QQ/WeChat. */
+  queueOwnerWish(input: {
+    title: string;
+    motivation: string;
+    targetArea?: string;
+  }): OwnerFeedbackItem | null {
+    const title = redact(String(input?.title ?? '')).replace(/\s+/g, ' ').trim().slice(0, 60);
+    const motivation = redact(String(input?.motivation ?? ''))
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 120);
+    if (!title || !motivation) return null;
+    const fingerprint = 'wish:' + title.toLowerCase().slice(0, 60);
+    const summary = `${title}：${motivation}`.slice(0, 160);
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const queue = this.listOwnerFeedback(MAX_OWNER_FEEDBACK_ITEMS);
+    const existingIdx = queue.findIndex((item) => item.fingerprint === fingerprint);
+    if (existingIdx >= 0) {
+      const existing = queue[existingIdx];
+      if (existing.status === 'pending') {
+        const updated: OwnerFeedbackItem = {
+          ...existing,
+          summary,
+          count: existing.count + 1,
+          updatedAt: nowIso,
+        };
+        queue[existingIdx] = updated;
+        this.store.set(OWNER_FEEDBACK_KEY, queue);
+        return updated;
+      }
+      const closedAtMs = Date.parse(existing.reportedAt ?? existing.updatedAt);
+      if (Number.isFinite(closedAtMs) && nowMs - closedAtMs < OWNER_FEEDBACK_COOLDOWN_MS) {
+        return null;
+      }
+      queue.splice(existingIdx, 1);
+    }
+    const item: OwnerFeedbackItem = {
+      id: 'fb:' + randomUUID().slice(0, 10),
+      fingerprint,
+      source: 'companion-wish',
+      summary,
+      package:
+        typeof input?.targetArea === 'string'
+          ? redact(input.targetArea).trim().slice(0, 80) || null
+          : null,
+      count: 1,
+      status: 'pending',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    this.store.set(OWNER_FEEDBACK_KEY, [item, ...queue].slice(0, MAX_OWNER_FEEDBACK_ITEMS));
+    this.store.event(
+      'owner-feedback-queued',
+      { id: item.id, source: item.source, summary: item.summary },
+      null,
+      'companion.self-iteration',
+    );
+    return item;
+  }
+
+  markOwnerFeedbackReported(ids: string[]): string[] {
+    if (!Array.isArray(ids) || !ids.length) return [];
+    const targetIds = new Set(ids.filter((id): id is string => typeof id === 'string' && id.trim().length > 0));
+    if (!targetIds.size) return [];
+    const nowIso = new Date(this.now()).toISOString();
+    const queue = this.listOwnerFeedback(MAX_OWNER_FEEDBACK_ITEMS);
+    const marked: string[] = [];
+    const nextQueue = queue.map((item) => {
+      if (item.status === 'pending' && targetIds.has(item.id)) {
+        marked.push(item.id);
+        return { ...item, status: 'reported' as const, updatedAt: nowIso, reportedAt: nowIso };
+      }
+      return item;
+    });
+    if (marked.length) {
+      this.store.set(OWNER_FEEDBACK_KEY, nextQueue);
+      this.store.event(
+        'owner-feedback-reported',
+        { ids: marked },
+        null,
+        'companion.self-iteration',
+      );
+    }
+    return marked;
+  }
+
   pendingRequests(): SelfIterationRequest[] {
     return (this.store.get<SelfIterationRequest[]>('selfIterationQueue') ?? []).filter(
       (q) => q.status === 'pending',
@@ -465,7 +690,12 @@ export class SelfIterationPipeline {
     signal: AbortSignal,
     options: { windowHours?: number; minCount?: number } = {},
   ): Promise<{ painPoints: PainPointCluster[]; proposal: SelfIterationProposal | null }> {
-    const painPoints = this.minePainPoints(options.windowHours ?? 72, options.minCount ?? 2);
+    const coveredEventIds = new Set(
+      this.list(100).flatMap((p) => p.evidenceEventIds ?? []),
+    );
+    const painPoints = this.minePainPoints(options.windowHours ?? 72, options.minCount ?? 2).filter(
+      (cluster) => cluster.eventIds.some((id) => !coveredEventIds.has(id)),
+    );
     if (!painPoints.length) return { painPoints, proposal: null };
 
     const allowedEventIds = new Set(painPoints.flatMap((p) => p.eventIds));
@@ -868,9 +1098,11 @@ export class SelfIterationPipeline {
     const proposals = this.list(15);
     const painPoints = this.minePainPoints(72, 2);
     const pendingRequests = this.pendingRequests();
+    const ownerFeedback = this.listOwnerFeedback(12);
     return {
       painPoints,
       pendingRequests,
+      ownerFeedback,
       proposals,
       counts: {
         total: proposals.length,

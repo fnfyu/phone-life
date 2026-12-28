@@ -1,15 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  Brain,
   CheckCircle2,
   Compass,
-  Download,
   RefreshCw,
   Sparkles,
   Sprout,
   Sun,
   Trash2,
-  Zap,
 } from 'lucide-react';
 import type {
   CuriositySeed,
@@ -17,7 +14,6 @@ import type {
   LifeRhythmSnapshot,
   ScrapbookEntry,
 } from './life-rhythm.js';
-import type { IntelligenceTelemetry } from './intelligence-substrate.js';
 import { humanAppName } from './client-format.js';
 
 type RpcFn = (method: string, payload?: any) => Promise<any>;
@@ -347,138 +343,5 @@ export function JournalStudioSection({ rpc }: { rpc: RpcFn; busy: boolean }) {
         </section>
       </div>
     </div>
-  );
-}
-
-export function IntelligenceEvolutionPanel({ rpc }: { rpc: RpcFn }) {
-  const [data, setData] = useState<IntelligenceTelemetry | null>(null);
-  const [exportMsg, setExportMsg] = useState('');
-  const [loading, setLoading] = useState(false);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await rpc('intelligence-telemetry');
-      if (res) setData(res);
-    } catch {}
-    setLoading(false);
-  }, [rpc]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  const handleExport = async () => {
-    setExportMsg('正在导出脱敏高保真轨迹…');
-    try {
-      const res = await rpc('export-trajectory', { limit: 1000 });
-      setExportMsg(`已导出 ${res.records} 条模型无关轨迹至：${res.path}`);
-    } catch (err) {
-      setExportMsg('导出失败：' + String(err instanceof Error ? err.message : err));
-    }
-  };
-
-  return (
-    <section className="studio-card intelligence-card">
-      <div className="section-heading">
-        <div className="heading-with-icon">
-          <span className="icon-badge">
-            <Brain size={16} />
-          </span>
-          <div>
-            <h2>通用智能演进与数据底座</h2>
-            <small className="muted">
-              可观测的泛化、记忆激活、世界模型预测校准与跨代重算数据资产
-            </small>
-          </div>
-        </div>
-        <div className="controls compact-controls">
-          <button type="button" className="ghost-btn small-btn" onClick={() => void handleExport()}>
-            <Download size={13} /> 导出轨迹 JSONL
-          </button>
-          <button
-            type="button"
-            className="ghost-btn small-btn"
-            disabled={loading}
-            onClick={() => void load()}
-          >
-            <RefreshCw size={13} className={loading ? 'spin' : ''} /> 刷新
-          </button>
-        </div>
-      </div>
-
-      {exportMsg && <p className="studio-notice">{exportMsg}</p>}
-
-      {data ? (
-        <>
-          <div className="telemetry-grid">
-            <div className="telemetry-box">
-              <small>近 7 天行为多样性熵</small>
-              <strong>{data.diversity.entropyPct}%</strong>
-              <span className="muted">
-                {data.diversity.distinctApps} 个应用 · 主应用占比 {data.diversity.dominantSharePct}%
-              </span>
-            </div>
-            <div className="telemetry-box">
-              <small>长期记忆复用率</small>
-              <strong>{data.memory.memoryReferenceRatePct}%</strong>
-              <span className="muted">
-                活跃节点 {data.memory.totalCognitiveNodes} · 待整理 {data.memory.pendingLivedDays} 天 · 查证 {data.memory.memoryAgentRuns} 次
-              </span>
-            </div>
-            <div className="telemetry-box">
-              <small>世界模型预测校准</small>
-              <strong>
-                {data.worldModel.resolvedPredictions}/{data.worldModel.totalPredictions}
-              </strong>
-              <span className="muted">
-                高惊奇事件 {data.worldModel.highSurpriseCount} 次 · 均值 {data.worldModel.avgSurprise}
-              </span>
-            </div>
-            <div className="telemetry-box">
-              <small>自主策略与微课题闭环</small>
-              <strong>
-                {data.autonomy.provenStrategies} 实证 / {data.autonomy.harvestedCuriositySeeds} 收获
-              </strong>
-              <span className="muted">
-                目标完成 {data.autonomy.completedGoals}/{data.autonomy.totalGoals} · 探索中 {data.autonomy.activeCuriositySeeds}
-              </span>
-            </div>
-            <div className="telemetry-box">
-              <small>模型无关原始数据资产</small>
-              <strong>{data.dataSubstrate.livedMomentsCount.toLocaleString()} 瞬间</strong>
-              <span className="muted">
-                事件 {data.dataSubstrate.eventsCount.toLocaleString()} · 当前模型 {data.currentModelTag}
-              </span>
-            </div>
-          </div>
-
-          {data.worldModel.recentSurprises.length > 0 && (
-            <div className="surprise-list">
-              <h4>
-                <Zap size={13} /> 近期高惊奇度预测误差（世界模型校准样本）
-              </h4>
-              {data.worldModel.recentSurprises.map((s, i) => (
-                <div key={i} className="surprise-item">
-                  <span className="studio-pill warn">惊奇 {Math.round(s.surprise * 100)}%</span>
-                  <div>
-                    <div>
-                      <strong>预期：</strong>
-                      {s.expectation}
-                    </div>
-                    <div className="muted">
-                      <strong>实际：</strong>
-                      {s.actualOutcome}
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </>
-      ) : (
-        <p className="muted">正在计算智能演进指标…</p>
-      )}
-    </section>
   );
 }

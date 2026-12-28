@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ExperienceMemory } from '../src/experience.js';
+import { RuntimeCognitionMaintenance } from '../src/runtime-cognition.js';
 import { SelfEvolution } from '../src/self-evolution.js';
 import { SelfIterationPipeline } from '../src/self-iteration.js';
 import { Store } from '../src/store.js';
@@ -335,6 +336,114 @@ test('freeRoam supports live selfUpdate (manifesto/aspirations) and autonomous s
     assert.equal(cycle.proposal?.status, 'applied');
     assert.equal(pipeline.pendingRequests().length, 0);
     assert.match(readFileSync(targetAbs, 'utf8'), /curiosityWeight = 0\.8/);
+  } finally {
+    store.close();
+    tmp.close();
+  }
+});
+
+test('SelfIterationPipeline syncOwnerFeedback & RuntimeCognitionMaintenance skip LLM calls unless autonomousSelfIteration is enabled', async () => {
+  const tmp = makeTempDir('phone-owner-feedback-');
+  const store = new Store(tmp.dir);
+  try {
+    let clock = Date.now();
+    const pipeline = new SelfIterationPipeline(store, {
+      workspaceRoot: tmp.dir,
+      now: () => clock,
+    });
+
+    // Seed 3 real phone-friction events + 3 transient quota events + 3 duplicate events already in a proposal.
+    const f1 = store.event('action-error', { error: 'Error: provide nodeId or visual focus, not both' }, null, 'com.vivo.browser');
+    const f2 = store.event('action-error', { error: 'Error: provide nodeId or visual focus, not both' }, null, 'com.vivo.browser');
+    const f3 = store.event('action-error', { error: 'Error: provide nodeId or visual focus, not both' }, null, 'com.vivo.browser');
+    for (let i = 0; i < 3; i++) {
+      store.event('action-error', { error: 'Error: 429 quota exhausted' }, null, 'com.example.piliplus');
+    }
+
+    // 1. Default mode: RuntimeCognitionMaintenance.analyzeSystemPainPoints performs 0 LLM calls and populates ownerFeedback.
+    let llmCalls = 0;
+    const maintenance = new RuntimeCognitionMaintenance({
+      store,
+      cognition: {} as any,
+      livedMemory: {} as any,
+      experience: {} as any,
+      selfIteration: pipeline,
+      memorySummaries: {} as any,
+      notebook: {} as any,
+      askSummary: async () => {
+        llmCalls += 1;
+        return '{"skip":true}';
+      },
+      backup: async () => {},
+      mode: () => 'running',
+      isDisposed: () => false,
+    });
+
+    const cfg = store.config();
+    cfg.freeRoam = true;
+    cfg.cognition.autonomousSelfIteration = false;
+    await maintenance.analyzeSystemPainPoints(cfg, new AbortController().signal);
+    assert.equal(llmCalls, 0, 'background analysis must spend 0 tokens when autonomousSelfIteration is off');
+
+    const pending = pipeline.pendingOwnerFeedback(5);
+    assert.equal(pending.length, 1, 'transient quota errors must be filtered out');
+    assert.equal(pending[0].source, 'runtime-friction');
+    assert.match(pending[0].summary, /控件和坐标同时传/);
+
+    // Re-syncing is idempotent and does not duplicate items.
+    const dupAdded = pipeline.syncOwnerFeedback(72, 3);
+    assert.equal(dupAdded.length, 0);
+    assert.equal(pipeline.pendingOwnerFeedback(5).length, 1);
+
+    // 2. Marking reported suppresses re-queueing within 14-day cooldown, then allows after 15 days.
+    const marked = pipeline.markOwnerFeedbackReported([pending[0].id]);
+    assert.deepEqual(marked, [pending[0].id]);
+    assert.equal(pipeline.pendingOwnerFeedback(5).length, 0);
+    assert.equal(pipeline.syncOwnerFeedback(72, 3).length, 0);
+
+    clock += 15 * 24 * 3600_000;
+    store.event('action-error', { error: 'Error: provide nodeId or visual focus, not both' }, null, 'com.vivo.browser');
+    store.event('action-error', { error: 'Error: provide nodeId or visual focus, not both' }, null, 'com.vivo.browser');
+    store.event('action-error', { error: 'Error: provide nodeId or visual focus, not both' }, null, 'com.vivo.browser');
+    assert.equal(pipeline.syncOwnerFeedback(24 * 20, 3).length, 1);
+
+    // 3. Companion wish queueing + cooldown + dedup.
+    const wish = pipeline.queueOwnerWish({
+      title: '切应用顺手关掉上一个',
+      motivation: '旧手机挂着视频后台太卡还串音',
+      targetArea: 'launcher',
+    });
+    assert.ok(wish);
+    assert.equal(wish!.source, 'companion-wish');
+    assert.equal(pipeline.pendingOwnerFeedback(5)[0].id, wish!.id);
+    pipeline.markOwnerFeedbackReported([wish!.id]);
+    assert.equal(
+      pipeline.queueOwnerWish({
+        title: '切应用顺手关掉上一个',
+        motivation: '重复吐槽',
+      }),
+      null,
+      'recently reported wish must respect cooldown',
+    );
+
+    // 4. Manual analyzeAndPropose skips clusters whose eventIds are already covered by an existing proposal.
+    pipeline.createProposal({
+      title: '已覆盖提案',
+      category: 'tool',
+      problemSummary: 'test',
+      hypothesis: 'test',
+      evidenceEventIds: [f1, f2, f3],
+    });
+    const manualRes = await pipeline.analyzeAndPropose(
+      async () => {
+        llmCalls += 1;
+        return '{"skip":true}';
+      },
+      new AbortController().signal,
+      { windowHours: 72, minCount: 3 },
+    );
+    assert.equal(llmCalls, 0, 'already-covered pain point cluster must not call synthesizer again');
+    assert.equal(manualRes.proposal, null);
   } finally {
     store.close();
     tmp.close();

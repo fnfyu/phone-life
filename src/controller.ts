@@ -46,6 +46,10 @@ export function resolveExecuteTimeoutMs(action: Action | undefined, baseMs: numb
     }
     case 'relaunch':
       return Math.max(floor, 15000);
+    case 'launch':
+      return Math.max(floor, action.closePackage ? 15000 : 10000);
+    case 'close_app':
+      return Math.max(floor, 10000);
     case 'action_sequence':
       return Math.max(floor, 25000);
     case 'multi_tap':
@@ -66,7 +70,6 @@ export function resolveExecuteTimeoutMs(action: Action | undefined, baseMs: numb
     case 'scroll':
     case 'swipe':
     case 'open_url':
-    case 'launch':
       return Math.max(floor, 10000);
     default:
       return floor;

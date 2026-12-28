@@ -38,6 +38,26 @@ const systemPackage = isSystemPackage;
 const installerPackage = isInstallerPackage;
 const sensitivePattern =
   /bank|wallet|payment|alipay|password|authenticator|keepass|bitwarden|1password/i;
+const isForbiddenForceStopPackage = (pkg: string) =>
+  !pkg ||
+  /^(?:com\.android\.systemui|android|com\.dsh\.phonelife\.voice|com\.mobilerun\.portal)$/.test(
+    pkg,
+  ) ||
+  /launcher|home/i.test(pkg);
+
+function resolveLaunchClosePackage(
+  action: Extract<Action, { kind: 'launch' }>,
+  o: Observation,
+): Extract<Action, { kind: 'launch' }> {
+  if (action.closePrevious !== true) {
+    return { kind: 'launch', package: action.package };
+  }
+  const prevPkg = (o.package || '').trim();
+  if (prevPkg && prevPkg !== action.package && !isForbiddenForceStopPackage(prevPkg)) {
+    return { kind: 'launch', package: action.package, closePrevious: true, closePackage: prevPkg };
+  }
+  return { kind: 'launch', package: action.package };
+}
 const label = (n: UiNode) => n.text + ' ' + n.description + ' ' + n.resourceId;
 const area = (n: UiNode) =>
   Math.max(0, n.bounds[2] - n.bounds[0]) * Math.max(0, n.bounds[3] - n.bounds[1]);
@@ -268,11 +288,12 @@ export class Safety {
         for (const step of a.steps) {
           if (
             step.kind === 'action_sequence' ||
+            step.kind === 'run_skill' ||
             step.kind === 'send_chat' ||
             step.kind === 'voice_message' ||
             step.kind === 'asset_share'
           )
-            return { allowed: false, reason: '动作序列不允许嵌套序列或包含聊天发送/分享动作' };
+            return { allowed: false, reason: '动作序列不允许嵌套序列、技能宏或包含聊天发送/分享动作' };
           const stepCheck = this.check(step, o, c, goalId, false);
           if (!stepCheck.allowed || !stepCheck.action)
             return { allowed: false, reason: `动作序列子步骤未通过检查：${stepCheck.reason}` };
@@ -299,13 +320,18 @@ export class Safety {
       }
       if (a.kind === 'relaunch') {
         const targetPkg = (a.package || o.package || '').trim();
-        if (
-          !targetPkg ||
-          /^(?:com\.android\.systemui|android|com\.dsh\.phonelife\.voice)$/.test(targetPkg) ||
-          /launcher|home/i.test(targetPkg)
-        )
+        if (isForbiddenForceStopPackage(targetPkg))
           return { allowed: false, reason: '不能冷重启系统界面、桌面或伴侣桥接服务' };
         a = { ...a, package: targetPkg };
+      }
+      if (a.kind === 'close_app') {
+        const targetPkg = (a.package || o.package || '').trim();
+        if (isForbiddenForceStopPackage(targetPkg))
+          return { allowed: false, reason: '不能关闭系统界面、桌面或伴侣桥接服务' };
+        a = { ...a, package: targetPkg };
+      }
+      if (a.kind === 'launch') {
+        a = resolveLaunchClosePackage(a, o);
       }
       const bad =
         ((a.kind === 'tap' ||
@@ -485,10 +511,12 @@ export class Safety {
         ? { allowed: true, reason: '打开应用或链接', action: a }
         : this.request(a, o, goalId, '日常自主操作已关闭', '打开链接', allowApproval, resolution);
     }
-    if (a.kind === 'launch')
+    if (a.kind === 'launch') {
+      const resolved = resolveLaunchClosePackage(a, o);
       return c.everydayActions
-        ? { allowed: true, reason: '打开应用或链接', action: a }
-        : this.request(a, o, goalId, '日常自主操作已关闭', '打开应用', allowApproval, resolution);
+        ? { allowed: true, reason: '打开应用或链接', action: resolved }
+        : this.request(resolved, o, goalId, '日常自主操作已关闭', '打开应用', allowApproval, resolution);
+    }
     const point = (x: number | undefined, y: number | undefined) =>
       Number.isInteger(x) &&
       Number.isInteger(y) &&
@@ -638,11 +666,12 @@ export class Safety {
       for (const step of a.steps) {
         if (
           step.kind === 'action_sequence' ||
+          step.kind === 'run_skill' ||
           step.kind === 'send_chat' ||
           step.kind === 'voice_message' ||
           step.kind === 'asset_share'
         )
-          return { allowed: false, reason: '动作序列不允许嵌套序列或包含聊天发送/分享动作' };
+          return { allowed: false, reason: '动作序列不允许嵌套序列、技能宏或包含聊天发送/分享动作' };
         const stepCheck = this.check(step, o, c, goalId, false);
         if (!stepCheck.allowed || !stepCheck.action)
           return { allowed: false, reason: `动作序列子步骤未通过安全检查：${stepCheck.reason}` };
@@ -657,6 +686,11 @@ export class Safety {
     if (a.kind === 'scroll_until_text') {
       if (!c.everydayActions) return { allowed: false, reason: '日常自主操作已关闭' };
       return { allowed: true, reason: '滚动查找目标文字', action: a };
+    }
+    if (a.kind === 'run_skill') {
+      return c.everydayActions
+        ? { allowed: true, reason: '执行已积累的技能宏', action: a }
+        : { allowed: false, reason: '日常自主操作已关闭' };
     }
     if (a.kind === 'wait') {
       return { allowed: true, reason: '短暂等待当前页面加载或动画结束', action: a };
@@ -706,15 +740,20 @@ export class Safety {
     }
     if (a.kind === 'relaunch') {
       const targetPkg = (a.package || o.package || '').trim();
-      if (
-        !targetPkg ||
-        /^(?:com\.android\.systemui|android|com\.dsh\.phonelife\.voice)$/.test(targetPkg) ||
-        /launcher|home/i.test(targetPkg)
-      )
+      if (isForbiddenForceStopPackage(targetPkg))
         return { allowed: false, reason: '不能冷重启系统界面、桌面或伴侣桥接服务' };
       if (c.denyApps.includes(targetPkg)) return { allowed: false, reason: '此应用在禁止列表中' };
       return c.everydayActions
         ? { allowed: true, reason: '冷重启当前卡死应用并重新打开', action: { ...a, package: targetPkg } }
+        : { allowed: false, reason: '日常自主操作已关闭' };
+    }
+    if (a.kind === 'close_app') {
+      const targetPkg = (a.package || o.package || '').trim();
+      if (isForbiddenForceStopPackage(targetPkg))
+        return { allowed: false, reason: '不能关闭系统界面、桌面或伴侣桥接服务' };
+      if (c.denyApps.includes(targetPkg)) return { allowed: false, reason: '此应用在禁止列表中' };
+      return c.everydayActions
+        ? { allowed: true, reason: '关闭应用释放后台', action: { ...a, package: targetPkg } }
         : { allowed: false, reason: '日常自主操作已关闭' };
     }
     if (a.kind === 'tap_and_type') {
@@ -1137,9 +1176,14 @@ export function parseAction(value: unknown, freeRoam = false): Action {
   if (
     a.kind === 'launch' &&
     typeof a.package === 'string' &&
-    /^[a-zA-Z][\w]*(?:\.[\w]+)+$/.test(a.package)
+    /^[a-zA-Z][\w]*(?:\.[\w]+)+$/.test(a.package) &&
+    (a.closePrevious === undefined || typeof a.closePrevious === 'boolean')
   )
-    return { kind: a.kind, package: a.package };
+    return {
+      kind: a.kind,
+      package: a.package,
+      ...(a.closePrevious === true ? { closePrevious: true } : {}),
+    };
   if (
     a.kind === 'open_url' &&
     typeof a.url === 'string' &&
@@ -1176,8 +1220,10 @@ export function parseAction(value: unknown, freeRoam = false): Action {
     (a.focus === undefined || (a.focus && point(a.focus.x) && point(a.focus.y))) &&
     (a.coordinateSpace === undefined ||
       ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace)) &&
-    !(a.nodeId !== undefined && a.focus !== undefined)
+    (freeRoam || !(a.nodeId !== undefined && a.focus !== undefined))
   ) {
+    // 自由模式若同时给了 nodeId 和 focus，优先用 nodeId 避免下游 semantic-input 报互斥错误
+    const resolvedFocus = a.nodeId !== undefined ? undefined : a.focus;
     // 自由模式允许一次传 2~4 条短句 messages 连续发出；标准模式仍严格单条分步
     const rawBurst =
       freeRoam && Array.isArray(a.messages)
@@ -1197,7 +1243,7 @@ export function parseAction(value: unknown, freeRoam = false): Action {
         text: rawBurst[0],
         ...(rawBurst.length >= 2 ? { messages: rawBurst } : {}),
         ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : {}),
-        ...(a.focus !== undefined ? { focus: { x: a.focus.x, y: a.focus.y } } : {}),
+        ...(resolvedFocus !== undefined ? { focus: { x: resolvedFocus.x, y: resolvedFocus.y } } : {}),
         ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
         send: true,
       };
@@ -1207,7 +1253,7 @@ export function parseAction(value: unknown, freeRoam = false): Action {
         kind: a.kind,
         text: a.text,
         ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : {}),
-        ...(a.focus !== undefined ? { focus: { x: a.focus.x, y: a.focus.y } } : {}),
+        ...(resolvedFocus !== undefined ? { focus: { x: resolvedFocus.x, y: resolvedFocus.y } } : {}),
         ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
         ...(freeRoam && a.send === true ? { send: true } : {}),
       };
@@ -1228,7 +1274,7 @@ export function parseAction(value: unknown, freeRoam = false): Action {
       !['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace)
     )
       throw new Error('发送坐标空间无效');
-    if (a.nodeId !== undefined && a.focus !== undefined) throw new Error('发送位置只选一种');
+    const resolvedFocus = a.nodeId !== undefined ? undefined : a.focus;
     return {
       kind: 'send_chat',
       ...(typeof a.conversationId === 'string' && a.conversationId.length <= 256
@@ -1236,7 +1282,7 @@ export function parseAction(value: unknown, freeRoam = false): Action {
         : {}),
       ...(a.expectedText !== undefined ? { expectedText: a.expectedText } : {}),
       ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : {}),
-      ...(a.focus !== undefined ? { focus: { x: a.focus.x, y: a.focus.y } } : {}),
+      ...(resolvedFocus !== undefined ? { focus: { x: resolvedFocus.x, y: resolvedFocus.y } } : {}),
       ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
     };
   }
@@ -1688,11 +1734,12 @@ export function parseAction(value: unknown, freeRoam = false): Action {
       const parsed = parseAction(rawStep, freeRoam);
       if (
         parsed.kind === 'action_sequence' ||
+        parsed.kind === 'run_skill' ||
         parsed.kind === 'send_chat' ||
         parsed.kind === 'voice_message' ||
         parsed.kind === 'asset_share'
       )
-        throw new Error('动作序列不允许嵌套序列或包含聊天发送/分享动作');
+        throw new Error('动作序列不允许嵌套序列、技能宏或包含聊天发送/分享动作');
       parsedSteps.push(parsed);
     }
     return {
@@ -1702,12 +1749,48 @@ export function parseAction(value: unknown, freeRoam = false): Action {
     };
   }
   if (
+    a.kind === 'run_skill' &&
+    typeof a.id === 'string' &&
+    /^skill:[a-zA-Z0-9_-]{4,40}$/.test(a.id.trim())
+  ) {
+    let params: Record<string, string> | undefined;
+    if (a.params !== undefined) {
+      if (!a.params || typeof a.params !== 'object' || Array.isArray(a.params))
+        throw new Error('run_skill 参数必须是键值对象');
+      const entries = Object.entries(a.params);
+      if (entries.length > 6) throw new Error('run_skill 参数最多 6 项');
+      params = {};
+      for (const [k, v] of entries) {
+        if (!/^[a-zA-Z_][a-zA-Z0-9_]{0,23}$/.test(k))
+          throw new Error('run_skill 参数名无效');
+        if (typeof v !== 'string' || v.length > 160 || /[\x00-\x1f\x7f]/.test(v))
+          throw new Error('run_skill 参数值须为160字以内的普通文本');
+        params[k] = v;
+      }
+    }
+    return {
+      kind: 'run_skill',
+      id: a.id.trim(),
+      ...(params && Object.keys(params).length ? { params } : {}),
+    };
+  }
+  if (
     a.kind === 'relaunch' &&
     (a.package === undefined ||
       (typeof a.package === 'string' && /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(a.package)))
   ) {
     return {
       kind: 'relaunch',
+      ...(a.package !== undefined ? { package: a.package } : {}),
+    };
+  }
+  if (
+    a.kind === 'close_app' &&
+    (a.package === undefined ||
+      (typeof a.package === 'string' && /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(a.package)))
+  ) {
+    return {
+      kind: 'close_app',
       ...(a.package !== undefined ? { package: a.package } : {}),
     };
   }

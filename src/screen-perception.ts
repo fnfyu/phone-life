@@ -518,10 +518,22 @@ export function screenContext(o: Observation, includePasswordNodes = false) {
         const cls = n.className?.split('.').at(-1);
         const rawText = (n.text || '').trim();
         const rawDesc = (n.description || '').trim();
+        const label = `${rawText} ${rawDesc}`.trim();
         const isStuckZeroSeekbar =
-          (rawText === '0%' || rawDesc === '0%' || /(?:进度条|progress).*0%/i.test(`${rawText} ${rawDesc}`)) &&
+          (rawText === '0%' ||
+            rawDesc === '0%' ||
+            /(?:进度条|progress).*0%|0%.*(?:进度条|progress)/i.test(label)) &&
           (/SeekBar|ProgressBar|Slider|View/i.test(cls || '') ||
-            /seek|progress|slider|进度/i.test(`${n.resourceId || ''} ${rawText} ${rawDesc}`));
+            /seek|progress|slider|进度/i.test(`${n.resourceId || ''} ${label}`));
+        const playbackStatsRe =
+          /^(?:播放(?:量|数)?[\s:：]*\d[\d.,]*(?:\s*[万千亿kKmM])?|\d[\d.,]*(?:\s*[万千亿kKmM])?\s*(?:次)?播放)(?:\s|$|[·•,，|/弹幕])/i;
+        const isPlaybackStatsRow =
+          !isStuckZeroSeekbar && (playbackStatsRe.test(rawText) || playbackStatsRe.test(rawDesc));
+        const hint = isStuckZeroSeekbar
+          ? '该0%进度条是自定义播放器无障碍树的假读数，没有参考意义（播着、暂停、播完都可能显示0%），判断播放状态请完全忽略它，只看连续画面、音轨或真实时间码'
+          : isPlaybackStatsRow
+            ? '这是视频播放量/简介统计栏，不是播放器播放/暂停键；控制播放请用视频画面双击或媒体键'
+            : undefined;
         return {
           id: n.id,
           ...(n.text ? { text: n.text.slice(0, 140) } : {}),
@@ -538,9 +550,7 @@ export function screenContext(o: Observation, includePasswordNodes = false) {
           ...(n.selected ? { selected: true } : {}),
           ...(n.checked ? { checked: true } : {}),
           ...(n.parentId ? { parentId: n.parentId } : {}),
-          ...(isStuckZeroSeekbar
-            ? { hint: '自定义播放器无障碍进度常停在0%，不代表未播放，请以画面与音轨为准' }
-            : {}),
+          ...(hint ? { hint } : {}),
         };
       }),
     ocr: o.ocr

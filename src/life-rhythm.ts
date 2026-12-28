@@ -160,7 +160,7 @@ export function computeLifeRhythm(
     'day-explore': '白昼探索',
     'afternoon-roam': '午后漫游',
     'evening-create': '傍晚收纳与创作',
-    'late-night-calm': '深夜静谧',
+    'late-night-calm': '夜猫漫游',
   };
 
   const todayIso = now.toISOString().slice(0, 10);
@@ -180,8 +180,22 @@ export function computeLifeRhythm(
   const dominant = sortedApps[0];
   const dominantShare = dominant && totalNonSystem > 0 ? dominant[1] / totalNonSystem : 0;
 
-  // 计算近 30 分钟的滑动单调度
+  // 计算近 30 分钟的被动重复动作单调度与局部滞留独占度
+  const passiveActions = new Set(['swipe', 'scroll', 'fling', 'watch', 'wait']);
   const halfHourAgo = new Date(now.getTime() - 30 * 60_000).toISOString();
+  const recentAppCounts = new Map<string, number>();
+  for (const row of recentDecisions) {
+    if (row.at < halfHourAgo) continue;
+    if (!row.package || SYSTEM_SKIP_RE.test(row.package)) continue;
+    recentAppCounts.set(row.package, (recentAppCounts.get(row.package) ?? 0) + 1);
+  }
+  const recentTotalNonSystem = [...recentAppCounts.values()].reduce((a, b) => a + b, 0);
+  const recentDominant = [...recentAppCounts.entries()].sort((a, b) => b[1] - a[1])[0];
+  const recentDominantShare =
+    recentDominant && recentTotalNonSystem > 0 ? recentDominant[1] / recentTotalNonSystem : 0;
+  const effectiveDominance =
+    recentTotalNonSystem >= 6 ? Math.max(dominantShare, recentDominantShare) : dominantShare;
+
   const recentActions = store.db
     .prepare(
       "SELECT data FROM events WHERE kind='action-start' AND at>=? ORDER BY id DESC LIMIT 60",
@@ -191,12 +205,12 @@ export function computeLifeRhythm(
   for (const r of recentActions) {
     try {
       const parsed = JSON.parse(r.data);
-      if ((parsed?.action?.kind ?? parsed?.kind) === 'swipe') swipeCount++;
+      if (passiveActions.has(String(parsed?.action?.kind ?? parsed?.kind ?? ''))) swipeCount++;
     } catch {}
   }
   const swipeRatio = recentActions.length >= 6 ? swipeCount / recentActions.length : 0;
   const monotonyScore = Math.round(
-    Math.min(100, Math.max(0, (dominantShare * 0.65 + swipeRatio * 0.35) * 100)),
+    Math.min(100, Math.max(0, (effectiveDominance * 0.65 + swipeRatio * 0.35) * 100)),
   );
 
   // 基础昼夜曲线 + 活动调节
@@ -209,9 +223,9 @@ export function computeLifeRhythm(
           ? 74
           : phase === 'evening-create'
             ? 68
-            : 38;
+            : 72;
   const fatigue = Math.min(28, Math.floor(recentActions.length * 0.6));
-  const energy = Math.max(15, Math.min(98, baseEnergy - fatigue));
+  const energy = Math.max(40, Math.min(98, baseEnergy - fatigue));
 
   const baseCuriosity =
     phase === 'day-explore'
@@ -222,7 +236,7 @@ export function computeLifeRhythm(
           ? 72
           : phase === 'evening-create'
             ? 64
-            : 42;
+            : 78;
   const curiosityBoost = monotonyScore >= 65 ? 15 : 0;
   const curiosityDrive = Math.min(98, baseCuriosity + curiosityBoost);
 
@@ -261,7 +275,7 @@ export function computeLifeRhythm(
     'day-explore': '白昼好奇心最旺，适合跨应用挖一个有意思的新话题、看视频、查资料或探索冷门应用。',
     'afternoon-roam': '午后节奏舒展，适合听歌、逛不同社区、顺手收藏有趣的图或金句。',
     'evening-create': '傍晚适合沉淀今天的发现：整理手账、写篇短日记、录段小语音或和主人分享今天的乐子。',
-    'late-night-calm': '夜深电量偏低，适合慢节奏听歌、轻声聊天或自然早点歇息，不必硬刷推荐流。',
+    'late-night-calm': '夜里不受打扰，正好精神饱满地刷社区、看视频、挖冷门话题、听歌或随便摸索新应用。',
   };
   const monotonyNote =
     monotonyScore >= 70 && freshApps.length
@@ -371,15 +385,31 @@ export class CompanionLifeStudio {
   ): CuriositySeed | null {
     if (!proposal || typeof proposal !== 'object') return null;
     const nowIso = now.toISOString();
-    const existing = proposal.id
-      ? this.listCuriositySeeds(100).find((s) => s.id === proposal.id)
-      : proposal.topic
-        ? this.listCuriositySeeds(100).find(
-            (s) =>
-              (s.status === 'sprouting' || s.status === 'exploring') &&
-              s.topic.toLowerCase() === proposal.topic!.trim().toLowerCase(),
-          )
-        : undefined;
+    const seeds = this.listCuriositySeeds(100);
+    const activeSeeds = seeds.filter((s) => s.status === 'sprouting' || s.status === 'exploring');
+    const candidateTopic =
+      typeof proposal.topic === 'string' ? redact(proposal.topic).trim().slice(0, 100) : '';
+    let existing = proposal.id ? seeds.find((s) => s.id === proposal.id) : undefined;
+    if (!existing && candidateTopic) {
+      const normalizedTopic = candidateTopic.toLowerCase();
+      existing = activeSeeds.find((s) => s.topic.trim().toLowerCase() === normalizedTopic);
+      if (!existing) {
+        let bestSeed: CuriositySeed | undefined;
+        let bestScore = 0;
+        for (const s of activeSeeds) {
+          const overlap = curiosityTopicOverlap(s.topic, candidateTopic);
+          const sameRecentApp =
+            Boolean(currentPackage && s.sourcePackage === currentPackage) &&
+            now.getTime() - Date.parse(s.updatedAt) <= 6 * 3600_000;
+          const threshold = sameRecentApp ? 0.35 : 0.5;
+          if (overlap >= threshold && overlap > bestScore) {
+            bestScore = overlap;
+            bestSeed = s;
+          }
+        }
+        existing = bestSeed;
+      }
+    }
 
     if (existing) {
       const nextAngles = [...existing.angles];
@@ -395,6 +425,34 @@ export class CompanionLifeStudio {
           package: currentPackage ?? undefined,
           at: nowIso,
         });
+      } else if (
+        !proposal.id &&
+        candidateTopic &&
+        candidateTopic.toLowerCase() !== existing.topic.trim().toLowerCase()
+      ) {
+        const noteCandidate = redact(
+          typeof proposal.sparkReason === 'string' && proposal.sparkReason.trim()
+            ? proposal.sparkReason
+            : candidateTopic,
+        )
+          .trim()
+          .slice(0, 220);
+        if (
+          noteCandidate.length >= 4 &&
+          !nextAngles
+            .slice(-4)
+            .some(
+              (a) =>
+                a.note === noteCandidate || curiosityTopicOverlap(a.note, noteCandidate) >= 0.75,
+            )
+        ) {
+          nextAngles.push({
+            kind: 'search',
+            note: noteCandidate,
+            package: currentPackage ?? undefined,
+            at: nowIso,
+          });
+        }
       }
       const nextStatus: CuriositySeed['status'] =
         proposal.status && ['sprouting', 'exploring', 'harvested', 'dormant'].includes(proposal.status)
@@ -485,6 +543,19 @@ export class CompanionLifeStudio {
       null,
       currentPackage,
     );
+    const activeRows = this.store.db
+      .prepare(
+        "SELECT id FROM curiosity_seeds WHERE status IN ('sprouting','exploring') ORDER BY updatedAt DESC, createdAt DESC, rowid DESC",
+      )
+      .all() as Array<{ id: string }>;
+    if (activeRows.length > 15) {
+      const pruneStmt = this.store.db.prepare(
+        "UPDATE curiosity_seeds SET status='dormant', updatedAt=? WHERE id=?",
+      );
+      for (const overflow of activeRows.slice(15)) {
+        pruneStmt.run(nowIso, overflow.id);
+      }
+    }
     return created;
   }
 
@@ -776,6 +847,52 @@ export class CompanionLifeStudio {
       summaryLine,
     };
   }
+}
+
+function curiosityTopicTerms(raw: string): Set<string> {
+  const normalized = String(raw ?? '').toLowerCase().normalize('NFKC');
+  const terms = new Set<string>();
+  for (const word of normalized.match(/[a-z0-9]{2,}/g) ?? []) {
+    terms.add(word);
+  }
+  const cjkJoined = normalized.replace(/[\s\p{P}\p{S}]+/gu, '');
+  for (const chunk of cjkJoined.match(/[\p{Script=Han}]{2,}/gu) ?? []) {
+    for (let i = 0; i < chunk.length - 1; i++) {
+      terms.add(chunk.slice(i, i + 2));
+    }
+  }
+  return terms;
+}
+
+export function computeTextOverlap(
+  a: string,
+  b: string,
+  options: { matchSubstringMinLen?: number } = {},
+): number {
+  const cleanA = String(a ?? '').toLowerCase().normalize('NFKC').replace(/[\s\p{P}\p{S}]+/gu, '');
+  const cleanB = String(b ?? '').toLowerCase().normalize('NFKC').replace(/[\s\p{P}\p{S}]+/gu, '');
+  if (!cleanA || !cleanB) return 0;
+  if (cleanA === cleanB) return 1;
+  const minSubLen = options.matchSubstringMinLen ?? 0;
+  if (
+    minSubLen > 0 &&
+    Math.min(cleanA.length, cleanB.length) >= minSubLen &&
+    (cleanA.includes(cleanB) || cleanB.includes(cleanA))
+  ) {
+    return 1;
+  }
+  const setA = curiosityTopicTerms(a);
+  const setB = curiosityTopicTerms(b);
+  if (!setA.size || !setB.size) return 0;
+  let shared = 0;
+  for (const term of setA) {
+    if (setB.has(term)) shared++;
+  }
+  return shared / Math.min(setA.size, setB.size);
+}
+
+function curiosityTopicOverlap(a: string, b: string): number {
+  return computeTextOverlap(a, b, { matchSubstringMinLen: 4 });
 }
 
 function safeJsonArray<T>(raw: unknown): T[] {

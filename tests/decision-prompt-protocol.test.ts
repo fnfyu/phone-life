@@ -71,7 +71,14 @@ test('free-roam decision prompt keeps shared protocol boundaries without leaking
   assert.match(prompt, /发完消息后别停在聊天窗口里用 rest 干等回复/);
   assert.match(prompt, /skillProposal:\{id,status:'retired'\}/);
   assert.match(prompt, /recoveryRules\?:\[string\],addRecoveryRule\?,verificationCriteria\?,status\?:'active'\|'retired'/);
+  assert.match(prompt, /run_skill/);
+  assert.match(prompt, /runnable:true/);
   assert.match(prompt, /messages\?:\[2\.\.4条短句\]/);
+  assert.match(prompt, /double_tap 或用 key:"media_play_pause"/);
+  assert.match(prompt, /别把页面下方“播放 xx万”的统计栏当成播放键/);
+  assert.match(prompt, /long_press.*pinch_zoom/);
+  assert.match(prompt, /fromPackage\/fromApp/);
+  assert.match(prompt, /不要写“当前未点赞\/未评论\/未送礼\/外放保持静音”这类合规汇报套话/);
 });
 
 test('voice and personal asset protocol rules stay gated behind their capability flags', () => {

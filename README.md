@@ -40,15 +40,15 @@ CLI 启动时若当前工作目录存在 `.env`（通过 `start.cmd`、`scripts/
 
 ## 能力
 
-- **手机操作**：打开/重启应用与链接、节点或截图坐标点击（支持 `device-px`/`image-px`/`normalized-1000`、坐标吸附与落点预览复看）、语义目标点击、双击、连点（`multi_tap`）、滑动、惯性快滑（`fling`）、边缘滑动（`edge_swipe`）、长按、单指连续路径、双指缩放（`pinch_zoom`）、双指滑动（`two_finger_swipe`）、双指旋转（`rotate_gesture`）、1–5 指并发自定义手势（`multi_gesture`）、滑块拖动（`drag_slider`）、局部放大（`zoom_region`）、中文输入、清空/替换/选择文本（`text_select`）、剪贴板读写（`clipboard_set`/`clipboard_get`）、无障碍全局系统动作（`system_action`）、屏幕方向切换（`set_orientation`）、导航/音量/媒体按键、语音条发送，以及受控有序动作链（`action_sequence`，禁止嵌套与自动发送/分享/语音条）。
+- **手机操作**：打开/重启/安全关闭应用（`close_app` 及 `launch.closePrevious`，保护系统/桌面/桥接/Portal 不被强停）、打开链接、节点或截图坐标点击（支持 `device-px`/`image-px`/`normalized-1000`、坐标吸附与落点预览复看）、语义目标点击、双击、连点（`multi_tap`）、滑动、惯性快滑（`fling`）、边缘滑动（`edge_swipe`）、长按、单指连续路径、双指缩放（`pinch_zoom`）、双指滑动（`two_finger_swipe`）、双指旋转（`rotate_gesture`）、1–5 指并发自定义手势（`multi_gesture`）、滑块拖动（`drag_slider`）、局部放大（`zoom_region`）、中文输入、清空/替换/选择文本（`text_select`）、剪贴板读写（`clipboard_set`/`clipboard_get`）、无障碍全局系统动作（`system_action`）、屏幕方向切换（`set_orientation`）、导航/音量/媒体按键、语音条发送、受控有序动作链（`action_sequence`，禁止嵌套与自动发送/分享/语音条），以及 L2 肌肉记忆宏动作（`run_skill`，本地执行参数化语义步骤，免逐轮模型往返）。
 - **屏幕感知与可信执行**：自有 Accessibility（优先 `UiLocalSocketServer` 本地 Socket，回退 Provider）→ Portal → 有时限与冷却的 UIAutomator；截图优先硬件 H.264 帧流（`ScreenStreamDaemon`）→ 常驻帧流 → `adb screencap` → 无障碍截图，提供 `timeline-status` 帧变动遥测，本地 Tesseract OCR 与多模态定位统一为候选目标。执行状态区分 `NOT_DISPATCHED`、`SUBMITTED`、`DISPATCH_OUTCOME_UNKNOWN`、`ACKNOWLEDGED`、`ACKNOWLEDGED_OUTCOME_UNKNOWN`、`VERIFIED`。详见 [屏幕验收与合同](docs/screen-acceptance.md) 与 [屏幕协议](docs/screen-protocol.md)。
 - **QQ / 微信与消息注意力**：按会话保存可见消息（含白底/有色气泡像素采样与命令记录归属复核）和已处理水位；支持前台聊天连发聚合与防打断（检测对方正在输入或连续消息变动时短时等待稳定、思考中监听新消息中断防抢话、休眠中前台聊天变动即时唤醒）；授予通知使用权后按可配置的 `notificationPackages`（默认 QQ/微信，支持自定义包名或 `"all"`）接收通知；个人图片、表情、文件、音频通过真实分享界面发送，打开分享界面不等于发送成功。
 - **持续生活与桌面互动**：角色卡、人物账本、独立日记、兴趣、近期经历、待续心事、小纸条信箱、好奇心课题、剪贴手账/每日明信片、外部世界订阅源（天气/RSS/GitHub）、悬浮桌宠（`/pet`）、桌面文字/全双工语音直聊、双屏共处截屏、系统音频回环共听与主动分享气泡（自动过滤系统栏与壳层噪音标题）。
-- **认知记忆与演进**：本地 `multilingual-e5-small` 语义召回、三阶段只读记忆查证员（`MemoryAgent` / `recall` 动作）、Cytoscape 记忆星图、L1 核心记忆块、双时间线事实、活体技能（语义自动去重与跨应用泛化）、夜间做梦与反事实复盘、视觉记忆相册、App 界面状态图、世界模型惊奇度校准、长期评测、自我演化与代码自迭代流水线，以及独立本地 MCP 记忆访问服务。详见 [认知记忆](docs/cognitive-memory.md)、[记忆访问](docs/memory-mcp.md) 与 [领域术语](docs/context.md)。
-- **看、听、说与唱**：多模态读图、硬件帧时间线视频切片与无缝连续观看间隔回补（思考期间结合帧变动与连续听觉转录补齐剧情）；手机端 Vosk 离线听写、连续内部音轨采集、本机 ASR（运行时优先 `sensevoice-small`、回退 `faster-whisper-small`）；手机离线 TTS 朗读与导出；本地/云端 Seed-VC 音色转换；云端角色说话（百炼 CosyVoice / MiniMax）与唱歌/本地翻唱（Seed-VC + HDemucs / kie.ai Suno / MiniMax Music）。
+- **认知记忆与演进**：本地 `multilingual-e5-small` 语义召回、三阶段只读记忆查证员（`MemoryAgent` / `recall` 动作）、Cytoscape 记忆星图、L1 核心记忆块、双时间线事实、活体技能（L1 软技能/同类应用迁移/聊天教学沉淀 + L2 本地宏动作 `run_skill`）、夜间做梦与反事实复盘、视觉记忆相册、App 界面状态图、世界模型惊奇度校准、长期评测、自我演化与零 Token 痛点反馈（`feedbackForOwner`；仅显式启用 `cognition.autonomousSelfIteration` 时才运行后台代码自迭代），以及独立本地 MCP 记忆访问服务。详见 [认知记忆](docs/cognitive-memory.md)、[记忆访问](docs/memory-mcp.md) 与 [领域术语](docs/context.md)。
+- **看、听、说与唱**：多模态读图、硬件帧时间线视频切片、无缝连续观看间隔回补（思考期间结合帧变动与连续听觉转录补齐剧情）与人类式已看视频记忆（`watchedVideosV1`，提取真实标题与梗概、合并连续观看并跨会话防重看）；手机端 Vosk 离线听写、连续内部音轨采集、本机 ASR（运行时优先 `sensevoice-small`、回退 `faster-whisper-small`）；手机离线 TTS 朗读与导出；本地/云端 Seed-VC 音色转换；云端角色说话（百炼 CosyVoice / MiniMax）与唱歌/本地翻唱（Seed-VC + HDemucs / kie.ai Suno / MiniMax Music）。
 - **管理界面**：
   - 当前主导航共 **6 个标签页**：**概览**（含伙伴控制、生活状态与互动工作室）、**日记**（含剪贴手账/明信片）、**时间线**、**长期记忆**（Markdown 笔记）、**记忆星图**（知识图谱、智能演进、AGI 实验室、视觉记忆、界面状态图）与 **设置**（4 组：伙伴设定、设备连接、模型与配额、权限与社交），另带 5 套外观主题、星光氛围画布与 `Ctrl+K` 命令面板。
-  - 注：后端仍保留人工接管/叫醒 RPC 以及认知维护、外部 MCP 授权、屏幕诊断与素材管理组件源码（`CognitionPanel`、`MemoryMaintenance`、`ScreenPanel`、`media-workspace`），但这些旧面板当前未挂载到主导航界面。
+  - 注：后端仍保留人工接管/叫醒与底层诊断 RPC，主导航仅保留上述 6 个核心标签页。
 
 ## 设备与可选本机能力
 

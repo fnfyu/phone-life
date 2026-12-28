@@ -138,7 +138,7 @@ export const FIXED_KEYS = [
 ] as const;
 export type FixedKey = (typeof FIXED_KEYS)[number];
 export type Action =
-  | { kind: 'launch'; package: string }
+  | { kind: 'launch'; package: string; closePrevious?: boolean; closePackage?: string }
   | {
       kind: 'tap';
       nodeId?: string;
@@ -307,6 +307,7 @@ export type Action =
     }
   | { kind: 'hide_keyboard' }
   | { kind: 'relaunch'; package?: string }
+  | { kind: 'close_app'; package?: string }
   | {
       kind: 'multi_gesture';
       strokes: Array<{
@@ -395,6 +396,11 @@ export type Action =
       kind: 'action_sequence';
       steps: Action[];
       delayMs?: number;
+    }
+  | {
+      kind: 'run_skill';
+      id: string;
+      params?: Record<string, string>;
     };
 export type DailyJournalTarget = 'phone-notes' | 'local' | 'both' | 'off';
 export interface Config {
@@ -632,6 +638,7 @@ export interface Decision {
   strategyUsed?: string[];
   selfUpdate?: SelfUpdateProposal;
   selfIterationRequest?: { title: string; motivation: string; targetArea?: string };
+  ownerFeedbackReported?: string[];
   attentionHandled?: string[];
   learning?: {
     package: string;

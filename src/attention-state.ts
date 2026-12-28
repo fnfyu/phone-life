@@ -26,7 +26,7 @@ const MAX_DETOUR_STACK = 3;
 // 只在聊天真正冷下来一阵后才提一次，且提过后隔一段时间再提，避免把想念变成催促。
 const OWNER_CONTACT_SILENCE_MS = 90 * MINUTE;
 const OWNER_CONTACT_COOLDOWN_MS = 45 * MINUTE;
-const BROWSE_ACTIONS = new Set<string>(['swipe', 'watch', 'listen_media']);
+const BROWSE_ACTIONS = new Set<string>(['swipe', 'scroll', 'fling', 'watch', 'listen_media']);
 const CHAT_INPUT_ACTIONS = new Set<string>(['compose_text', 'send_chat', 'text']);
 const PRIVATE_CHAT_PACKAGES = new Set<string>(['com.tencent.mm', 'com.tencent.mobileqq']);
 const BUSY_SCREEN_RE =
@@ -794,7 +794,7 @@ export class AttentionDynamics {
     const monotonousBrowse =
       (repetitiveBrowseStreak >= 6 && dwellMs >= 4 * MINUTE) || repetitiveBrowseStreak >= 8;
     const stagnantLoop =
-      input.goal?.source === 'autonomous' && sameAppTurns >= 10 && staleScreens >= 3;
+      input.goal?.source !== 'human' && sameAppTurns >= 10 && staleScreens >= 3;
 
     if (
       !hardProtected &&

@@ -1,9 +1,11 @@
 import { setTimeout as wait } from 'node:timers/promises';
+import type { AgiCognitionEngine, SkillMacroStep } from './agi-cognition.js';
 import type { AssetLibrary } from './assets.js';
 import type { CompanionContent } from './content.js';
 import { traceStage } from './execution-trace.js';
 import type { ContinuousHearing, HearingWindowSummary } from './hearing.js';
 import type { MediaJournal, CapturedVideo, TimedFrame } from './media.js';
+import { pickShareScreenTitle } from './proactive-share.js';
 import type { DevicePort, ModelPort } from './runtime-ports.js';
 import type { PendingAttachmentState, PendingMediaState } from './runtime-prompt.js';
 import type { Safety } from './safety.js';
@@ -28,6 +30,7 @@ export interface PerformActionDeps {
   device: DevicePort;
   model: ModelPort;
   safety: Safety;
+  agiCognition?: AgiCognitionEngine;
   assets: AssetLibrary;
   content: CompanionContent;
   media: MediaJournal;
@@ -1061,6 +1064,9 @@ export async function performRuntimeAction(
       verified: false,
     };
   }
+  if (action.kind === 'run_skill') {
+    return executeRunSkillMacro(deps, action, signal);
+  }
   if (action.kind === 'listen_media') {
     const audio = await captureMediaAudioAction(deps, action.duration, signal);
     deps.media.attachAudio(audio);
@@ -1134,6 +1140,8 @@ export async function performRuntimeAction(
           error: redact(String(e)),
         }))
       : undefined;
+  const lastObs = deps.lastObservation();
+  const titleHint = Array.isArray(lastObs?.ui) ? pickShareScreenTitle(lastObs.ui, '') : '';
   const result = await deps.media
     .sample(
       action.duration,
@@ -1157,6 +1165,8 @@ export async function performRuntimeAction(
       signal,
       undefined,
       captureVideo,
+      'watch',
+      titleHint,
     )
     .catch(async (e) => {
       if (audioTask) {
@@ -1342,6 +1352,8 @@ export async function collectMediaPreRoll(
     traceStage('media-preroll', { status: 'quiet', samples: clip.samples.length });
     return;
   }
+  const lastObs = deps.lastObservation();
+  const titleHint = Array.isArray(lastObs?.ui) ? pickShareScreenTitle(lastObs.ui, '') : '';
   const result = await deps.media.sample(
     c.perception.mediaAutoCaptureMs,
     (s) => deps.screenObservation(true, c, s),
@@ -1349,6 +1361,7 @@ export async function collectMediaPreRoll(
     undefined,
     async () => clip,
     'preroll',
+    titleHint,
   );
   signal.throwIfAborted();
   let alignedFrames = result.frames;
@@ -1473,4 +1486,301 @@ export async function recordAccessibilityFailureOutcome(
     deps.lastObservation()?.package,
   );
   return recovery;
+}
+
+function renderSkillTemplate(raw: string, params: Record<string, string>): string {
+  return raw.replace(/\{\{([^{}]+)\}\}/g, (_, key) => params[key.trim()] ?? '');
+}
+
+function screenContainsText(obs: Observation, needle: string): boolean {
+  const clean = needle.trim().toLowerCase();
+  if (!clean) return false;
+  if (
+    obs.ui.some(
+      (n) => n.visible !== false && `${n.text} ${n.description}`.toLowerCase().includes(clean),
+    )
+  ) {
+    return true;
+  }
+  if (obs.ocr?.status === 'ok') {
+    return obs.ocr.textTargets.some((t) => String(t.text ?? '').toLowerCase().includes(clean));
+  }
+  return false;
+}
+
+function resolveSemanticTarget(
+  obs: Observation,
+  opts: { text: string; resourceId?: string; preferEditable?: boolean },
+): { nodeId?: string; x?: number; y?: number } | null {
+  const visibleNodes = obs.ui.filter((n) => n.visible !== false && !n.password);
+  const rid = opts.resourceId?.trim();
+  if (rid) {
+    const ridHits = visibleNodes.filter(
+      (n) => n.resourceId === rid || n.resourceId.endsWith('/' + rid),
+    );
+    if (ridHits.length) {
+      const preferred =
+        ridHits.find((n) => (opts.preferEditable ? n.editable : n.clickable)) ?? ridHits[0];
+      return { nodeId: preferred.id };
+    }
+  }
+  const needle = opts.text.trim().toLowerCase();
+  if (needle) {
+    let bestNode: Observation['ui'][number] | undefined;
+    let bestScore = -1;
+    for (const n of visibleNodes) {
+      const fields = [n.text, n.description].map((v) => v.trim().toLowerCase()).filter(Boolean);
+      if (!fields.length) continue;
+      let score = 0;
+      if (fields.some((f) => f === needle)) score = 3;
+      else if (fields.some((f) => f.includes(needle))) score = 2;
+      else continue;
+      if (opts.preferEditable && n.editable) score += 2;
+      else if (!opts.preferEditable && n.clickable) score += 1;
+      if (score > bestScore) {
+        bestScore = score;
+        bestNode = n;
+      }
+    }
+    if (bestNode) return { nodeId: bestNode.id };
+
+    if (obs.ocr?.status === 'ok') {
+      const hit = obs.ocr.textTargets.find((t) =>
+        String(t.text ?? '').trim().toLowerCase().includes(needle),
+      );
+      if (hit) {
+        if (
+          Array.isArray(hit.tap) &&
+          Number.isFinite(hit.tap[0]) &&
+          Number.isFinite(hit.tap[1])
+        ) {
+          return { x: Math.round(hit.tap[0]), y: Math.round(hit.tap[1]) };
+        }
+        if (Array.isArray(hit.box) && hit.box.length === 4) {
+          return {
+            x: Math.round((hit.box[0] + hit.box[2]) / 2),
+            y: Math.round((hit.box[1] + hit.box[3]) / 2),
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+async function executeRunSkillMacro(
+  deps: PerformActionDeps,
+  action: Extract<Action, { kind: 'run_skill' }>,
+  signal: AbortSignal,
+) {
+  const c = deps.store.config();
+  const skill = deps.agiCognition?.getSkill(action.id) ?? null;
+  if (!skill || !skill.macro || !deps.agiCognition?.isMacroRunnable(skill, c.freeRoam)) {
+    return {
+      kind: 'run_skill',
+      skillId: action.id,
+      ...(skill ? { name: skill.name } : {}),
+      ok: false,
+      completedSteps: 0,
+      totalSteps: skill?.macro?.steps.length ?? 0,
+      haltedReason: skill
+        ? '该技能当前没有可执行的肌肉记忆宏，或连续失败已被降级'
+        : '找不到对应的活体技能',
+      dispatched: false,
+      acknowledged: false,
+      verified: false,
+    };
+  }
+
+  const params = action.params ?? {};
+  const missingParam = skill.macro.params.find(
+    (p) => typeof params[p] !== 'string' || !params[p].trim(),
+  );
+  if (missingParam) {
+    return {
+      kind: 'run_skill',
+      skillId: skill.id,
+      name: skill.name,
+      ok: false,
+      completedSteps: 0,
+      totalSteps: skill.macro.steps.length,
+      haltedReason: `缺少必需参数：${missingParam}`,
+      dispatched: false,
+      acknowledged: false,
+      verified: false,
+    };
+  }
+
+  let currentObs = deps.lastObservation() ?? (await deps.screenObservation(false, c, signal));
+  const stepDeps: PerformActionDeps = {
+    ...deps,
+    lastObservation: () => currentObs,
+    screenObservation: async (capture, cfg, sig) => {
+      currentObs = await deps.screenObservation(capture, cfg, sig);
+      return currentObs;
+    },
+  };
+
+  const delayMs = skill.macro.delayMs ?? 350;
+  const stepResults: Array<{
+    index: number;
+    kind: SkillMacroStep['kind'];
+    ok: boolean;
+    error?: string;
+  }> = [];
+  let completedSteps = 0;
+  let dispatchedAny = false;
+  let haltedStep: number | undefined;
+  let haltedReason: string | undefined;
+
+  for (let i = 0; i < skill.macro.steps.length; i++) {
+    signal.throwIfAborted();
+    const step = skill.macro.steps[i];
+    let stepAction: Action | null = null;
+    if (step.kind === 'launch') {
+      stepAction = { kind: 'launch', package: step.package };
+    } else if (step.kind === 'tap_text') {
+      const targetText = renderSkillTemplate(step.text, params);
+      const target = resolveSemanticTarget(currentObs, {
+        text: targetText,
+        resourceId: step.resourceId,
+        preferEditable: false,
+      });
+      if (!target) {
+        haltedStep = i;
+        haltedReason = `找不到点击目标「${targetText}」`;
+      } else {
+        stepAction = { kind: 'tap', ...target };
+      }
+    } else if (step.kind === 'tap_and_type') {
+      const targetText = renderSkillTemplate(step.text, params);
+      const inputText = renderSkillTemplate(step.input, params);
+      const target = resolveSemanticTarget(currentObs, {
+        text: targetText,
+        resourceId: step.resourceId,
+        preferEditable: true,
+      });
+      if (!target) {
+        haltedStep = i;
+        haltedReason = `找不到输入框「${targetText}」`;
+      } else {
+        stepAction = {
+          kind: 'tap_and_type',
+          ...target,
+          text: inputText,
+          ...(step.submit !== undefined ? { submit: step.submit } : {}),
+          ...(step.clearFirst !== undefined ? { clearFirst: step.clearFirst } : {}),
+        };
+      }
+    } else if (step.kind === 'scroll_until_text') {
+      stepAction = {
+        kind: 'scroll_until_text',
+        query: renderSkillTemplate(step.query, params),
+        ...(step.direction !== undefined ? { direction: step.direction } : {}),
+        ...(step.maxSwipes !== undefined ? { maxSwipes: step.maxSwipes } : {}),
+      };
+    } else if (step.kind === 'scroll') {
+      stepAction = {
+        kind: 'scroll',
+        direction: step.direction,
+        ...(step.distance !== undefined ? { distance: step.distance } : {}),
+      };
+    } else if (step.kind === 'key') {
+      stepAction = { kind: 'key', key: step.key };
+    } else if (step.kind === 'wait') {
+      stepAction = { kind: 'wait', duration: step.duration ?? 500 };
+    }
+
+    if (haltedStep !== undefined || !stepAction) {
+      stepResults.push({ index: i, kind: step.kind, ok: false, error: haltedReason });
+      break;
+    }
+
+    const verdict = deps.safety.check(stepAction, currentObs, c, null, false);
+    if (!verdict.allowed || !verdict.action) {
+      haltedStep = i;
+      haltedReason = verdict.reason;
+      stepResults.push({ index: i, kind: step.kind, ok: false, error: haltedReason });
+      break;
+    }
+
+    try {
+      const res = (await performRuntimeAction(stepDeps, verdict.action, signal)) as any;
+      if (step.kind !== 'wait' && res?.dispatched !== false) dispatchedAny = true;
+      if (step.kind === 'scroll_until_text' && res?.found !== true) {
+        haltedStep = i;
+        haltedReason = `滚动后仍未找到「${renderSkillTemplate(step.query, params)}」`;
+        stepResults.push({ index: i, kind: step.kind, ok: false, error: haltedReason });
+        break;
+      }
+      if (
+        step.kind === 'tap_and_type' &&
+        (res?.dispatched === false || res?.acknowledged === false)
+      ) {
+        haltedStep = i;
+        haltedReason = '输入步骤未完成聚焦或未生效';
+        stepResults.push({ index: i, kind: step.kind, ok: false, error: haltedReason });
+        break;
+      }
+      if (step.kind !== 'wait') {
+        await wait(step.kind === 'launch' ? Math.max(delayMs, 600) : delayMs, undefined, {
+          signal,
+        });
+        signal.throwIfAborted();
+        currentObs = await deps.screenObservation(false, c, signal);
+        if ('expectPackage' in step && step.expectPackage && currentObs.package !== step.expectPackage) {
+          haltedStep = i;
+          haltedReason = `页面落在 ${currentObs.package}，预期为 ${step.expectPackage}`;
+          stepResults.push({ index: i, kind: step.kind, ok: false, error: haltedReason });
+          break;
+        }
+        if ('expectText' in step && step.expectText) {
+          const expected = renderSkillTemplate(step.expectText, params);
+          if (!screenContainsText(currentObs, expected)) {
+            haltedStep = i;
+            haltedReason = `未看到预期内容「${expected}」`;
+            stepResults.push({ index: i, kind: step.kind, ok: false, error: haltedReason });
+            break;
+          }
+        }
+      }
+      stepResults.push({ index: i, kind: step.kind, ok: true });
+      completedSteps++;
+    } catch (err) {
+      if (signal.aborted) throw err;
+      haltedStep = i;
+      haltedReason = err instanceof Error ? err.message : String(err);
+      stepResults.push({ index: i, kind: step.kind, ok: false, error: haltedReason });
+      break;
+    }
+  }
+
+  const ok = haltedStep === undefined && completedSteps === skill.macro.steps.length;
+  deps.agiCognition.recordSkillOutcome(skill.id, ok, { isMacro: true });
+  deps.store.event(
+    'living-skill-macro-executed',
+    {
+      id: skill.id,
+      name: skill.name,
+      ok,
+      completedSteps,
+      totalSteps: skill.macro.steps.length,
+      ...(haltedReason ? { haltedReason } : {}),
+    },
+    null,
+    currentObs.package || skill.package,
+  );
+  return {
+    kind: 'run_skill',
+    skillId: skill.id,
+    name: skill.name,
+    ok,
+    completedSteps,
+    totalSteps: skill.macro.steps.length,
+    ...(haltedStep !== undefined ? { haltedStep, haltedReason } : {}),
+    steps: stepResults,
+    dispatched: dispatchedAny,
+    acknowledged: ok,
+    verified: ok,
+  };
 }

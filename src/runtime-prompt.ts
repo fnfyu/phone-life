@@ -127,6 +127,13 @@ export interface PromptBuildDeps {
   lifeRhythm?: LifeRhythmSnapshot | null;
   curiositySeeds?: CuriositySeed[];
   ownerNotes?: OwnerNote[];
+  feedbackForOwner?: Array<{
+    id: string;
+    source: string;
+    summary: string;
+    count: number;
+    since: string;
+  }>;
   recentSurprises?: Array<{
     at: string;
     package: string | null;
@@ -139,12 +146,17 @@ export interface PromptBuildDeps {
   livingSkills?: Array<{
     id: string;
     name: string;
+    domain?: string;
     status: string;
+    fromPackage?: string;
+    fromApp?: string;
     trigger: string;
     steps: string[];
     recovery: string[];
     verify: string;
     stats: string;
+    runnable?: boolean;
+    params?: string[];
   }>;
   activeFacts?: Array<{ s: string; p: string; o: string; note?: string; since: string }>;
   worldPulse?: WorldPulseItem[];
@@ -457,10 +469,10 @@ export function buildDecisionPrompt(
           consecutiveRests,
           note: `你已经连续休息了 ${consecutiveRests} 轮，刚睡醒且当前页面停滞不动。别再复读上一轮“眼睛酸/先飘一会儿”继续原地 rest，现在换一个真实行动（点播放、滑到下一条、按返回、换个 App 或去 QQ 找主人聊两句）。`,
         }
-      : c.freeRoam && consecutiveRests >= 3
+      : c.freeRoam && consecutiveRests >= 2
         ? {
             consecutiveRests,
-            note: `你已经在当前画面连续休息了 ${consecutiveRests} 轮；如果还想继续多睡一会儿，可以直接把 restSeconds 设长一些（例如 300–900 秒）减少空醒；如果想换点事做，也可以现在滑一滑、切个 App 或找人聊两句。`,
+            note: `你已经在当前画面连续休息了 ${consecutiveRests} 轮，页面也没什么新变化。别继续原地 rest 发呆了，换个有意思的动作——切去刷社区、看视频、翻好奇清单、打开没逛过的新 App，或者找人聊两句。`,
           }
         : null;
   const attentionPending = c.allowNotificationAwareness
@@ -526,6 +538,13 @@ export function buildDecisionPrompt(
       ? { total: allAssets.length, recent: allAssets.slice(0, 4) }
       : allAssets;
   const rawRecentMedia = deps.media.recentContext(deps.pendingMedia?.sessionId);
+  const visibleTexts = [
+    ...(Array.isArray(o.ui)
+      ? o.ui.filter((n) => !n.editable && n.visible !== false).map((n) => n.text || n.description)
+      : []),
+    ...(o.ocr?.status === 'ok' ? o.ocr.textTargets.slice(0, 30).map((t) => t.text) : []),
+  ].filter(Boolean);
+  const watchedVideos = deps.media.watchedContext(o.package, visibleTexts, 10);
   const videoGapRecap = buildVideoGapRecap({
     observation: o,
     hasPendingMedia: Boolean(deps.pendingMedia),
@@ -652,20 +671,24 @@ export function buildDecisionPrompt(
       outgoing: chat?.outgoing ?? '',
     },
     life: deps.store.life(),
-    ...(deps.lifeRhythm
+    ...(deps.lifeRhythm ? { lifeRhythm: deps.lifeRhythm } : {}),
+    ...(deps.curiositySeeds?.length
       ? {
-          lifeRhythm: c.freeRoam
-            ? {
-                phase: deps.lifeRhythm.phase,
-                phaseLabel: deps.lifeRhythm.phaseLabel,
-                localHour: deps.lifeRhythm.localHour,
-                energy: deps.lifeRhythm.energy,
-              }
-            : deps.lifeRhythm,
+          curiositySeeds: c.freeRoam
+            ? deps.curiositySeeds.map((s) => ({
+                id: s.id,
+                topic: s.topic,
+                sparkReason: s.sparkReason,
+                status: s.status,
+                ...(s.angles.length
+                  ? { recentAngles: s.angles.slice(-3).map((a) => a.note) }
+                  : {}),
+              }))
+            : deps.curiositySeeds,
         }
       : {}),
-    ...(deps.curiositySeeds?.length ? { curiositySeeds: deps.curiositySeeds } : {}),
     ...(deps.ownerNotes?.length ? { ownerNotes: deps.ownerNotes } : {}),
+    ...(deps.feedbackForOwner?.length ? { feedbackForOwner: deps.feedbackForOwner } : {}),
     ...(deps.recentSurprises?.length ? { recentSurprises: deps.recentSurprises } : {}),
     ...(deps.coreMemory && Object.keys(deps.coreMemory).length ? { coreMemory: deps.coreMemory } : {}),
     ...(deps.livingSkills?.length ? { livingSkills: deps.livingSkills } : {}),
@@ -738,15 +761,20 @@ export function buildDecisionPrompt(
       recalled: workingMemory.recalled.map(({ note: _redundantNote, ...compact }) => compact),
     },
     cognitiveMemory: c.cognition.enabled
-      ? {
-          mode: deps.cognitiveContext.mode,
-          hits: promptCognitiveHits,
-          interests: c.freeRoam
-            ? deps.cognition
-                .interests(memoryContext)
-                .map(({ sourceIds: _ids, ...rest }) => rest)
-            : deps.cognition.interests(memoryContext),
-          suggestions: deps.cognition.suggestions(memoryContext).slice(0, 3),
+      ? (() => {
+          const topInterests = [...deps.cognition.interests(memoryContext)]
+            .sort(
+              (a, b) =>
+                (a.state === 'stable' ? 0 : 1) - (b.state === 'stable' ? 0 : 1) || b.score - a.score,
+            )
+            .slice(0, c.freeRoam ? 10 : 16);
+          return {
+            mode: deps.cognitiveContext.mode,
+            hits: promptCognitiveHits,
+            interests: c.freeRoam
+              ? topInterests.map(({ sourceIds: _ids, ...rest }) => rest)
+              : topInterests,
+            suggestions: deps.cognition.suggestions(memoryContext).slice(0, 3),
           proposalSources:
             deps.inlineCognitionBatch?.sources.slice(0, c.freeRoam ? 2 : 4).map((s) =>
               cognitiveHits.some((h) => h.id === s.id)
@@ -778,8 +806,9 @@ export function buildDecisionPrompt(
                     }
                   : { ...s, text: s.text.slice(0, c.freeRoam ? 120 : 200) },
             ) ?? [],
-          localOnly: true,
-        }
+            localOnly: true,
+          };
+        })()
       : null,
     executionProgress: c.freeRoam
       ? { attempts: promptExecution.attempts }
@@ -790,12 +819,7 @@ export function buildDecisionPrompt(
     ...(textTargets ? { textTargets } : {}),
     ...(wakingMind ? { wakingMind } : {}),
     ...(restBreakHint ? { restBreakHint } : {}),
-    ...(() => {
-      if (!deps.attentionCue) return {};
-      if (!c.freeRoam) return { attentionCue: deps.attentionCue };
-      const { focusDrift: _ignored, ...restCue } = deps.attentionCue;
-      return Object.keys(restCue).length ? { attentionCue: restCue } : {};
-    })(),
+    ...(deps.attentionCue ? { attentionCue: deps.attentionCue } : {}),
     ...(manualWake ? { manualWake } : {}),
     ...(attentionPending.length ? { attention: attentionPending } : {}),
     assets: promptAssets,
@@ -890,6 +914,7 @@ export function buildDecisionPrompt(
         }
       : {}),
     ...(recentMedia.length ? { recentMedia } : {}),
+    ...(watchedVideos ? { watchedVideos } : {}),
     ...(videoGapRecap ? { videoGapRecap } : {}),
     goal: deps.store.activeGoal() ?? null,
     observation: {

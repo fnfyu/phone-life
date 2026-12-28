@@ -312,6 +312,43 @@ class Tests(unittest.TestCase):
         self.assertTrue(c.execute('DEV1', {'kind': 'set_orientation', 'orientation': 'landscape'})['performed'])
         self.assertTrue(c.execute('DEV1', {'kind': 'set_orientation', 'orientation': 'auto'})['performed'])
 
+    def test_close_app_and_launch_close_previous(self):
+        controller, fixture = self.make()
+        res = controller.execute('FIXTURE', {'kind': 'close_app', 'package': 'com.example.video'})
+        self.assertEqual(res['performed'], True)
+        self.assertEqual(res['kind'], 'close_app')
+        self.assertEqual(res['package'], 'com.example.video')
+        self.assertTrue(
+            any(argv[-4:] == ['shell', 'am', 'force-stop', 'com.example.video'] for argv, _ in fixture.calls)
+        )
+
+        for forbidden in [
+            'com.mobilerun.portal',
+            'com.dsh.phonelife.voice',
+            'com.android.systemui',
+            'com.bbk.launcher2',
+        ]:
+            with self.assertRaises(ControllerError) as ctx:
+                controller.execute('FIXTURE', {'kind': 'close_app', 'package': forbidden})
+            self.assertEqual(ctx.exception.code, 'FORBIDDEN_PACKAGE')
+
+        fixture.calls.clear()
+        launched = controller.execute(
+            'FIXTURE',
+            {'kind': 'launch', 'package': 'com.example.next', 'closePackage': 'com.example.prev'},
+        )
+        self.assertEqual(launched['performed'], True)
+        self.assertEqual(launched['package'], 'com.example.next')
+        self.assertEqual(launched['closedPackage'], 'com.example.prev')
+        adb_cmds = [argv[3:] if '-s' in argv else argv[1:] for argv, _ in fixture.calls]
+        stop_idx = next(i for i, a in enumerate(adb_cmds) if a == ['shell', 'am', 'force-stop', 'com.example.prev'])
+        launch_idx = next(
+            i
+            for i, a in enumerate(adb_cmds)
+            if a == ['shell', 'monkey', '-p', 'com.example.next', '-c', 'android.intent.category.LAUNCHER', '1']
+        )
+        self.assertLess(stop_idx, launch_idx)
+
 
 if __name__ == '__main__':
     unittest.main()

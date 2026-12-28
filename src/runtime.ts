@@ -272,7 +272,7 @@ export class Runtime {
     this.selfIteration = new SelfIterationPipeline(store);
     this.lifeStudio = new CompanionLifeStudio(store);
     this.intelligence = new IntelligenceSubstrate(store);
-    this.agiCognition = new AgiCognitionEngine(store);
+    this.agiCognition = new AgiCognitionEngine(store, dependencies.memoryEmbeddings);
     this.worldFeeds = new WorldFeedHub(store);
     this.executionProgress = new ExecutionProgress(store);
     this.livedMemory = new LivedMemory(store);
@@ -304,13 +304,17 @@ export class Runtime {
       selfEvolution: this.selfEvolution,
       selfIteration: this.selfIteration,
       agiCognition: this.agiCognition,
+      lifeStudio: this.lifeStudio,
       dreamExtraContext: () => this.buildDreamExtraContext(),
       worldFeeds: this.worldFeeds,
       memorySummaries: this.memorySummaries,
       notebook: this.notebook,
       askSummary: (prompt, config, signal) => this.ask(prompt, config, signal, undefined, true),
       backup: () => this.backup(),
-      backfillVisualMemory: () => this.visualMemory.backfillMissingVectors(12),
+      backfillVisualMemory: async () => {
+        await this.visualMemory.backfillMissingVectors(12, undefined, true);
+        await this.agiCognition.backfillSkillVectors(24, undefined, true);
+      },
       mode: () => this.mode(),
       isDisposed: () => this.disposed,
     });
@@ -360,6 +364,7 @@ export class Runtime {
             'system_action',
             'set_orientation',
             'action_sequence',
+            'run_skill',
             'compose_text',
             'clear_text',
             'replace_text',
@@ -1350,6 +1355,7 @@ export class Runtime {
       device: this.device,
       model: this.model,
       safety: this.safety,
+      agiCognition: this.agiCognition,
       assets: this.assets,
       content: this.content,
       media: this.media,
@@ -1651,6 +1657,18 @@ export class Runtime {
     }
     const conversationHistory =
       !summary && !previewCrop ? this.buildDecisionHistory(10, 8000) : undefined;
+    const isAutonomousExploreTurn =
+      !summary &&
+      !previewCrop &&
+      c.freeRoam &&
+      this.store.activeGoal()?.source !== 'human' &&
+      !['com.tencent.mm', 'com.tencent.mobileqq'].includes(this.lastObservation?.package ?? '');
+    const explorationTemperature = isAutonomousExploreTurn
+      ? this.currentAttentionCue?.focusDrift ||
+        computeLifeRhythm(this.store, new Date(), this.lastObservation?.package).monotonyScore >= 65
+        ? 0.95
+        : 0.85
+      : undefined;
     return requestDecisionModel(this.store, this.model, {
       prompt,
       ...(conversationHistory?.length ? { conversationHistory } : {}),
@@ -1659,6 +1677,7 @@ export class Runtime {
       formatCorrection: this.modelFormatCorrection,
       screenshot,
       summary,
+      ...(explorationTemperature !== undefined ? { temperature: explorationTemperature } : {}),
       frames,
       attachmentImages,
       audioClips,
@@ -1895,6 +1914,7 @@ export class Runtime {
     chat: Conversation | null,
     experience: ReturnType<ExperienceMemory['context']>,
     tipContext?: TipContext,
+    livingSkills?: ReturnType<AgiCognitionEngine['skillsContextForPackage']>,
   ) {
     return buildDecisionPrompt(
       {
@@ -1938,9 +1958,10 @@ export class Runtime {
         lifeRhythm: computeLifeRhythm(this.store, new Date(), o.package),
         curiositySeeds: this.lifeStudio.activeCuriosityContext(5),
         ownerNotes: this.lifeStudio.pendingOwnerNotes(6),
+        feedbackForOwner: this.selfIteration.pendingOwnerFeedback(2),
         recentSurprises: this.intelligence.recentHighSurprises(3),
         coreMemory: this.agiCognition.coreMemoryContext(),
-        livingSkills: this.agiCognition.skillsContextForPackage(o.package, 5),
+        livingSkills: livingSkills ?? this.agiCognition.skillsContextForPackage(o.package, 6, c.freeRoam),
         activeFacts: this.agiCognition.activeFactsContext(10),
         worldPulse: this.worldFeeds.pulseContext(4),
         verifiedRecalls: this.currentVerifiedRecalls,
@@ -2254,6 +2275,7 @@ export class Runtime {
             executionProgress: this.executionProgress,
             livedMemory: this.livedMemory,
             cognition: this.cognition,
+            agiCognition: this.agiCognition,
             memoryAgent: this.memoryAgent,
             askSummary: (promptText, cfg, sig) => this.ask(promptText, cfg, sig, undefined, true),
           },
@@ -2281,7 +2303,8 @@ export class Runtime {
           {
             store: this.store,
             perception: this.perception,
-            buildPrompt: (p) => this.prompt(p.config, p.observation, p.chat, p.experience, p.tipContext),
+            buildPrompt: (p) =>
+              this.prompt(p.config, p.observation, p.chat, p.experience, p.tipContext, p.livingSkills),
             ask: (prompt, cfg, sig, screenshot, frms, attImgs) =>
               this.ask(prompt, cfg, sig, screenshot, false, frms, attImgs),
           },
@@ -2386,15 +2409,59 @@ export class Runtime {
       chat = updated.chat;
       g = updated.goal;
       const { decisionEvent, procedureIds, tipIdsUsed, strategyIdsUsed } = updated;
-      if (d.action && !d.diary && !d.memories?.length && !d.cognition && !d.selfUpdate) {
-        this.cognitionMaintenance.recordFastActionContext({
-          at: new Date().toISOString(),
-          package: o.package,
-          ...(g?.title ? { goalTitle: g.title } : {}),
-          actionKind: d.action.kind,
-          reason: d.reason,
-          ...(d.evaluation ? { evaluation: d.evaluation } : {}),
-        });
+      const allowChatContext = !o.sensitive && !this.safety.hasCredentialInput(o);
+      const chatTitle = allowChatContext
+        ? (d.screenReading?.title?.trim() || chat?.title?.trim() || '').slice(0, 60)
+        : '';
+      const rawIncoming = !allowChatContext
+        ? []
+        : d.screenReading?.messages?.length && o.screenshot
+          ? d.screenReading.messages
+              .filter((m) => m.direction === 'incoming')
+              .map((m) => redact(m.text).trim().slice(0, 120))
+              .filter(Boolean)
+              .slice(-4)
+          : chat?.observedMessages?.length
+            ? chat.observedMessages
+                .filter((m) => m.direction === 'incoming')
+                .map((m) => redact(m.text).trim().slice(0, 120))
+                .filter(Boolean)
+                .slice(-4)
+            : chat?.incoming?.trim()
+              ? chat.incoming
+                  .split('\n')
+                  .map((s) => redact(s).trim().slice(0, 120))
+                  .filter(Boolean)
+                  .slice(-4)
+              : [];
+      const outgoingText =
+        allowChatContext && d.action?.kind === 'compose_text'
+          ? redact(
+              d.action.messages?.length ? d.action.messages.join(' / ') : (d.action.text ?? ''),
+            )
+              .trim()
+              .slice(0, 120)
+          : '';
+      const isFastAction = Boolean(
+        d.action && !d.diary && !d.memories?.length && !d.cognition && !d.selfUpdate,
+      );
+      const hasUncommittedChat =
+        rawIncoming.length > 0 && !d.coreMemoryEdit && !d.factUpdate && !d.skillProposal;
+      if (isFastAction || hasUncommittedChat) {
+        this.cognitionMaintenance.recordFastActionContext(
+          {
+            at: new Date().toISOString(),
+            package: o.package,
+            ...(g?.title ? { goalTitle: g.title } : {}),
+            actionKind: d.action?.kind ?? d.outcome,
+            reason: d.reason,
+            ...(d.evaluation ? { evaluation: d.evaluation } : {}),
+            ...(chatTitle && (rawIncoming.length || outgoingText) ? { chatTitle } : {}),
+            ...(rawIncoming.length ? { incomingMessages: rawIncoming } : {}),
+            ...(outgoingText ? { outgoingText } : {}),
+          },
+          { onlyIfFreshIncoming: !isFastAction },
+        );
       }
       // Proactive sharing desire: share vivid non-sensitive moments with screenshot onto the desktop pet overlay.
       if (!o.sensitive && !this.safety.hasCredentialInput(o)) {
@@ -2502,11 +2569,11 @@ export class Runtime {
           else break;
         }
         const backoffFloor =
-          priorRests >= 2 && (c.freeRoam || !manualWake)
+          !c.freeRoam && priorRests >= 2 && !manualWake
             ? Math.min(900, 120 * 2 ** Math.min(3, priorRests - 2))
             : 0;
         let seconds = c.freeRoam
-          ? Math.max(requestedSeconds, backoffFloor)
+          ? requestedSeconds
           : Math.min(
               requestedSeconds,
               configuredLimit,
@@ -3112,6 +3179,21 @@ export class Runtime {
     try {
       const uiSummary = this.uiStateGraph.summary(6);
       const tel = computeRuntimeTelemetry(this.store, { hours: 48 });
+      const c = this.store.config();
+      const rhythm = computeLifeRhythm(this.store, new Date(), this.lastObservation?.package);
+      const activeCuriosities = this.lifeStudio.activeCuriosityContext(4).map((s) => ({
+        topic: s.topic,
+        sparkReason: s.sparkReason,
+        status: s.status,
+      }));
+      const worldPulse = this.worldFeeds.pulseContext(3).map((w) => ({
+        name: w.name,
+        summary: w.summary,
+      }));
+      const personaHint = [c.companionName, redact(c.personality || '').trim()]
+        .filter(Boolean)
+        .join('：')
+        .slice(0, 240);
       return {
         uiBottlenecks: uiSummary.bottlenecks,
         telemetrySummary: {
@@ -3122,6 +3204,13 @@ export class Runtime {
           thinkTotalP50Ms: tel.latency.thinkTotalMs.p50,
           previewTruncatedRetries: tel.tapAndPreview.previewTruncatedRetries,
           formatFailures: tel.continuity.formatFailures,
+        },
+        ...(rhythm.freshApps.length ? { freshApps: rhythm.freshApps } : {}),
+        ...(activeCuriosities.length ? { activeCuriosities } : {}),
+        ...(worldPulse.length ? { worldPulse } : {}),
+        ...(personaHint ? { personaHint } : {}),
+        onCuriosityProposal: (p: { topic: string; sparkReason?: string }) => {
+          this.lifeStudio.applyCuriosityProposal(p, null);
         },
       };
     } catch {

@@ -8,14 +8,14 @@
 
 ### 使用入口与动作形态
 
-- 后端 RPC 与单测保留完整屏幕诊断与定位接口（`ScreenPanel` 组件源码位于 `src/screen-panel.tsx`），但当前独立应用主导航已重整为 6 页，**尚未将 `ScreenPanel` 挂载到主界面**。定位测试接口默认只读不点击；唯一当前目标仍须显式确认，普通应用须人工接管，暂停状态下仅自有 `UiDiagnosticActivity` 允许明确确认的可逆测试。
+- 后端 RPC 保留完整屏幕诊断与定位接口（原未挂载的旧版 `src/screen-panel.tsx` 已移除），当前独立应用主导航维持 6 个核心页面。定位测试接口默认只读不点击；唯一当前目标仍须显式确认，普通应用须人工接管，暂停状态下仅自有 `UiDiagnosticActivity` 允许明确确认的可逆测试。
 - 除传统 `tap(x,y)` / `tap(nodeId)` 外，决策支持：
   - 语义目标 `tap.target`（不与旧坐标/nodeId 混用，不接收模型生成的已解析证据或权限）：
     ```json
     {"kind":"tap","target":{"description":"点击继续按钮","text":"继续","context":"设置向导","expected":{"kind":"visible-text","value":"完成设置"}}}
     ```
   - `tap` 可选 `fallback`、`ocrId`、`coordinateSpace`（`device-px` / `image-px` / `normalized-1000`），配合坐标吸附、快速路径重锚定与可配置的落点预览复看（`perception.tapPreviewEnabled`）。
-  - 扩展动作：`pinch_zoom`、`drag_slider`、`zoom_region`、`tap_and_type`、`scroll_until_text`、`double_tap`、`wait`、`scroll`、`clear_text`、`replace_text`、`hide_keyboard`、`relaunch`、`voice_message`、`asset_sing`、`voice_convert`、`restore_accessibility`、`recall` 等。
+  - 扩展动作：`multi_tap`、`fling`、`edge_swipe`、`multi_gesture`、`two_finger_swipe`、`rotate_gesture`、`pinch_zoom`、`drag_slider`、`zoom_region`、`tap_and_type`、`scroll_until_text`、`double_tap`、`wait`、`scroll`、`clear_text`、`replace_text`、`text_select`、`clipboard_set`、`clipboard_get`、`system_action`、`set_orientation`、`hide_keyboard`、`relaunch`、`close_app`、`action_sequence`、`run_skill`、`voice_message`、`asset_sing`、`voice_convert`、`restore_accessibility`、`recall` 等。
 - 重复文字不能默选第一个，可提供区域、父容器上下文、资源 ID 或角色；仍有歧义就重新观察。当前原生节点优先 `ACTION_CLICK`，其次同图 OCR、已配置多模态路由。视觉 `confidence` 是模型自述，不是校准概率，更不是点击许可。
 
 ### 真实实现与证据

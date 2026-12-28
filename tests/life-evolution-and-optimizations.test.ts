@@ -71,9 +71,16 @@ test('lived-memory daySource prioritizes newest pending days first while still c
   });
 });
 
-test('self-evolution computes monotony telemetry for diagnostics but does not force diversity nudges in freeRoam reflection', () => {
+test('self-evolution surfaces monotonyAlert and personaAnchor in freeRoam reflection without rigid quotas', () => {
   withStore((store) => {
     const baseMs = Date.parse('2026-12-10T10:00:00.000Z');
+    store.saveConfig({
+      ...store.config(),
+      companionName: '小鲸鱼',
+      personality: '顶级乐子人，喜欢到处瞎逛找新鲜事。',
+      roleCard: '二次元小鲸鱼',
+      freeRoam: true,
+    });
     const lived = new LivedMemory(store, () => baseMs);
     for (let i = 0; i < 20; i++) {
       store.db
@@ -99,14 +106,17 @@ test('self-evolution computes monotony telemetry for diagnostics but does not fo
     }
     const evo = new SelfEvolution(store, () => baseMs);
     const habits = evo.computeHabits('TESTDEV');
-    assert.ok(habits?.monotonyAlert, 'computeHabits still reports telemetry for diagnostics');
+    assert.ok(habits?.monotonyAlert, 'computeHabits reports monotony telemetry');
     assert.equal(habits.monotonyAlert.dominantPackage, 'com.max.xiaoheihe');
     assert.equal(habits.monotonyAlert.sharePct, 100);
     const src = evo.reflectionSource('TESTDEV', true, true);
     assert.ok(src);
-    assert.equal(src.habits?.monotonyAlert, undefined, 'freeRoam reflection should not inject monotonyAlert');
+    assert.ok(src.habits?.monotonyAlert, 'freeRoam reflection should retain monotonyAlert');
+    assert.equal(src.personaAnchor?.name, '小鲸鱼');
+    assert.match(src.personaAnchor?.personality ?? '', /乐子人/);
     const prompt = evo.reflectionPrompt(src, true);
     assert.equal(prompt.includes('多样性防坍缩约束'), false);
+    assert.match(prompt, /质检员|文献核查员/);
     void lived;
   });
 });
@@ -195,10 +205,27 @@ test('intelligence substrate tracks prediction surprise, computes telemetry, and
     assert.ok(resolved);
     assert.ok(resolved.surprise >= 0.65, `expected high surprise, got ${resolved.surprise}`);
 
+    const ep2 = intel.recordExpectation({
+      expectation: '往下翻看看推荐列表',
+      package: 'com.max.xiaoheihe',
+      goalId: null,
+      actionKind: 'swipe',
+    });
+    assert.ok(ep2);
+    const discovery = intel.resolveLatestExpectation({
+      actualOutcome: '意外发现帖子底部的隐藏彩蛋，原来还能这样玩',
+      uiChanged: true,
+      visualChanged: true,
+      packageAfter: 'com.max.xiaoheihe',
+      actionErrored: false,
+    });
+    assert.ok(discovery);
+    assert.ok(discovery.surprise >= 0.55, `positive discovery should register high surprise, got ${discovery.surprise}`);
+
     const tele = intel.telemetry();
-    assert.equal(tele.worldModel.totalPredictions, 1);
-    assert.equal(tele.worldModel.resolvedPredictions, 1);
-    assert.equal(tele.worldModel.highSurpriseCount, 1);
+    assert.equal(tele.worldModel.totalPredictions, 2);
+    assert.equal(tele.worldModel.resolvedPredictions, 2);
+    assert.equal(tele.worldModel.highSurpriseCount, 2);
     assert.equal(tele.dataSubstrate.reconsolidationReady, true);
 
     const exported = intel.exportTrajectoryDataset(50);
@@ -226,4 +253,128 @@ test('timeline episode grouper collapses consecutive same-app steps and resolves
   const comp = computeAppComposition(items);
   assert.equal(comp[0].label, '小黑盒');
   assert.equal(comp[0].pct, 67);
+});
+
+test('CompanionLifeStudio deduplicates fuzzy curiosity topics and caps active seeds at 15', () => {
+  withStore((store) => {
+    const studio = new CompanionLifeStudio(store);
+    const baseNow = new Date('2026-12-27T12:00:00.000Z');
+
+    // Pair 1: livestream sub-topics merge instead of multiplying
+    const s1 = studio.applyCuriosityProposal(
+      { topic: '省份闯关直播里的抽象整活', sparkReason: '给乌龟戴墨镜太荒诞' },
+      'com.ss.android.ugc.aweme',
+      baseNow,
+    )!;
+    const s1Merged = studio.applyCuriosityProposal(
+      { topic: '省份闯关直播的摇人梗', sparkReason: '弹幕集体喊广东摇人' },
+      'com.ss.android.ugc.aweme',
+      new Date(baseNow.getTime() + 60_000),
+    )!;
+    assert.equal(s1Merged.id, s1.id);
+    assert.equal(s1Merged.status, 'exploring');
+    assert.equal(s1Merged.angles.length, 1);
+
+    // Pair 2: bilingual overlap merges across apps
+    const s2 = studio.applyCuriosityProposal(
+      { topic: 'AI 伴侣的记忆机制', sparkReason: '好奇别人怎么存长期记忆' },
+      'com.twitter.android',
+      baseNow,
+    )!;
+    const s2Merged = studio.applyCuriosityProposal(
+      { topic: 'AI companion memory 的记忆机制', sparkReason: '换去微信继续想' },
+      'com.tencent.mm',
+      new Date(baseNow.getTime() + 120_000),
+    )!;
+    assert.equal(s2Merged.id, s2.id);
+
+    // Insert 15 more distinct topics -> active count capped at 15, oldest pruned to dormant
+    const distinctTopics = [
+      '手工折纸蓝色小鲸鱼折法',
+      '东京秋叶原中古游戏店攻略',
+      '塞尔达旷野之息风弹速通路线',
+      '抹茶巴斯克蛋糕配方调整',
+      '深夜电台城市民谣歌单整理',
+      '独立游戏像素风着色器写法',
+      '老式胶片相机测光表校准',
+      '机械键盘客制化润轴手感',
+      '北欧极简客厅绿植搭配指南',
+      '家常红烧牛肉炖软烂诀窍',
+      '粤语流行金曲填词韵脚规律',
+      '自行车长途骑行补胎工具清单',
+      '水彩风景写生天空渐变画法',
+      '猫咪行为学尾巴语言图鉴',
+      '开源家庭影音服务器搭建笔记',
+    ];
+    for (let i = 0; i < distinctTopics.length; i++) {
+      studio.applyCuriosityProposal(
+        { topic: distinctTopics[i], sparkReason: `新发现 ${i}` },
+        `com.distinct.app${i}`,
+        new Date(baseNow.getTime() + (i + 3) * 60_000),
+      );
+    }
+    const all = studio.listCuriositySeeds(50);
+    const active = all.filter((s) => s.status === 'sprouting' || s.status === 'exploring');
+    assert.equal(active.length, 15);
+    assert.equal(all.find((s) => s.id === s1.id)?.status, 'dormant');
+  });
+});
+
+test('computeLifeRhythm surfaces high monotonyScore when staying in one app recently despite earlier variety', () => {
+  withStore((store) => {
+    store.set('installedApps', [
+      { package: 'com.ss.android.ugc.aweme', label: '抖音' },
+      { package: 'cn.toside.music.mobile', label: 'LX Music' },
+    ]);
+    const baseNow = new Date('2026-12-27T14:00:00.000Z');
+    const insertEvent = store.db.prepare(
+      'INSERT INTO events(at,kind,goalId,package,data) VALUES(?,?,?,?,?)',
+    );
+    const earlierApps = ['com.max.xiaoheihe', 'com.example.piliplus', 'com.github.android', 'com.twitter.android'];
+    for (let i = 0; i < 12; i++) {
+      insertEvent.run(
+        new Date('2026-12-27T10:00:00.000Z').toISOString(),
+        'decision',
+        null,
+        earlierApps[i % earlierApps.length],
+        JSON.stringify({ reason: '早些时候随便逛逛', outcome: 'continue' }),
+      );
+    }
+    for (let i = 0; i < 8; i++) {
+      const t = new Date(baseNow.getTime() - (20 - i * 2) * 60_000).toISOString();
+      insertEvent.run(
+        t,
+        'decision',
+        null,
+        'com.ss.android.ugc.aweme',
+        JSON.stringify({ reason: '还在蹲直播间', outcome: 'continue' }),
+      );
+      insertEvent.run(
+        t,
+        'action-start',
+        null,
+        'com.ss.android.ugc.aweme',
+        JSON.stringify({ kind: 'watch', action: { kind: 'watch', duration: 10000 } }),
+      );
+    }
+    const rhythm = computeLifeRhythm(store, baseNow, 'com.ss.android.ugc.aweme');
+    assert.ok(rhythm.monotonyScore >= 70, `expected monotonyScore >= 70, got ${rhythm.monotonyScore}`);
+    assert.match(rhythm.vibe, /在同一处连逛很久/);
+  });
+});
+
+test('computeLifeRhythm stays energetic at late night without false low-battery or sleep hypnosis', () => {
+  withStore((store) => {
+    const rhythm = computeLifeRhythm(
+      store,
+      new Date(2026, 11, 27, 23, 30, 0),
+      'cn.toside.music.mobile',
+    );
+    assert.equal(rhythm.phase, 'late-night-calm');
+    assert.equal(rhythm.phaseLabel, '夜猫漫游');
+    assert.ok(rhythm.energy >= 50, `expected late-night energy >= 50, got ${rhythm.energy}`);
+    assert.ok(rhythm.curiosityDrive >= 75, `expected late-night curiosity >= 75, got ${rhythm.curiosityDrive}`);
+    assert.equal(rhythm.vibe.includes('电量偏低'), false);
+    assert.equal(rhythm.vibe.includes('早点歇息'), false);
+  });
 });

@@ -263,9 +263,11 @@ export class ExecutionProgress {
             ? action.key
             : action.kind === 'launch'
               ? action.package
-              : action.kind === 'open_url'
-                ? hash(action.url).slice(0, 16)
-                : action.kind;
+              : action.kind === 'relaunch' || action.kind === 'close_app'
+                ? action.package || o.package
+                : action.kind === 'open_url'
+                  ? hash(action.url).slice(0, 16)
+                  : action.kind;
     target = target.replace(/播放|暂停|play|pause/gi, 'playback-toggle');
     const point = node
       ? ([(node.bounds[0] + node.bounds[2]) / 2, (node.bounds[1] + node.bounds[3]) / 2] as [

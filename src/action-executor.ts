@@ -125,6 +125,7 @@ export class ActionExecutor {
         action.kind === 'system_action' ||
         action.kind === 'set_orientation' ||
         action.kind === 'action_sequence' ||
+        action.kind === 'run_skill' ||
         action.kind === 'scroll_until_text' ||
         action.kind === 'tap_and_type' ||
         (action.kind === 'compose_text' && action.send === true) ||

@@ -56,8 +56,15 @@ export async function performSemanticAction(
     }
     const request =
       action.kind === 'text'
-        ? { text: action.text, nodeId: action.nodeId }
-        : { text: action.text, nodeId: resolvedNodeId, focus: action.focus };
+        ? { text: action.text, ...(action.nodeId ? { nodeId: action.nodeId } : {}) }
+        : {
+            text: action.text,
+            ...(resolvedNodeId
+              ? { nodeId: resolvedNodeId }
+              : action.focus
+                ? { focus: action.focus }
+                : {}),
+          };
     const result: any = await device.semanticInput(
       {
         ...request,
@@ -141,8 +148,11 @@ export async function performSemanticAction(
         {
           expectedPackage: current.package,
           ...(action.expectedText !== undefined ? { expectedText: action.expectedText } : {}),
-          ...(action.nodeId ? { nodeId: action.nodeId } : {}),
-          ...(action.focus ? { focus: action.focus } : {}),
+          ...(action.nodeId
+            ? { nodeId: action.nodeId }
+            : action.focus
+              ? { focus: action.focus }
+              : {}),
           freeRoam: true,
         },
         signal,

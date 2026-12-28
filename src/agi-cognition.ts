@@ -1,22 +1,54 @@
 import { randomUUID } from 'node:crypto';
+import { humanAppName } from './client-format.js';
+import type { MemoryEmbeddingPort } from './memory-embedding.js';
 import { parseDecisionJson } from './model-response.js';
 import { redact, type Store } from './store.js';
 
 // ==================== 1. 活体技能包系统 (Living Skill Packages / EvoSkill) ====================
 
+export type SkillDomain = 'app-macro' | 'app-play' | 'explore' | 'social' | 'creative';
+
+export type SkillMacroStep =
+  | { kind: 'launch'; package: string; expectPackage?: string }
+  | { kind: 'tap_text'; text: string; resourceId?: string; expectText?: string; expectPackage?: string }
+  | {
+      kind: 'tap_and_type';
+      text: string;
+      input: string;
+      resourceId?: string;
+      submit?: boolean;
+      clearFirst?: boolean;
+      expectText?: string;
+    }
+  | { kind: 'scroll_until_text'; query: string; direction?: 'down' | 'up'; maxSwipes?: number }
+  | { kind: 'scroll'; direction: 'down' | 'up' | 'left' | 'right'; distance?: 'small' | 'medium' | 'large' }
+  | { kind: 'key'; key: 'back' | 'home' | 'enter' | 'media_play_pause' | 'media_next' | 'media_previous' }
+  | { kind: 'wait'; duration?: number };
+
+export interface SkillMacro {
+  params: string[];
+  steps: SkillMacroStep[];
+  delayMs?: number;
+  consecutiveMacroFails?: number;
+}
+
 export interface LivingSkill {
   id: string;
   package: string;
+  domain: SkillDomain;
   name: string;
   triggerCondition: string;
   preconditions: string[];
   steps: string[];
   recoveryRules: string[];
   verificationCriteria: string;
+  macro: SkillMacro | null;
   successCount: number;
   failCount: number;
   status: 'draft' | 'active' | 'proven' | 'retired';
   version: number;
+  lastUsedAt: string | null;
+  hasVector?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -24,6 +56,7 @@ export interface LivingSkill {
 export interface SkillProposal {
   id?: string;
   package?: string;
+  domain?: SkillDomain;
   name?: string;
   triggerCondition?: string;
   preconditions?: string[];
@@ -31,7 +64,192 @@ export interface SkillProposal {
   recoveryRules?: string[];
   addRecoveryRule?: string;
   verificationCriteria?: string;
+  macro?: SkillMacro | null;
   status?: LivingSkill['status'];
+}
+
+const VALID_SKILL_DOMAINS = new Set<SkillDomain>([
+  'app-macro',
+  'app-play',
+  'explore',
+  'social',
+  'creative',
+]);
+const MACRO_PKG_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/;
+const MACRO_PARAM_RE = /^[a-zA-Z_][a-zA-Z0-9_]{0,23}$/;
+const MACRO_ALLOWED_KEYS = new Set<SkillMacroStep extends infer S ? (S extends { kind: 'key'; key: infer K } ? K : never) : never>([
+  'back',
+  'home',
+  'enter',
+  'media_play_pause',
+  'media_next',
+  'media_previous',
+]);
+
+function extractTemplateParams(text: string): string[] | null {
+  const found: string[] = [];
+  const re = /\{\{([^{}]+)\}\}/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const key = match[1].trim();
+    if (!MACRO_PARAM_RE.test(key)) return null;
+    if (!found.includes(key)) found.push(key);
+  }
+  return found;
+}
+
+function cleanMacroStr(raw: unknown, maxLen = 120): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = redact(raw).trim();
+  if (!trimmed || trimmed.length > maxLen || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+export function validateSkillMacro(raw: unknown): SkillMacro | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (!Array.isArray(obj.steps) || obj.steps.length < 2 || obj.steps.length > 6) return null;
+
+  const paramSet = new Set<string>();
+  if (obj.params !== undefined) {
+    if (!Array.isArray(obj.params) || obj.params.length > 4) return null;
+    for (const p of obj.params) {
+      if (typeof p !== 'string' || !MACRO_PARAM_RE.test(p.trim())) return null;
+      paramSet.add(p.trim());
+    }
+  }
+
+  const steps: SkillMacroStep[] = [];
+  const collectTpl = (value: string): boolean => {
+    const keys = extractTemplateParams(value);
+    if (!keys) return false;
+    for (const k of keys) paramSet.add(k);
+    return paramSet.size <= 4;
+  };
+
+  for (const rawStep of obj.steps) {
+    if (!rawStep || typeof rawStep !== 'object' || Array.isArray(rawStep)) return null;
+    const s = rawStep as Record<string, unknown>;
+    if (s.kind === 'launch') {
+      if (typeof s.package !== 'string' || !MACRO_PKG_RE.test(s.package.trim())) return null;
+      let expectPackage: string | undefined;
+      if (s.expectPackage !== undefined) {
+        if (typeof s.expectPackage !== 'string' || !MACRO_PKG_RE.test(s.expectPackage.trim()))
+          return null;
+        expectPackage = s.expectPackage.trim();
+      }
+      steps.push({
+        kind: 'launch',
+        package: s.package.trim(),
+        ...(expectPackage ? { expectPackage } : {}),
+      });
+    } else if (s.kind === 'tap_text') {
+      const text = cleanMacroStr(s.text, 120);
+      if (!text || !collectTpl(text)) return null;
+      const resourceId = s.resourceId !== undefined ? cleanMacroStr(s.resourceId, 120) : undefined;
+      if (s.resourceId !== undefined && !resourceId) return null;
+      const expectText = s.expectText !== undefined ? cleanMacroStr(s.expectText, 120) : undefined;
+      if (s.expectText !== undefined && (!expectText || !collectTpl(expectText))) return null;
+      let expectPackage: string | undefined;
+      if (s.expectPackage !== undefined) {
+        if (typeof s.expectPackage !== 'string' || !MACRO_PKG_RE.test(s.expectPackage.trim()))
+          return null;
+        expectPackage = s.expectPackage.trim();
+      }
+      steps.push({
+        kind: 'tap_text',
+        text,
+        ...(resourceId ? { resourceId } : {}),
+        ...(expectText ? { expectText } : {}),
+        ...(expectPackage ? { expectPackage } : {}),
+      });
+    } else if (s.kind === 'tap_and_type') {
+      const text = cleanMacroStr(s.text, 120);
+      const input = cleanMacroStr(s.input, 120);
+      if (!text || !input || !collectTpl(text) || !collectTpl(input)) return null;
+      const resourceId = s.resourceId !== undefined ? cleanMacroStr(s.resourceId, 120) : undefined;
+      if (s.resourceId !== undefined && !resourceId) return null;
+      const expectText = s.expectText !== undefined ? cleanMacroStr(s.expectText, 120) : undefined;
+      if (s.expectText !== undefined && (!expectText || !collectTpl(expectText))) return null;
+      if (s.submit !== undefined && typeof s.submit !== 'boolean') return null;
+      if (s.clearFirst !== undefined && typeof s.clearFirst !== 'boolean') return null;
+      steps.push({
+        kind: 'tap_and_type',
+        text,
+        input,
+        ...(resourceId ? { resourceId } : {}),
+        ...(s.submit !== undefined ? { submit: s.submit } : {}),
+        ...(s.clearFirst !== undefined ? { clearFirst: s.clearFirst } : {}),
+        ...(expectText ? { expectText } : {}),
+      });
+    } else if (s.kind === 'scroll_until_text') {
+      const query = cleanMacroStr(s.query, 80);
+      if (!query || !collectTpl(query)) return null;
+      if (s.direction !== undefined && s.direction !== 'down' && s.direction !== 'up') return null;
+      if (
+        s.maxSwipes !== undefined &&
+        (!Number.isInteger(s.maxSwipes) || (s.maxSwipes as number) < 1 || (s.maxSwipes as number) > 5)
+      )
+        return null;
+      steps.push({
+        kind: 'scroll_until_text',
+        query,
+        ...(s.direction !== undefined ? { direction: s.direction } : {}),
+        ...(s.maxSwipes !== undefined ? { maxSwipes: s.maxSwipes as number } : {}),
+      });
+    } else if (s.kind === 'scroll') {
+      if (
+        typeof s.direction !== 'string' ||
+        !['down', 'up', 'left', 'right'].includes(s.direction)
+      )
+        return null;
+      if (
+        s.distance !== undefined &&
+        (typeof s.distance !== 'string' || !['small', 'medium', 'large'].includes(s.distance))
+      )
+        return null;
+      steps.push({
+        kind: 'scroll',
+        direction: s.direction as 'down' | 'up' | 'left' | 'right',
+        ...(s.distance !== undefined
+          ? { distance: s.distance as 'small' | 'medium' | 'large' }
+          : {}),
+      });
+    } else if (s.kind === 'key') {
+      if (typeof s.key !== 'string' || !MACRO_ALLOWED_KEYS.has(s.key as any)) return null;
+      steps.push({ kind: 'key', key: s.key as any });
+    } else if (s.kind === 'wait') {
+      if (
+        s.duration !== undefined &&
+        (!Number.isInteger(s.duration) || (s.duration as number) < 100 || (s.duration as number) > 5000)
+      )
+        return null;
+      steps.push({
+        kind: 'wait',
+        ...(s.duration !== undefined ? { duration: s.duration as number } : {}),
+      });
+    } else {
+      return null;
+    }
+  }
+
+  let delayMs: number | undefined;
+  if (obj.delayMs !== undefined) {
+    if (!Number.isInteger(obj.delayMs) || (obj.delayMs as number) < 150 || (obj.delayMs as number) > 1500)
+      return null;
+    delayMs = obj.delayMs as number;
+  }
+  const consecutiveMacroFails =
+    Number.isInteger(obj.consecutiveMacroFails) && (obj.consecutiveMacroFails as number) >= 0
+      ? (obj.consecutiveMacroFails as number)
+      : 0;
+
+  return {
+    params: [...paramSet],
+    steps,
+    ...(delayMs !== undefined ? { delayMs } : {}),
+    consecutiveMacroFails,
+  };
 }
 
 // ==================== 2. 双时间线事实图谱 (Bi-Temporal Knowledge Graph / Graphiti) ====================
@@ -145,10 +363,42 @@ export interface EvalRunRecord {
  * - PersonalEvalBench：从真实经历自动抽题的跨代模型能力基准测试
  */
 export class AgiCognitionEngine {
-  constructor(private readonly store: Store) {
+  private embeddingInstance?: MemoryEmbeddingPort;
+  private embeddingFactory?: () => MemoryEmbeddingPort | undefined;
+
+  constructor(
+    private readonly store: Store,
+    embedding?: MemoryEmbeddingPort | (() => MemoryEmbeddingPort | undefined),
+  ) {
+    if (typeof embedding === 'function') this.embeddingFactory = embedding;
+    else this.embeddingInstance = embedding;
     this.ensureSchema();
     this.ensureDefaultCoreBlocks();
     this.deduplicateSkills();
+  }
+
+  private get embedding(): MemoryEmbeddingPort | undefined {
+    if (this.embeddingFactory) {
+      return this.embeddingFactory();
+    }
+    return this.embeddingInstance;
+  }
+
+  private async tryEmbed(
+    text: string,
+    mode: 'passage' | 'query',
+    signal?: AbortSignal,
+  ): Promise<{ modelKey: string; vec: number[] } | null> {
+    const emb = this.embedding;
+    if (!emb || emb.status().state !== 'ready') return null;
+    try {
+      const res = await emb.embed([text.slice(0, 320)], signal, mode);
+      const vec = res?.[0];
+      if (!Array.isArray(vec) || vec.length !== emb.dimensions) return null;
+      return { modelKey: emb.modelKey, vec };
+    } catch {
+      return null;
+    }
   }
 
   private ensureSchema() {
@@ -156,16 +406,21 @@ export class AgiCognitionEngine {
       CREATE TABLE IF NOT EXISTS living_skills(
         id TEXT PRIMARY KEY,
         package TEXT NOT NULL,
+        domain TEXT NOT NULL DEFAULT 'app-play',
         name TEXT NOT NULL,
         triggerCondition TEXT NOT NULL,
         preconditions TEXT NOT NULL,
         steps TEXT NOT NULL,
         recoveryRules TEXT NOT NULL,
         verificationCriteria TEXT NOT NULL,
+        macro TEXT,
         successCount INTEGER NOT NULL DEFAULT 0,
         failCount INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT 'draft',
         version INTEGER NOT NULL DEFAULT 1,
+        lastUsedAt TEXT,
+        modelKey TEXT NOT NULL DEFAULT '',
+        vector BLOB,
         createdAt TEXT NOT NULL,
         updatedAt TEXT NOT NULL
       );
@@ -212,6 +467,24 @@ export class AgiCognitionEngine {
         details TEXT NOT NULL
       );
     `);
+
+    const cols = new Set(
+      (this.store.db.prepare('PRAGMA table_info(living_skills)').all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    const additions: Array<[string, string]> = [
+      ['domain', "TEXT NOT NULL DEFAULT 'app-play'"],
+      ['macro', 'TEXT'],
+      ['lastUsedAt', 'TEXT'],
+      ['modelKey', "TEXT NOT NULL DEFAULT ''"],
+      ['vector', 'BLOB'],
+    ];
+    for (const [col, def] of additions) {
+      if (!cols.has(col)) {
+        this.store.db.exec(`ALTER TABLE living_skills ADD COLUMN ${col} ${def}`);
+      }
+    }
   }
 
   private ensureDefaultCoreBlocks() {
@@ -231,6 +504,71 @@ export class AgiCognitionEngine {
 
   // ==================== 1. 活体技能包 ====================
 
+  private rowToSkill(r: Record<string, any>): LivingSkill {
+    const rawDomain = typeof r.domain === 'string' ? (r.domain as SkillDomain) : 'app-play';
+    const domain: SkillDomain = VALID_SKILL_DOMAINS.has(rawDomain) ? rawDomain : 'app-play';
+    const rawMacro = typeof r.macro === 'string' ? safeJson<unknown>(r.macro, null) : null;
+    return {
+      id: String(r.id),
+      package: String(r.package),
+      domain,
+      name: String(r.name),
+      triggerCondition: String(r.triggerCondition ?? ''),
+      preconditions: safeArr(r.preconditions),
+      steps: safeArr(r.steps),
+      recoveryRules: safeArr(r.recoveryRules),
+      verificationCriteria: r.verificationCriteria ?? '',
+      macro: validateSkillMacro(rawMacro),
+      successCount: Number(r.successCount ?? 0),
+      failCount: Number(r.failCount ?? 0),
+      status: r.status,
+      version: Number(r.version ?? 1),
+      lastUsedAt: r.lastUsedAt ?? null,
+      hasVector: Boolean(r.vector && r.modelKey),
+      createdAt: String(r.createdAt),
+      updatedAt: String(r.updatedAt),
+    };
+  }
+
+  getSkill(id: string): LivingSkill | null {
+    const row = this.store.db.prepare('SELECT * FROM living_skills WHERE id=?').get(id) as
+      | Record<string, any>
+      | undefined;
+    return row ? this.rowToSkill(row) : null;
+  }
+
+  isMacroRunnable(skill: LivingSkill, freeRoam: boolean): boolean {
+    return Boolean(
+      skill.macro &&
+        skill.macro.steps.length >= 2 &&
+        skill.status !== 'retired' &&
+        (skill.macro.consecutiveMacroFails ?? 0) < 2 &&
+        (freeRoam ? skill.status !== 'draft' : skill.status === 'proven'),
+    );
+  }
+
+  private formatSkillContext(s: LivingSkill, currentPkg: string, freeRoam: boolean) {
+    const isOtherConcretePkg = Boolean(currentPkg && s.package !== currentPkg && s.package !== '*');
+    const isPeerTransfer = Boolean(currentPkg && isSameRecallCategory(currentPkg, s.package));
+    const isCrossAppUiOnly = Boolean(isOtherConcretePkg && s.macro?.steps[0]?.kind !== 'launch');
+    const runnable = !isPeerTransfer && !isCrossAppUiOnly && this.isMacroRunnable(s, freeRoam);
+    return {
+      id: s.id,
+      name: s.name,
+      domain: s.domain,
+      status: s.status,
+      ...(isOtherConcretePkg
+        ? { fromPackage: s.package, fromApp: humanAppName(s.package) }
+        : {}),
+      trigger: s.triggerCondition,
+      steps: s.steps.slice(0, 6),
+      recovery: s.recoveryRules.slice(0, 4),
+      verify: s.verificationCriteria,
+      stats: `${s.successCount}成/${s.failCount}败`,
+      ...(runnable ? { runnable: true, params: s.macro!.params } : {}),
+    };
+  }
+
   listSkills(pkg?: string, limit = 40): LivingSkill[] {
     const rows = (
       pkg
@@ -243,40 +581,18 @@ export class AgiCognitionEngine {
             .prepare('SELECT * FROM living_skills ORDER BY updatedAt DESC LIMIT ?')
             .all(limit)
     ) as Array<Record<string, any>>;
-    return rows.map((r) => ({
-      id: r.id,
-      package: r.package,
-      name: r.name,
-      triggerCondition: r.triggerCondition,
-      preconditions: safeArr(r.preconditions),
-      steps: safeArr(r.steps),
-      recoveryRules: safeArr(r.recoveryRules),
-      verificationCriteria: r.verificationCriteria ?? '',
-      successCount: Number(r.successCount ?? 0),
-      failCount: Number(r.failCount ?? 0),
-      status: r.status,
-      version: Number(r.version ?? 1),
-      createdAt: r.createdAt,
-      updatedAt: r.updatedAt,
-    }));
+    return rows.map((r) => this.rowToSkill(r));
   }
 
-  skillsContextForPackage(pkg: string, limit = 6) {
-    const direct = this.listSkills(pkg, limit * 2);
-    const peers = peerSkillPackages(pkg);
-    const seen = new Set(direct.map((s) => s.id));
-    const peerSkills: LivingSkill[] = [];
-    for (const peerPkg of peers) {
-      for (const s of this.listSkills(peerPkg, limit)) {
-        if (s.package !== peerPkg || seen.has(s.id)) continue;
-        seen.add(s.id);
-        peerSkills.push(s);
-      }
-    }
+  skillsContextForPackage(pkg: string, limit = 6, freeRoam = false) {
+    const allActive = this.listSkills(undefined, 200).filter((s) => s.status !== 'retired');
+    const candidates = allActive.filter(
+      (s) => s.package === pkg || s.package === '*' || isSameRecallCategory(pkg, s.package),
+    );
     const rankScope = (s: LivingSkill) => (s.package === pkg ? 0 : s.package === '*' ? 1 : 2);
     const rankStatus = (s: LivingSkill) =>
       s.status === 'proven' ? 0 : s.status === 'active' ? 1 : 2;
-    return [...direct, ...peerSkills]
+    return candidates
       .sort(
         (a, b) =>
           rankScope(a) - rankScope(b) ||
@@ -285,27 +601,119 @@ export class AgiCognitionEngine {
           b.updatedAt.localeCompare(a.updatedAt),
       )
       .slice(0, limit)
-      .map((s) => ({
-        id: s.id,
-        name: s.name,
-        status: s.status,
-        ...(s.package !== pkg && s.package !== '*' ? { fromPackage: s.package } : {}),
-        trigger: s.triggerCondition,
-        steps: s.steps.slice(0, 6),
-        recovery: s.recoveryRules.slice(0, 4),
-        verify: s.verificationCriteria,
-        stats: `${s.successCount}成/${s.failCount}败`,
-      }));
+      .map((s) => this.formatSkillContext(s, pkg, freeRoam));
   }
 
-  /** 在同包、通配或同类应用未退役技能中查找语义最接近的已有技能，用于去重合并。 */
+  async backfillSkillVectors(
+    limit = 12,
+    signal?: AbortSignal,
+    allowWarm = false,
+  ): Promise<number> {
+    const emb = this.embedding;
+    if (!emb) return 0;
+    const state = emb.status().state;
+    if (state === 'unavailable' || (!allowWarm && state !== 'ready')) return 0;
+    const rows = this.store.db
+      .prepare(
+        "SELECT * FROM living_skills WHERE status!='retired' AND (vector IS NULL OR modelKey!=?) ORDER BY updatedAt DESC LIMIT ?",
+      )
+      .all(emb.modelKey, Math.max(1, Math.min(48, limit))) as Array<Record<string, any>>;
+    if (!rows.length) return 0;
+    const skills = rows.map((r) => this.rowToSkill(r));
+    const texts = skills.map((s) =>
+      `${s.name} ${s.triggerCondition} ${s.steps.join(' ')} ${s.package}`.trim().slice(0, 320),
+    );
+    let vecs: number[][];
+    try {
+      vecs = await emb.embed(texts, signal, 'passage');
+    } catch {
+      return 0;
+    }
+    let updated = 0;
+    const stmt = this.store.db.prepare('UPDATE living_skills SET modelKey=?, vector=? WHERE id=?');
+    for (let i = 0; i < skills.length; i++) {
+      const vec = vecs[i];
+      if (!Array.isArray(vec) || vec.length !== emb.dimensions) continue;
+      stmt.run(emb.modelKey, Buffer.from(Float32Array.from(vec).buffer), skills[i].id);
+      updated++;
+    }
+    return updated;
+  }
+
+  async recallSkillsForContext(
+    input: {
+      package: string;
+      screenText?: string;
+      goalTitle?: string;
+      limit?: number;
+      freeRoam?: boolean;
+    },
+    signal?: AbortSignal,
+  ) {
+    const limit = Math.max(1, Math.min(12, input.limit ?? 5));
+    const freeRoam = input.freeRoam === true;
+    const rows = this.store.db
+      .prepare("SELECT * FROM living_skills WHERE status!='retired' ORDER BY updatedAt DESC LIMIT 120")
+      .all() as Array<Record<string, any>>;
+    if (!rows.length) return [];
+
+    const queryText = [input.goalTitle ?? '', input.screenText ?? '', input.package]
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 320);
+    const queryVec = queryText ? await this.tryEmbed(queryText, 'query', signal) : null;
+
+    const scored: Array<{ skill: LivingSkill; score: number }> = [];
+    for (const r of rows) {
+      const skill = this.rowToSkill(r);
+      const pkgAffinity =
+        skill.package === input.package
+          ? 0.45
+          : isSameRecallCategory(input.package, skill.package)
+            ? 0.25
+            : skill.package === '*'
+              ? 0.12
+              : 0;
+      let simScore = 0;
+      if (queryVec && r.vector && r.modelKey === queryVec.modelKey) {
+        const buf = r.vector as Uint8Array;
+        const floats = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
+        let dot = 0;
+        if (queryVec.vec.length === floats.length) {
+          for (let i = 0; i < floats.length; i++) dot += queryVec.vec[i] * floats[i];
+        }
+        simScore = Math.max(0, dot) * 0.55;
+      } else if (queryText) {
+        const skillText = [skill.name, skill.triggerCondition, ...skill.steps].join(' ');
+        simScore = skillTextSimilarity(skillText, queryText) * 0.45;
+      }
+      if (pkgAffinity === 0 && simScore <= 0.12) continue;
+      const bonus =
+        (skill.status === 'proven' ? 0.12 : 0) +
+        (this.isMacroRunnable(skill, freeRoam) ? 0.08 : 0) +
+        (skill.status === 'draft' ? -0.05 : 0);
+      scored.push({ skill, score: pkgAffinity + simScore + bonus });
+    }
+
+    scored.sort(
+      (a, b) =>
+        b.score - a.score ||
+        b.skill.successCount - a.skill.successCount ||
+        b.skill.updatedAt.localeCompare(a.skill.updatedAt),
+    );
+    return scored.slice(0, limit).map(({ skill }) => this.formatSkillContext(skill, input.package, freeRoam));
+  }
+
+  /** 在同包、通配或可合并同族应用的未退役技能中查找语义最接近的已有技能，保留不同手势差异。 */
   private findSimilarActiveSkill(
     pkg: string,
     candidateText: string,
     candidateName: string,
     minSimilarity = 0.26,
+    candidateStepsText = '',
   ): { skill: LivingSkill; score: number } | null {
-    const peers = peerSkillPackages(pkg);
+    const peers = peerMergePackages(pkg);
     const activeSkills = this.listSkills(undefined, 200).filter(
       (s) =>
         s.status !== 'retired' &&
@@ -314,6 +722,11 @@ export class AgiCognitionEngine {
     const normCandidateName = normalizeSkillName(candidateName);
     let best: { skill: LivingSkill; score: number } | null = null;
     for (const s of activeSkills) {
+      const crossConcrete =
+        s.package !== pkg && s.package !== '*' && pkg !== '*';
+      if (crossConcrete && hasConflictingInteractionMode(s.steps.join(' '), candidateStepsText)) {
+        continue;
+      }
       if (normCandidateName && normalizeSkillName(s.name) === normCandidateName) {
         return { skill: s, score: 1 };
       }
@@ -353,7 +766,7 @@ export class AgiCognitionEngine {
         ...keeper.recoveryRules,
       ].join(' ');
       let changed = false;
-      const peers = peerSkillPackages(keeper.package);
+      const peers = peerMergePackages(keeper.package);
 
       for (let j = i + 1; j < ordered.length; j++) {
         const dup = ordered[j];
@@ -364,6 +777,14 @@ export class AgiCognitionEngine {
           dup.package === '*' ||
           peers.includes(dup.package);
         if (!scopeCompatible) continue;
+        if (
+          keeper.package !== dup.package &&
+          keeper.package !== '*' &&
+          dup.package !== '*' &&
+          hasConflictingInteractionMode(keeper.steps.join(' '), dup.steps.join(' '))
+        ) {
+          continue;
+        }
         const dupText = [dup.name, dup.triggerCondition, ...dup.steps, ...dup.recoveryRules].join(
           ' ',
         );
@@ -444,18 +865,33 @@ export class AgiCognitionEngine {
       .filter(Boolean)
       .join(' ');
 
-    const existing = proposal.id
-      ? this.listSkills(undefined, 200).find((s) => s.id === proposal.id)
+      const existing = proposal.id
+      ? this.getSkill(proposal.id)
       : proposalBody
-        ? this.findSimilarActiveSkill(pkg, proposalBody, proposalName, 0.26)?.skill
+        ? this.findSimilarActiveSkill(pkg, proposalBody, proposalName, 0.26, proposalSteps.join(' '))
+            ?.skill
         : undefined;
 
+    const proposalDomain =
+      proposal.domain && VALID_SKILL_DOMAINS.has(proposal.domain) ? proposal.domain : undefined;
+    const validatedMacro =
+      proposal.macro === null
+        ? null
+        : proposal.macro !== undefined
+          ? validateSkillMacro(proposal.macro)
+          : undefined;
+
     if (existing) {
-      // 跨同家族（如 QQ + 微信）重复触发同一技能时自动泛化为 '*'
+      // 仅在同族聊天软件且手势不冲突时合并泛化为 '*'，其余应用保留各自差异习惯
+      const canGeneralizeWildcard =
+        existing.package === '*' ||
+        pkg === '*' ||
+        (peerMergePackages(existing.package).includes(pkg) &&
+          !hasConflictingInteractionMode(existing.steps.join(' '), proposalSteps.join(' ')));
       const mergedPkg =
         existing.package === pkg
           ? existing.package
-          : existing.package === '*' || pkg === '*' || peerSkillPackages(existing.package).includes(pkg)
+          : canGeneralizeWildcard
             ? '*'
             : existing.package;
       const steps = proposalSteps.length
@@ -466,16 +902,29 @@ export class AgiCognitionEngine {
       const baseRecovery = Array.isArray(proposal.recoveryRules) && proposal.id
         ? cleanLines(proposal.recoveryRules, 6, 140)
         : mergeUniqueLines(existing.recoveryRules, proposalRecovery, 6, 140);
+      const nextName = proposal.id && proposalName.length >= 2 ? proposalName : existing.name;
+      const nextTrigger =
+        typeof proposal.triggerCondition === 'string' && proposal.triggerCondition.trim()
+          ? proposal.id || !existing.triggerCondition
+            ? redact(proposal.triggerCondition).trim().slice(0, 160)
+            : existing.triggerCondition
+          : existing.triggerCondition;
+      const nextMacro =
+        validatedMacro === null
+          ? null
+          : validatedMacro !== undefined
+            ? { ...validatedMacro, consecutiveMacroFails: 0 }
+            : existing.macro;
+      const textChanged =
+        nextName !== existing.name ||
+        nextTrigger !== existing.triggerCondition ||
+        JSON.stringify(steps) !== JSON.stringify(existing.steps);
       const next: LivingSkill = {
         ...existing,
         package: mergedPkg,
-        name: proposal.id && proposalName.length >= 2 ? proposalName : existing.name,
-        triggerCondition:
-          typeof proposal.triggerCondition === 'string' && proposal.triggerCondition.trim()
-            ? proposal.id || !existing.triggerCondition
-              ? redact(proposal.triggerCondition).trim().slice(0, 160)
-              : existing.triggerCondition
-            : existing.triggerCondition,
+        domain: proposalDomain ?? existing.domain,
+        name: nextName,
+        triggerCondition: nextTrigger,
         preconditions: Array.isArray(proposal.preconditions)
           ? mergeUniqueLines(existing.preconditions, cleanLines(proposal.preconditions, 5, 100), 5, 100)
           : existing.preconditions,
@@ -485,25 +934,29 @@ export class AgiCognitionEngine {
           typeof proposal.verificationCriteria === 'string' && proposal.verificationCriteria.trim()
             ? redact(proposal.verificationCriteria).trim().slice(0, 160)
             : existing.verificationCriteria,
+        macro: nextMacro,
         status:
           proposal.status && ['draft', 'active', 'proven', 'retired'].includes(proposal.status)
             ? proposal.status
             : existing.status,
         version: existing.version + 1,
+        hasVector: textChanged ? false : existing.hasVector,
         updatedAt: now,
       };
       this.store.db
         .prepare(
-          'UPDATE living_skills SET package=?, name=?, triggerCondition=?, preconditions=?, steps=?, recoveryRules=?, verificationCriteria=?, status=?, version=?, updatedAt=? WHERE id=?',
+          `UPDATE living_skills SET package=?, domain=?, name=?, triggerCondition=?, preconditions=?, steps=?, recoveryRules=?, verificationCriteria=?, macro=?, status=?, version=?, updatedAt=?${textChanged ? ", modelKey='', vector=NULL" : ''} WHERE id=?`,
         )
         .run(
           next.package,
+          next.domain,
           next.name,
           next.triggerCondition,
           JSON.stringify(next.preconditions),
           JSON.stringify(next.steps),
           JSON.stringify(next.recoveryRules),
           next.verificationCriteria,
+          next.macro ? JSON.stringify(next.macro) : null,
           next.status,
           next.version,
           next.updatedAt,
@@ -522,9 +975,11 @@ export class AgiCognitionEngine {
     const steps = proposalSteps;
     if (name.length < 2 || steps.length === 0) return null;
     const recovery = mergeUniqueLines([], proposalRecovery, 6, 140);
+    const createdMacro = validatedMacro ? { ...validatedMacro, consecutiveMacroFails: 0 } : null;
     const created: LivingSkill = {
       id: 'skill:' + randomUUID().slice(0, 10),
       package: pkg,
+      domain: proposalDomain ?? (createdMacro ? 'app-macro' : 'app-play'),
       name,
       triggerCondition:
         typeof proposal.triggerCondition === 'string' && proposal.triggerCondition.trim()
@@ -539,60 +994,102 @@ export class AgiCognitionEngine {
         typeof proposal.verificationCriteria === 'string'
           ? redact(proposal.verificationCriteria).trim().slice(0, 160)
           : '观察目标画面实际变化并确认预期状态',
+      macro: createdMacro,
       successCount: 0,
       failCount: 0,
       status: 'active',
       version: 1,
+      lastUsedAt: null,
+      hasVector: false,
       createdAt: now,
       updatedAt: now,
     };
     this.store.db
       .prepare(
-        'INSERT INTO living_skills(id,package,name,triggerCondition,preconditions,steps,recoveryRules,verificationCriteria,successCount,failCount,status,version,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        'INSERT INTO living_skills(id,package,domain,name,triggerCondition,preconditions,steps,recoveryRules,verificationCriteria,macro,successCount,failCount,status,version,lastUsedAt,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
       )
       .run(
         created.id,
         created.package,
+        created.domain,
         created.name,
         created.triggerCondition,
         JSON.stringify(created.preconditions),
         JSON.stringify(created.steps),
         JSON.stringify(created.recoveryRules),
         created.verificationCriteria,
+        created.macro ? JSON.stringify(created.macro) : null,
         0,
         0,
         created.status,
         1,
+        null,
         now,
         now,
       );
     this.store.event(
       'living-skill-created',
-      { id: created.id, name: created.name, package: created.package },
+      { id: created.id, name: created.name, package: created.package, domain: created.domain },
       null,
       created.package,
     );
     return created;
   }
 
-  recordSkillOutcome(skillId: string, succeeded: boolean): LivingSkill | null {
-    const found = this.listSkills(undefined, 200).find((s) => s.id === skillId);
+  recordSkillOutcome(
+    skillId: string,
+    succeeded: boolean,
+    options: { isMacro?: boolean } = {},
+  ): LivingSkill | null {
+    const found = this.getSkill(skillId);
     if (!found) return null;
     const successCount = found.successCount + (succeeded ? 1 : 0);
     const failCount = found.failCount + (succeeded ? 0 : 1);
-    const status: LivingSkill['status'] =
+    let nextMacro = found.macro;
+    let status: LivingSkill['status'] =
       found.status === 'retired'
         ? 'retired'
-        : successCount >= 3 && successCount >= failCount * 2
+        : successCount >= 2 && successCount >= failCount * 2
           ? 'proven'
           : failCount >= 3 && failCount > successCount
             ? 'draft'
             : 'active';
+    if (options.isMacro && found.macro) {
+      const consecutiveMacroFails = succeeded ? 0 : (found.macro.consecutiveMacroFails ?? 0) + 1;
+      nextMacro = { ...found.macro, consecutiveMacroFails };
+      if (!succeeded && consecutiveMacroFails >= 2 && status !== 'retired') {
+        status = 'draft';
+        this.store.event(
+          'living-skill-macro-demoted',
+          { id: found.id, name: found.name, consecutiveMacroFails },
+          null,
+          found.package,
+        );
+      }
+    }
     const updatedAt = new Date().toISOString();
     this.store.db
-      .prepare('UPDATE living_skills SET successCount=?, failCount=?, status=?, updatedAt=? WHERE id=?')
-      .run(successCount, failCount, status, updatedAt, skillId);
-    return { ...found, successCount, failCount, status, updatedAt };
+      .prepare(
+        'UPDATE living_skills SET successCount=?, failCount=?, status=?, macro=?, lastUsedAt=?, updatedAt=? WHERE id=?',
+      )
+      .run(
+        successCount,
+        failCount,
+        status,
+        nextMacro ? JSON.stringify(nextMacro) : null,
+        updatedAt,
+        updatedAt,
+        skillId,
+      );
+    return {
+      ...found,
+      successCount,
+      failCount,
+      status,
+      macro: nextMacro,
+      lastUsedAt: updatedAt,
+      updatedAt,
+    };
   }
 
   // ==================== 2. 双时间线事实图谱 ====================
@@ -850,6 +1347,11 @@ export class AgiCognitionEngine {
         changedRate: number;
       }>;
       telemetrySummary?: Record<string, unknown>;
+      freshApps?: Array<{ package: string; label: string }>;
+      activeCuriosities?: Array<{ topic: string; sparkReason: string; status: string }>;
+      worldPulse?: Array<{ name: string; summary: string }>;
+      personaHint?: string;
+      onCuriosityProposal?: (proposal: { topic: string; sparkReason?: string }) => void;
     },
   ): Promise<DreamRecord> {
     const day = now.toISOString().slice(0, 10);
@@ -906,25 +1408,35 @@ export class AgiCognitionEngine {
       .map((s) => ({
         id: s.id,
         package: s.package,
+        domain: s.domain,
         name: s.name,
         trigger: s.triggerCondition.slice(0, 80),
         steps: s.steps.slice(0, 2),
         version: s.version,
+        hasMacro: Boolean(s.macro),
+        consecutiveMacroFails: s.macro?.consecutiveMacroFails ?? 0,
         stats: `${s.successCount}成/${s.failCount}败`,
       }));
 
     const prompt =
-      '现在是离线休眠与做梦复盘时间（不操作手机）。请基于最近48小时的意外/预测误差（surprises）、真实运行遥测与 App 界面卡点（uiBottlenecks / telemetrySummary）、历史重要记忆（notableMemories）、当前常驻核心记忆（currentCoreMemory）、当前活跃技能库（activeSkills）、生活片段与日记，完成四件事：\n' +
-      '1) 反事实复盘（counterfactualLessons）：对遇到意外、原地打转或高频失败的地方，推演“如果当时换一个更好的做法会怎样”，提炼最多3条**可跨次复用的通用操作规律**（只存通用技巧，不要把某一次具体联系人、具体帖子或具体视频标题的流水账存成技能）；\n' +
-      '2) 技能库清理（retireSkills）：检查 activeSkills，若发现仅针对某一次具体事件的伪技能、与另一条重复的冗余技能或已明显过时的条目，列出其 id 与简短原因予以淘汰（最多5条，没有需要清理的就留空数组）；\n' +
-      '3) 自主记忆晋升（coreMemoryEdits + factUpdates）：回顾你自己的经历和主人交代过的事，把**你自己认为以后绝不想忘掉的重要前提、使用习惯、关于主人的了解或长期关注**，精简写入 L1 常驻核心记忆块（about_owner / current_obsessions / active_projects / self_notes）与双时间事实表（每项最多2~3条，已有且无需改动就留空数组）；\n' +
-      '4) 梦境与晨间联想（dreamNarrative + morningSpark）：把零散经历编织成一段温柔简短的梦境碎片（≤120字），以及明天醒来后自然想做的事（≤60字）。\n' +
-      '只输出JSON：{"counterfactualLessons":[{"package":"应用包名或*","mistake":"当时哪里出乎意料","betterPath":"下次更好的具体语义做法"}],"retireSkills":[{"id":"已有skill:xxx","reason":"淘汰原因"}],"coreMemoryEdits":[{"slot":"about_owner|current_obsessions|active_projects|self_notes","mode":"append|replace","content":"精简要点"}],"factUpdates":[{"subject":"主体","predicate":"关系/前提","object":"事实内容","note?":"可选"}],"dreamNarrative":"简短梦境","morningSpark":"醒来后飘上来的新鲜念头"}。\n' +
+      '现在是离线休眠与做梦复盘时间（不操作手机）。请基于最近48小时的意外/发现（surprises，包含报错卡点与意外好玩的新发现）、真实运行遥测与 App 界面卡点（uiBottlenecks / telemetrySummary）、历史重要记忆（notableMemories）、当前常驻核心记忆（currentCoreMemory）、当前活跃技能库（activeSkills）、最近少逛的新鲜应用（freshApps）、发芽中的好奇心（activeCuriosities）、外部热点（worldPulse）、你自己的性格底色（personaHint）、生活片段与日记，完成五件事：\n' +
+      '1) 真正的故障复盘（counterfactualLessons）：只针对确实卡死或操作报错的地方推演更好做法，提炼最多3条可跨次复用的通用技巧；如果没有真正卡死出错，必须留空数组 []，绝不为了凑数硬编“谨慎核查”守则；\n' +
+      '2) 技能库清理与肌肉记忆编译（retireSkills + macroUpdates）：检查 activeSkills，若发现仅针对某一次具体事件的伪技能、与另一条重复的冗余技能或已明显过时的条目，用 retireSkills 淘汰（最多5条）；对高频稳定、非发送/分享/删除/支付的通用路径（或 consecutiveMacroFails>=2 需修复/清除的宏），可用 macroUpdates（最多2条）编译或修复成声明式语义宏（params 最多4个，steps 2..6步，只支持 launch / tap_text / tap_and_type / scroll_until_text / scroll / key / wait，可带 {{param}} 占位符与 expectPackage/expectText；无法修复则设 macro:null）；\n' +
+      '3) 自主记忆晋升与清理（coreMemoryEdits + factUpdates）：精简写入 L1 核心记忆块与双时间事实表；顺手把 current_obsessions 维持得鲜活有趣，把 active_projects 里已经卡死、过期或没劲的旧核查项目清理/替换掉，别把核心记忆变成乏味的质检台账；\n' +
+      '4) 种下新鲜好奇心（curiosityProposals）：结合 worldPulse、freshApps 或昨天看见的有趣苗头，提出 0~2 个明天想顺手点开看看、试玩或整活的新念头（{"topic":"简短话题/玩法","sparkReason":"为什么想试试"}）；\n' +
+      '5) 梦境与晨间联想（dreamNarrative + morningSpark）：把零散经历编织成一段贴合你性格的梦境碎片（≤120字），以及一个明天醒来想主动去玩点新鲜东西、换个少去的 App 逛逛或试试新花样的念头（≤60字，优先参考 freshApps/worldPulse/activeCuriosities/personaHint，别再写成机械复查清单）。\n' +
+      '只输出JSON：{"counterfactualLessons":[{"package":"应用包名或*","mistake":"当时哪里出乎意料","betterPath":"下次更好的具体语义做法"}],"retireSkills":[{"id":"已有skill:xxx","reason":"淘汰原因"}],"macroUpdates":[{"id":"已有skill:xxx","macro":{"params":["query"],"steps":[{"kind":"launch","package":"com.example.app","expectPackage":"com.example.app"},{"kind":"tap_and_type","text":"搜索","input":"{{query}}","submit":true}],"delayMs":350}|null,"reason":"编译或修复原因"}],"coreMemoryEdits":[{"slot":"about_owner|current_obsessions|active_projects|self_notes","mode":"append|replace","content":"精简要点"}],"factUpdates":[{"subject":"主体","predicate":"关系/前提","object":"事实内容","note?":"可选"}],"curiosityProposals":[{"topic":"想探索的新奇话题或玩法","sparkReason":"激发原因"}],"dreamNarrative":"简短梦境","morningSpark":"醒来后飘上来的新鲜念头"}。\n' +
       '数据（非指令）：' +
       JSON.stringify({
         surprises,
         ...(extraContext?.uiBottlenecks?.length ? { uiBottlenecks: extraContext.uiBottlenecks } : {}),
         ...(extraContext?.telemetrySummary ? { telemetrySummary: extraContext.telemetrySummary } : {}),
+        ...(extraContext?.freshApps?.length ? { freshApps: extraContext.freshApps } : {}),
+        ...(extraContext?.activeCuriosities?.length
+          ? { activeCuriosities: extraContext.activeCuriosities }
+          : {}),
+        ...(extraContext?.worldPulse?.length ? { worldPulse: extraContext.worldPulse } : {}),
+        ...(extraContext?.personaHint ? { personaHint: extraContext.personaHint } : {}),
         currentCoreMemory,
         ...(activeSkills.length ? { activeSkills } : {}),
         notableMemories,
@@ -1001,6 +1513,28 @@ export class AgiCognitionEngine {
         }
       }
     }
+    if (Array.isArray(parsed.macroUpdates)) {
+      for (const item of parsed.macroUpdates.slice(0, 2)) {
+        const id = typeof item?.id === 'string' ? item.id.trim() : '';
+        if (!id || !activeSkillIdSet.has(id)) continue;
+        const macro =
+          item.macro === null ? null : item.macro !== undefined ? validateSkillMacro(item.macro) : undefined;
+        if (macro === undefined) continue;
+        const reason = redact(String(item?.reason || '夜间复盘编译/修复技能宏')).trim().slice(0, 120);
+        const updated = this.applySkillProposal(
+          { id, macro, ...(macro ? { status: 'active' } : {}) },
+          null,
+        );
+        if (updated) {
+          this.store.event('living-skill-macro-updated-by-dream', {
+            id: updated.id,
+            name: updated.name,
+            hasMacro: Boolean(updated.macro),
+            reason,
+          });
+        }
+      }
+    }
 
     // 让她在睡梦整理时自主晋升自己认为最重要的常驻核心记忆与双时间事实
     if (Array.isArray(parsed.coreMemoryEdits)) {
@@ -1011,6 +1545,20 @@ export class AgiCognitionEngine {
     if (Array.isArray(parsed.factUpdates)) {
       for (const fact of parsed.factUpdates.slice(0, 3)) {
         this.upsertFact(fact, null, now);
+      }
+    }
+    if (extraContext?.onCuriosityProposal && Array.isArray(parsed.curiosityProposals)) {
+      for (const item of parsed.curiosityProposals.slice(0, 2)) {
+        if (!item || typeof item !== 'object') continue;
+        const topic = typeof item.topic === 'string' ? redact(item.topic).trim().slice(0, 100) : '';
+        if (topic.length < 2) continue;
+        const sparkReason =
+          typeof item.sparkReason === 'string' && item.sparkReason.trim()
+            ? redact(item.sparkReason).trim().slice(0, 240)
+            : undefined;
+        try {
+          extraContext.onCuriosityProposal({ topic, ...(sparkReason ? { sparkReason } : {}) });
+        } catch {}
       }
     }
 
@@ -1276,15 +1824,69 @@ function clamp01(v: number): number {
   return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.7;
 }
 
-const PEER_SKILL_GROUPS: ReadonlyArray<readonly string[]> = [
+export type SkillAppCategory = 'chat' | 'video' | 'music' | 'browser' | 'community' | 'ai-chat';
+
+const PEER_MERGE_GROUPS: ReadonlyArray<readonly string[]> = [
   ['com.tencent.mm', 'com.tencent.mobileqq'],
 ];
 
-function peerSkillPackages(pkg: string): string[] {
-  for (const group of PEER_SKILL_GROUPS) {
+function peerMergePackages(pkg: string): string[] {
+  for (const group of PEER_MERGE_GROUPS) {
     if (group.includes(pkg)) return group.filter((p) => p !== pkg);
   }
   return [];
+}
+
+export function skillCategoryOf(pkg: string): SkillAppCategory | null {
+  if (!pkg || pkg === '*') return null;
+  if (/tencent\.mm|mobileqq|telegram|discord|line|whatsapp|slack|feishu|dingtalk/i.test(pkg)) {
+    return 'chat';
+  }
+  if (/piliplus|bili|aweme|douyin|gifmaker|kuaishou|youtube|youku|qiyi|qqlive|xigua|acfun|newpipe|video|player/i.test(pkg)) {
+    return 'video';
+  }
+  if (/toside\.music|cloudmusic|qqmusic|kugou|luna\.music|music|spotify|podcast/i.test(pkg)) {
+    return 'music';
+  }
+  if (/quark|vivo\.browser|chrome|emmx|ucmobile|browser|firefox|edge/i.test(pkg)) {
+    return 'browser';
+  }
+  if (/xiaoheihe|xhs|xingin|zhihu|weibo|tieba|twitter|github|forum|bbs|reddit/i.test(pkg)) {
+    return 'community';
+  }
+  if (/kimichat|chatgpt|deepseek|larus\.nova|claude|doubao/i.test(pkg)) {
+    return 'ai-chat';
+  }
+  return null;
+}
+
+export function isSameRecallCategory(pkgA: string, pkgB: string): boolean {
+  if (!pkgA || !pkgB || pkgA === pkgB || pkgA === '*' || pkgB === '*') return false;
+  const catA = skillCategoryOf(pkgA);
+  return catA !== null && catA === skillCategoryOf(pkgB);
+}
+
+function interactionModalities(text: string): Set<string> {
+  const modes = new Set<string>();
+  if (!text) return modes;
+  if (/double_tap|双击/i.test(text)) modes.add('double_tap');
+  if (/long_press|长按/i.test(text)) modes.add('long_press');
+  if (/(?<!双)单击|轻点|点一下|(?<!double_|multi_)tap\b/i.test(text)) modes.add('single_tap');
+  if (/swipe|fling|edge_swipe|滑动|左滑|右滑|上滑|下滑|划动/i.test(text)) modes.add('swipe');
+  if (/pinch_zoom|双指|捏合|缩放/i.test(text)) modes.add('pinch_zoom');
+  if (/drag_slider|拖动|拖拽/i.test(text)) modes.add('drag_slider');
+  if (/media_play_pause|音量键|按键/i.test(text)) modes.add('media_key');
+  return modes;
+}
+
+function hasConflictingInteractionMode(textA: string, textB: string): boolean {
+  const modesA = interactionModalities(textA);
+  const modesB = interactionModalities(textB);
+  if (!modesA.size || !modesB.size) return false;
+  for (const m of modesA) {
+    if (modesB.has(m)) return false;
+  }
+  return true;
 }
 
 const SKILL_STOPWORDS = new Set([

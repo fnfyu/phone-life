@@ -8,7 +8,7 @@ export async function startServer(options: ApplicationOptions & { port?: number 
   const port = options.port ?? 19878;
   if (!Number.isInteger(port) || port < 0 || port > 65535)
     throw new Error('端口须为0至65535的整数');
-  let app: ReturnType<typeof createApplication>;
+  let app: ReturnType<typeof createApplication> | undefined;
   const requests = new Set<AbortController>();
   const files: Record<string, [string, string]> = {
     '/': ['../web/index.html', 'text/html; charset=utf-8'],
@@ -39,6 +39,14 @@ export async function startServer(options: ApplicationOptions & { port?: number 
     const rawUrl = req.url ?? '/';
     const parsedUrl = new URL(rawUrl, origin);
     const path = parsedUrl.pathname;
+    if (req.method === 'GET' && path === '/health') {
+      if (!app) {
+        reply(503, { ok: false, ready: false });
+      } else {
+        reply(200, { ok: true, ready: true });
+      }
+      return;
+    }
     if (req.method === 'GET' && path === '/pet') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(`<!doctype html>
@@ -104,6 +112,10 @@ export async function startServer(options: ApplicationOptions & { port?: number 
         reply(400, { ok: false, error: { message: '请求不是有效 JSON' } });
         return;
       }
+      if (!app) {
+        reply(503, { ok: false, error: { message: '服务正在初始化，请稍候' } });
+        return;
+      }
       if (memoryRequest) {
         const token =
           typeof req.headers.authorization === 'string'
@@ -149,7 +161,7 @@ export async function startServer(options: ApplicationOptions & { port?: number 
       for (const request of requests) request.abort(new Error('Phone Life 已关闭'));
       server.closeAllConnections();
       try {
-        await app.dispose();
+        if (app) await app.dispose();
       } finally {
         await stopped;
       }

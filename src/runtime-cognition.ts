@@ -8,6 +8,7 @@ import type { LifeNotebook } from './notebook.js';
 import type { SelfEvolution } from './self-evolution.js';
 import type { SelfIterationPipeline } from './self-iteration.js';
 import type { AgiCognitionEngine } from './agi-cognition.js';
+import type { CompanionLifeStudio } from './life-rhythm.js';
 import type { WorldFeedHub } from './world-feeds.js';
 import { type Store, redact } from './store.js';
 import type { Config, Mode } from './types.js';
@@ -21,18 +22,8 @@ export interface CognitionMaintenanceDeps {
   selfEvolution?: SelfEvolution;
   selfIteration?: SelfIterationPipeline;
   agiCognition?: AgiCognitionEngine;
-  dreamExtraContext?: () =>
-    | {
-        uiBottlenecks?: Array<{
-          package: string;
-          stateLabel: string;
-          action: string;
-          attempts: number;
-          changedRate: number;
-        }>;
-        telemetrySummary?: Record<string, unknown>;
-      }
-    | undefined;
+  lifeStudio?: CompanionLifeStudio;
+  dreamExtraContext?: () => Parameters<AgiCognitionEngine['runDreamCycle']>[3];
   worldFeeds?: WorldFeedHub;
   memorySummaries: MemorySummaries;
   notebook: LifeNotebook;
@@ -41,6 +32,18 @@ export interface CognitionMaintenanceDeps {
   backfillVisualMemory?: () => Promise<unknown>;
   mode: () => Mode;
   isDisposed: () => boolean;
+}
+
+export interface FastActionContextEntry {
+  at: string;
+  package: string;
+  goalTitle?: string;
+  actionKind: string;
+  reason: string;
+  evaluation?: string;
+  chatTitle?: string;
+  incomingMessages?: string[];
+  outgoingText?: string;
 }
 
 /** Coordinates bounded background memory reflection, summarization, indexing, and weekly experience review. */
@@ -52,28 +55,63 @@ export class RuntimeCognitionMaintenance {
   private abortCooldownUntil = 0;
   private nextStageIndex = 0;
   private yieldRequested = false;
-  private fastActionBuffer: {
-    at: string;
-    package: string;
-    goalTitle?: string;
-    actionKind: string;
-    reason: string;
-    evaluation?: string;
-  }[] = [];
+  private fastActionBuffer: FastActionContextEntry[] = [];
+  private lastSeenChatIncoming = new Map<string, string>();
   private lastAsyncSlowMindAt = 0;
 
   constructor(private readonly deps: CognitionMaintenanceDeps) {}
 
-  recordFastActionContext(entry: {
-    at: string;
-    package: string;
-    goalTitle?: string;
-    actionKind: string;
-    reason: string;
-    evaluation?: string;
-  }): void {
-    this.fastActionBuffer.push(entry);
+  recordFastActionContext(
+    entry: FastActionContextEntry,
+    options?: { onlyIfFreshIncoming?: boolean },
+  ): boolean {
+    const cleanIncoming: string[] = [];
+    const seenIncoming = new Set<string>();
+    for (const line of entry.incomingMessages ?? []) {
+      const cleaned = redact(line).trim().slice(0, 120);
+      if (!cleaned || seenIncoming.has(cleaned)) continue;
+      seenIncoming.add(cleaned);
+      cleanIncoming.push(cleaned);
+    }
+    const boundedIncoming = cleanIncoming.slice(-4);
+    const cleanOutgoing = entry.outgoingText ? redact(entry.outgoingText).trim().slice(0, 120) : '';
+    const cleanTitle = entry.chatTitle ? redact(entry.chatTitle).trim().slice(0, 60) : '';
+
+    let freshIncoming: string[] = [];
+    if (boundedIncoming.length) {
+      const chatKey = `${entry.package}:${cleanTitle}`;
+      const prevLines = new Set(
+        (this.lastSeenChatIncoming.get(chatKey) ?? '').split('\n').filter(Boolean),
+      );
+      freshIncoming = boundedIncoming.filter((line) => !prevLines.has(line));
+      if (this.lastSeenChatIncoming.has(chatKey)) {
+        this.lastSeenChatIncoming.delete(chatKey);
+      }
+      this.lastSeenChatIncoming.set(chatKey, boundedIncoming.join('\n'));
+      if (this.lastSeenChatIncoming.size > 24) {
+        const oldestKey = this.lastSeenChatIncoming.keys().next().value;
+        if (oldestKey !== undefined) this.lastSeenChatIncoming.delete(oldestKey);
+      }
+    }
+
+    if (options?.onlyIfFreshIncoming && freshIncoming.length === 0) return false;
+
+    const normalized: FastActionContextEntry = {
+      at: entry.at,
+      package: entry.package,
+      ...(entry.goalTitle ? { goalTitle: entry.goalTitle } : {}),
+      actionKind: entry.actionKind,
+      reason: entry.reason,
+      ...(entry.evaluation ? { evaluation: entry.evaluation } : {}),
+      ...(cleanTitle && (freshIncoming.length > 0 || cleanOutgoing)
+        ? { chatTitle: cleanTitle }
+        : {}),
+      ...(freshIncoming.length ? { incomingMessages: freshIncoming } : {}),
+      ...(cleanOutgoing ? { outgoingText: cleanOutgoing } : {}),
+    };
+    this.fastActionBuffer.push(normalized);
     if (this.fastActionBuffer.length > 16) this.fastActionBuffer.shift();
+    return true;
   }
 
   isRunning(): boolean {
@@ -138,9 +176,13 @@ export class RuntimeCognitionMaintenance {
     if (config.cognition.enabled && !this.indexingTask) {
       this.indexingTask = this.deps.cognition
         .index()
-        .then(() => this.deps.backfillVisualMemory?.().catch(() => {}))
         .catch((error) => {
           this.deps.store.event('memory-index-deferred', { error: redact(String(error)) });
+        })
+        .then(() => {
+          if (!this.deps.isDisposed()) {
+            return this.deps.backfillVisualMemory?.().catch(() => {});
+          }
         })
         .finally(() => {
           this.indexingTask = undefined;
@@ -295,7 +337,10 @@ export class RuntimeCognitionMaintenance {
   }
 
   private async asyncSlowMind(c: Config, signal: AbortSignal) {
-    if (this.fastActionBuffer.length < 4) return;
+    const hasChatIncoming = this.fastActionBuffer.some(
+      (e) => (e.incomingMessages?.length ?? 0) > 0,
+    );
+    if (this.fastActionBuffer.length < (hasChatIncoming ? 2 : 4)) return;
     if (Date.now() - this.lastAsyncSlowMindAt < 90_000) return;
     const batch = this.fastActionBuffer.splice(0, 12);
     this.lastAsyncSlowMindAt = Date.now();
@@ -306,14 +351,34 @@ export class RuntimeCognitionMaintenance {
         .filter((p) => p.status === 'active')
         .slice(0, 6)
         .map((p) => ({ id: p.id, title: p.title, nextStep: p.nextStep })) ?? [];
+    const activeSkills =
+      this.deps.agiCognition
+        ?.listSkills(undefined, 16)
+        .filter((s) => s.status !== 'retired')
+        .map((s) => ({
+          id: s.id,
+          name: s.name,
+          domain: s.domain,
+          package: s.package,
+          status: s.status,
+          hasMacro: Boolean(s.macro),
+        })) ?? [];
+    const activeSkillIds = new Set(activeSkills.map((s) => s.id));
+    const activeCuriosities =
+      this.deps.lifeStudio
+        ?.activeCuriosityContext(8)
+        .map((s) => ({ id: s.id, topic: s.topic, status: s.status })) ?? [];
     try {
       const prompt =
-        `你是${c.companionName}。刚才你连续用“快手行动”完成了以下几步操作（期间没有写慢思考）。请作为同一个脑，用自然简短的白话复盘这一小段经历，并自己判断有没有对你以后非常重要、不想忘掉的事（比如主人嘱咐过的前提、答应主人/朋友要做但还没做完的待办、某个软件怎么用/必须先做什么、新发现的偏好或重要事实）值得晋升写进你的常驻核心备忘（coreMemoryEdits）、事实表（factUpdates）、持久待办（plan）或活体技能（skillProposal）。没有特别重要的就省略，宁缺毋滥。\n` +
-        '注意：1) 遇到“我答应去做但还没做完的事”（如去通过好友申请、去查某事、去回某人），务必写进 plan（status:"active"），已有同类待办则用原 id 更新，真正做完再标 completed；2) 写 factUpdates 只记录长期稳定的事实（人物关系、App 使用前提、固定习惯），不要把“草稿还在输入框/尚未确认发送/正在等回复”这类瞬时步骤写进事实表；且务必分清主客体方向（“对方发来申请待我通过”与“我发申请等对方通过”绝不混淆），把关键状态直接写进 object。\n' +
-        '只返回JSON：{"thought?":"此刻心里的一句真实想法","mood?":"2到6字心情","memories?":[{"type":"semantic|procedural|interest","content":"值得记住的事实或兴趣","importance":0.6,"confidence":0.7}],"coreMemoryEdits?":[{"slot":"about_owner|current_obsessions|active_projects|self_notes","mode":"append|replace","content":"精简一句话"}],"factUpdates?":[{"subject":"主体","predicate":"关系/前提","object":"含当前状态的完整内容","note?":"可选"}],"plan?":{"id?":"更新已有待办时填原id","title":"待办标题","why":"为什么做","nextStep":"具体下一步","status":"active|paused|completed|cancelled"},"skillProposal?":{"id?":"更新或淘汰已有技能时填原id","package":"包名或*","name":"技能名（只存可复用通用技巧，不存一次性事件）","triggerCondition":"何时用","steps":["语义步骤"],"recoveryRules?":["重写避坑列表"],"addRecoveryRule?":"追加单条避坑规则","status?":"active|retired"},"diary?":"只有真正值得记入今天日记时才填，否则省略"}。禁止编造未发生的成功或发送结果，只依据真实操作片段：\n' +
+        `你是${c.companionName}。刚才你连续用“快手行动”完成了以下几步操作（期间没有写慢思考）。请作为同一个脑，用自然简短的白话复盘这一小段经历，除了记下真正重要的承诺和长期事实外，也多留意刚刚有没有冒出好玩的新发现、怪梗、想尝试的新玩法或好奇念头（顺手记进 curiosity 或 memories 的 interest）；只在真正冒出明显不同、值得跨应用再挖的新好奇或新角度时才填 curiosity（别每次常规操作都新建种子；若只是 activeCuriosities 里已有话题的延伸，直接填它的原 id）；如果刚才用上了 activeSkills 里的某条技能，顺带在 skillsEvaluated 里评估它帮没帮上忙（helped:true/false），若流程已成熟高频且稳定，也可给 skillProposal 带上 domain 与声明式 macro（params + steps: launch/tap_text/tap_and_type/scroll_until_text/scroll/key/wait）。没有特别重要的就省略，宁缺毋滥。\n` +
+        '注意：1) 遇到“我答应去做但还没做完的事”（如去通过好友申请、去回某人），才写进 plan（status:"active"），已有同类待办则用原 id 更新，真正做完再标 completed；普通随手逛逛、突发奇想不需要建严肃待办，用 curiosity 就够了；2) 写 factUpdates 只记录长期稳定的事实（人物关系、App 使用前提、固定习惯），不要把“草稿还在输入框/尚未确认发送/正在等回复”这类瞬时步骤写进事实表；且务必分清主客体方向（“对方发来申请待我通过”与“我发申请等对方通过”绝不混淆），把关键状态直接写进 object；3) recentTurns 若带 chatTitle / incomingMessages（聊天里对方刚发的原文），里面若有他人教你的实用技巧、应用使用前提、排障方法（如联网/代理/操作窍门）或重要偏好，由你自己判断是否值得长期记住——觉得有用就按性质记进 skillProposal（跨应用或联网前提可设 package:"*"）、factUpdates 或 coreMemoryEdits，普通闲聊和表情梗不必硬记；4) 摸索出某个 App 专属手势或按钮用法（如单击/双击/长按图标的效果）时，按该 App 实际包名记进 skillProposal（别笼统写成 "*"），方便以后同类新软件参考迁移又不混淆各 App 差异。\n' +
+        '只返回JSON：{"thought?":"此刻心里的一句真实想法","mood?":"2到6字心情","memories?":[{"type":"semantic|procedural|interest","content":"值得记住的新鲜兴趣、发现或事实","importance":0.6,"confidence":0.7}],"curiosity?":{"id?":"更新已有种子时填原id","topic?":"突然想探索的新奇话题或玩法","sparkReason?":"激发原因","angle?":{"kind":"read|watch|search|create|share","note":"新角度简述"},"status?":"sprouting|exploring|harvested|dorman' +
+        't","harvestNote?":"收获简记"},"skillsEvaluated?":[{"id":"activeSkills里的skill:xxx","helped":true}],"coreMemoryEdits?":[{"slot":"about_owner|current_obsessions|active_projects|self_notes","mode":"append|replace","content":"精简一句话"}],"factUpdates?":[{"subject":"主体","predicate":"关系/前提","object":"含当前状态的完整内容","note?":"可选"}],"plan?":{"id?":"更新已有待办时填原id","title":"待办标题","why":"为什么做","nextStep":"具体下一步","status":"active|paused|completed|cancelled"},"skillProposal?":{"id?":"更新或淘汰已有技能时填原id","package":"包名或*","domain?":"app-macro|app-play|explore|social|creative","name":"技能名（只存可复用通用技巧，不存一次性事件）","triggerCondition":"何时用","steps":["语义步骤"],"recoveryRules?":["重写避坑列表"],"addRecoveryRule?":"追加单条避坑规则","macro?":{"params":["query"],"steps":[{"kind":"launch","package":"com.example.app"},{"kind":"tap_and_type","text":"搜索","input":"{{query}}","submit":true}],"delayMs":350},"status?":"active|retired"},"diary?":"只有真正值得记入今天日记时才填，否则省略"}。禁止编造未发生的成功或发送结果，只依据真实操作片段：\n' +
         JSON.stringify({
           currentCoreMemory: currentCore,
           ...(activePlans.length ? { activePlans } : {}),
+          ...(activeSkills.length ? { activeSkills } : {}),
+          ...(activeCuriosities.length ? { activeCuriosities } : {}),
           recentTurns: batch,
         });
       const raw = await this.deps.askSummary(prompt, c, signal);
@@ -371,10 +436,32 @@ export class RuntimeCognitionMaintenance {
           skillUpdated = true;
         }
       }
+      let skillsEvaluatedCount = 0;
+      if (this.deps.agiCognition && Array.isArray(parsed.skillsEvaluated)) {
+        for (const ev of parsed.skillsEvaluated.slice(0, 4)) {
+          if (
+            ev &&
+            typeof ev.id === 'string' &&
+            activeSkillIds.has(ev.id) &&
+            typeof ev.helped === 'boolean'
+          ) {
+            if (this.deps.agiCognition.recordSkillOutcome(ev.id, ev.helped)) {
+              skillsEvaluatedCount++;
+            }
+          }
+        }
+      }
       let planUpdated = false;
       if (this.deps.continuity && parsed.plan && typeof parsed.plan === 'object') {
         const res = this.deps.continuity.applyProposal(parsed.plan);
         if (res.status === 'applied') planUpdated = true;
+      }
+      let curiosityUpdated = false;
+      if (this.deps.lifeStudio && parsed.curiosity && typeof parsed.curiosity === 'object') {
+        const lastPkg = batch[batch.length - 1]?.package ?? null;
+        if (this.deps.lifeStudio.applyCuriosityProposal(parsed.curiosity, lastPkg)) {
+          curiosityUpdated = true;
+        }
       }
       if (typeof parsed.diary === 'string' && parsed.diary.trim()) {
         this.deps.store.writeDiary(redact(parsed.diary).trim().slice(0, 400), mood ?? '平静');
@@ -387,7 +474,9 @@ export class RuntimeCognitionMaintenance {
         coreMemoryUpdated,
         factsUpdated,
         skillUpdated,
+        skillsEvaluatedCount,
         planUpdated,
+        curiosityUpdated,
       });
     } catch (error) {
       if (signal.aborted) {
@@ -600,30 +689,28 @@ export class RuntimeCognitionMaintenance {
     }
   }
 
-  /** Background system self-iteration runner: drafts proposals, and auto-applies verified patches with test rollback gate when autonomousSelfIteration is explicitly enabled under freeRoam. */
+  /** Background pain-point sync: gathers recurring friction with zero LLM cost for QQ/WeChat owner feedback, and only invokes LLM self-patching when autonomousSelfIteration is explicitly enabled under freeRoam. */
   async analyzeSystemPainPoints(c: Config, signal: AbortSignal) {
     if (!this.deps.selfIteration) return;
+    const lastSync = Date.parse(this.deps.store.get<string>('ownerFeedbackSyncedAt') ?? '');
+    if (!Number.isFinite(lastSync) || Date.now() - lastSync >= 15 * 60_000) {
+      this.deps.selfIteration.syncOwnerFeedback(72, 3);
+      this.deps.store.set('ownerFeedbackSyncedAt', new Date().toISOString());
+    }
+    const autoApply = c.freeRoam === true && c.cognition.autonomousSelfIteration === true;
+    if (!autoApply) return;
     const hasSelfRequest = this.deps.selfIteration.pendingRequests().length > 0;
     const last = Date.parse(this.deps.store.get<string>('selfIterationAnalyzedAt') ?? '');
-    const cooldownMs = hasSelfRequest ? 60_000 : c.freeRoam ? 4 * 3600_000 : 24 * 3600_000;
+    const cooldownMs = hasSelfRequest ? 60_000 : 4 * 3600_000;
     if (Number.isFinite(last) && Date.now() - last < cooldownMs) return;
-    const painPoints = this.deps.selfIteration.minePainPoints(72, c.freeRoam ? 2 : 3);
+    const painPoints = this.deps.selfIteration.minePainPoints(72, 2);
     if (!hasSelfRequest && !painPoints.length) return;
-    const autoApply = c.freeRoam === true && c.cognition.autonomousSelfIteration === true;
     try {
-      if (hasSelfRequest || autoApply) {
-        await this.deps.selfIteration.runAutonomousCycle(
-          (prompt, sig) => this.deps.askSummary(prompt, c, sig),
-          signal,
-          { autoApply, unrestricted: autoApply, windowHours: 72, minCount: c.freeRoam ? 2 : 3 },
-        );
-      } else {
-        await this.deps.selfIteration.analyzeAndPropose(
-          (prompt, sig) => this.deps.askSummary(prompt, c, sig),
-          signal,
-          { windowHours: 72, minCount: 3 },
-        );
-      }
+      await this.deps.selfIteration.runAutonomousCycle(
+        (prompt, sig) => this.deps.askSummary(prompt, c, sig),
+        signal,
+        { autoApply: true, unrestricted: true, windowHours: 72, minCount: 2 },
+      );
       this.deps.store.set('selfIterationAnalyzedAt', new Date().toISOString());
     } catch (error) {
       if (signal.aborted || String(error).includes('BUDGET_EXHAUSTED')) throw error;

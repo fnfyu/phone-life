@@ -159,11 +159,32 @@ export function createApplication(options: ApplicationOptions = {}) {
     vision,
     () => store.get<VisionConfig>('visionConfig')?.enabled === true,
   );
+  let sharedEmbedding: { key: string; port: LocalMemoryEmbeddings } | null = null;
   const memoryEmbeddings = () => {
     const c = store.config().cognition;
-    return c.enabled
-      ? new LocalMemoryEmbeddings({ pythonPath: c.pythonPath, modelPath: c.modelPath })
-      : undefined;
+    if (!c.enabled) {
+      if (sharedEmbedding) {
+        sharedEmbedding.port.close();
+        sharedEmbedding = null;
+      }
+      return undefined;
+    }
+    const key = `${c.pythonPath}|${c.modelPath}`;
+    if (sharedEmbedding && sharedEmbedding.key === key) {
+      return sharedEmbedding.port;
+    }
+    sharedEmbedding?.port.close();
+    const instance = new LocalMemoryEmbeddings({
+      pythonPath: c.pythonPath,
+      modelPath: c.modelPath,
+    });
+    const origClose = instance.close.bind(instance);
+    instance.close = () => {
+      if (sharedEmbedding?.port === instance) sharedEmbedding = null;
+      origClose();
+    };
+    sharedEmbedding = { key, port: instance };
+    return instance;
   };
   const runtime = new Runtime(store, device, brain, {
     assets,
@@ -191,6 +212,8 @@ export function createApplication(options: ApplicationOptions = {}) {
       try {
         await runtime.dispose();
       } finally {
+        sharedEmbedding?.port.close();
+        sharedEmbedding = null;
         subscription.dispose();
         agy.dispose();
         apiSubscription.dispose();

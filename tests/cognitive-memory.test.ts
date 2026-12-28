@@ -169,3 +169,72 @@ test('personal recall, derived beliefs, notebook copies and suggestions stay wit
   assert.equal(f.memory.suggestions().length,1);
  }finally{f.close();}
 });
+
+test('synchronize skips repeated writes for summaries with missing sources and links them once present',()=>{
+ const f=fixture();try{
+  const present=f.source('已存在片段','episodic','test').slice('memory:'.length);
+  f.store.remember('episodic','压缩汇总条目',.6,.7,`compressed evidence:${present},missing-late-1`);
+  const summaryMemId=f.store.memories('压缩汇总条目')[0].id;
+  f.store.db.prepare("UPDATE memories SET sourceKind='summary' WHERE id=?").run(summaryMemId);
+  f.memory.synchronize(true);
+  const summaryNodeId='memory:'+summaryMemId;
+  const linked1=(f.store.db.prepare('SELECT sourceId FROM cognitive_sources WHERE nodeId=?').all(summaryNodeId) as {sourceId:string}[]).map(r=>r.sourceId);
+  assert.deepEqual(linked1,['memory:'+present]);
+
+  // Trigger another unrelated source change and count cognitive_sources writes -> must be 0!
+  f.source('无关新记忆','episodic','test');
+  const origPrepare=f.store.db.prepare.bind(f.store.db);
+  let sourceWrites=0;
+  (f.store.db as any).prepare=(sql:string)=>{
+   if(typeof sql==='string'&&sql.includes('INSERT OR IGNORE INTO cognitive_sources'))sourceWrites++;
+   return origPrepare(sql);
+  };
+  try{f.memory.synchronize(true);}finally{(f.store.db as any).prepare=origPrepare;}
+  assert.equal(sourceWrites,0);
+
+  // Now the missing source arrives with matching id -> next synchronize links it automatically
+  const nowIso=new Date().toISOString();
+  f.store.db
+   .prepare(
+    'INSERT INTO memories(id,type,content,importance,confidence,evidence,createdAt,updatedAt,count,hash,revision,status,recordedAt,sourceKind) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+   )
+   .run('missing-late-1','episodic','晚到的原始片段',0.6,0.7,'test',nowIso,nowIso,1,'hash-missing-late-1',1,'active',nowIso,'legacy');
+  f.memory.synchronize(true);
+  const linked2=(f.store.db.prepare('SELECT sourceId FROM cognitive_sources WHERE nodeId=? ORDER BY sourceId').all(summaryNodeId) as {sourceId:string}[]).map(r=>r.sourceId);
+  assert.ok(linked2.includes('memory:'+present));
+  assert.ok(linked2.includes('memory:missing-late-1'));
+ }finally{f.close();}
+});
+
+test('reflectionSource abandons batches deferred 4+ times while keeping sources intact',()=>{
+ const f=fixture();try{
+  f.config.reflectionRequests=10;
+  const sources:string[]=[];
+  for(let i=0;i<6;i++)sources.push(f.source(`首批历史片段 ${i}`));
+  f.memory.synchronize();
+  const batch1=f.memory.reflectionSource(true)!;
+  assert.ok(batch1);
+  // 1st attempt: reserve (attempts=0) + defer (attempts=1)
+  f.memory.reserveReflection(batch1);f.memory.deferReflection(batch1);
+  // 2nd + 3rd attempts: reserve (+1) + defer (+1) -> attempts reaches 5 >= 4
+  for(let i=0;i<2;i++){
+   f.advance(16*60000);
+   const retry=f.memory.reflectionSource(true)!;
+   assert.equal(retry.id,batch1.id);
+   f.memory.reserveReflection(retry);f.memory.deferReflection(retry);
+  }
+  f.advance(16*60000);
+  // With only the abandoned batch's sources remaining, no zombie batch is revived
+  assert.equal(f.memory.reflectionSource(true),null);
+  const row=f.store.db.prepare('SELECT status,checkpoint FROM cognitive_reflections WHERE id=?').get(batch1.id) as {status:string;checkpoint:string};
+  assert.equal(row.status,'abandoned');assert.equal(row.checkpoint,'max-attempts');
+  // Add a fresh source so a new batch is eligible after abandoning the stalled one
+  const fresh=f.source('最新高优先经历');
+  f.memory.synchronize();
+  const nextBatch=f.memory.reflectionSource(true)!;
+  assert.ok(nextBatch);
+  assert.notEqual(nextBatch.id,batch1.id);
+  assert.ok(nextBatch.sources.some(s=>s.id===fresh));
+  for(const s of sources)assert.ok(f.memory.explain(s),'original sources must never be deleted');
+ }finally{f.close();}
+});

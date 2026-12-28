@@ -29,6 +29,19 @@ VOICE_BRIDGE_PACKAGE = "com.dsh.phonelife.voice"
 VOICE_BRIDGE_APK_ENV = "PHONE_LIFE_VOICE_APK"
 GESTURE_PROVIDER_URI = "content://com.dsh.phonelife.voice.gesture"
 GESTURE_SERVICE = "com.dsh.phonelife.voice.PhoneLifeAccessibilityService"
+FORBIDDEN_FORCE_STOP_PACKAGES = {
+    "com.android.systemui",
+    "android",
+    VOICE_BRIDGE_PACKAGE,
+    "com.mobilerun.portal",
+}
+
+
+def _is_forbidden_force_stop(package: str) -> bool:
+    if not package or package in FORBIDDEN_FORCE_STOP_PACKAGES:
+        return True
+    lower = package.lower()
+    return "launcher" in lower or "home" in lower
 
 
 def resolve_adb() -> str:
@@ -680,6 +693,31 @@ class Controller:
             return {"performed": True, "kind": kind, "transport": "adb-activity-view", "acknowledged": True, "verified": False}
         elif kind == "launch":
             package = package_name(action.get("package"))
+            close_pkg_raw = action.get("closePackage")
+            close_pkg = (
+                package_name(close_pkg_raw)
+                if isinstance(close_pkg_raw, str) and close_pkg_raw.strip()
+                else None
+            )
+            if close_pkg and close_pkg != package and not _is_forbidden_force_stop(close_pkg):
+                try:
+                    self.ensure(serial)
+                    self.require_unlocked(serial)
+                except ControllerError as error:
+                    error.dispatched = False
+                    raise
+                self.adb.run(serial, ["shell", "am", "force-stop", close_pkg], timeout=8)
+                time.sleep(0.2)
+                self.adb.run(serial, ["shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1"], timeout=10)
+                return {
+                    "performed": True,
+                    "kind": kind,
+                    "package": package,
+                    "closedPackage": close_pkg,
+                    "transport": "adb",
+                    "acknowledged": True,
+                    "verified": False,
+                }
             args = ["shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1"]
         elif kind == "tap":
             args = ["shell", "input", "tap", str(integer(action.get("x"), "x")), str(integer(action.get("y"), "y"))]
@@ -703,13 +741,25 @@ class Controller:
             return {"performed": True, "kind": kind, "keyboardWasVisible": True, "dismissed": True, "transport": "adb", "acknowledged": True, "verified": False}
         elif kind == "relaunch":
             package = package_name(action.get("package"))
-            if package in {"com.android.systemui", "android", VOICE_BRIDGE_PACKAGE} or "launcher" in package.lower():
+            if _is_forbidden_force_stop(package):
                 raise ControllerError("FORBIDDEN_PACKAGE", "Cannot force-stop system or bridge package")
             self.ensure(serial)
             self.require_unlocked(serial)
             self.adb.run(serial, ["shell", "am", "force-stop", package], timeout=8)
             time.sleep(0.35)
             self.adb.run(serial, ["shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1"], timeout=10)
+            return {"performed": True, "kind": kind, "package": package, "transport": "adb", "acknowledged": True, "verified": False}
+        elif kind == "close_app":
+            package = package_name(action.get("package"))
+            if _is_forbidden_force_stop(package):
+                raise ControllerError("FORBIDDEN_PACKAGE", "Cannot force-stop system or bridge package")
+            try:
+                self.ensure(serial)
+                self.require_unlocked(serial)
+            except ControllerError as error:
+                error.dispatched = False
+                raise
+            self.adb.run(serial, ["shell", "am", "force-stop", package], timeout=8)
             return {"performed": True, "kind": kind, "package": package, "transport": "adb", "acknowledged": True, "verified": False}
         elif kind == "clear_text":
             self.ensure(serial)

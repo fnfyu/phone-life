@@ -14,6 +14,7 @@ export interface DecisionModelRequest {
   formatCorrection?: string;
   screenshot?: string;
   summary?: boolean;
+  temperature?: number;
   frames?: TimedFrame[];
   attachmentImages?: { ref: string; label: string; png: string }[];
   audioClips?: GenerationInput['audioClips'];
@@ -32,6 +33,7 @@ export async function requestDecisionModel(
     formatCorrection = '',
     screenshot,
     summary = false,
+    temperature,
     frames,
     attachmentImages,
     audioClips,
@@ -97,6 +99,7 @@ export async function requestDecisionModel(
       previewCrop,
       zoomCrop,
       maxOutputTokens,
+      ...(typeof temperature === 'number' ? { temperature } : {}),
       signal,
       jsonOnly: !summary,
       ...(!summary && !previewCrop ? { stream: true } : {}),

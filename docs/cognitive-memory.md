@@ -7,7 +7,7 @@
 - **记忆星图（主导航 `cognition`）**：当前主界面已整合交互式 Cytoscape 记忆星图（`MemoryGraph`）、智能演进与世界模型校准面板（`IntelligenceEvolutionPanel`）以及「认知与技能演进实验室」（`AgiEvolutionStudio`，覆盖 L1 核心记忆块、双时间事实、活体技能、夜间做梦复盘、视觉记忆相册、App 界面状态图与长期评测）。
 - **设置 → 权限与社交 → 高级感知、声音与认知引擎配置**：控制「启用本地语义联想与记忆星图整理」（`cognition.enabled`）、本地 Python/模型路径、每轮索引条数、额外整理次数、自动整理间隔和上下文字符额度。配置类型另包含 `cognition.memoryAgentEnabled` 与 `cognition.autonomousSelfIteration`（当前未在设置界面暴露开关，需通过配置文件调整）。
 - **长期记忆（主导航 `notebook`）**：Markdown 笔记仍由原编辑器管理。人工修改的笔记不会被生成器覆盖；认知纠错不修改原始笔记、命令或手机操作结果。
-- **认知检查与外部 MCP 维护组件现状**：原「联想与认知」详情面板（`src/cognition-panel.tsx`）与「记忆维护与工具访问」面板（`src/memory-maintenance.tsx`，含人工纠错/遗忘、长期记忆按 ID 维护及外部 MCP 客户端 Token 创建/撤销）保留完整源码、单测与后端 RPC，但**当前未挂载到 `src/client.tsx` 主导航中**。外部访问接口详见 [本地 MCP](memory-mcp.md)。
+- **认知检查与外部 MCP 维护接口**：原未挂载的旧版面板（`src/cognition-panel.tsx`、`src/memory-maintenance.tsx`）已从仓库移除；后端认知检查、人工纠错/遗忘、长期记忆维护与外部 MCP 客户端 Token 创建/撤销 RPC 仍完整保留。外部访问接口详见 [本地 MCP](memory-mcp.md)。
 
 新安装默认关闭认知层（`cognition.enabled = false`）。启用必须有本地依赖与真实模型。开关为开启不代表模型已加载；以 `embedding.state`、`modelKey`、待处理数和检索 `mode` 的实际回执为准。模型失效时明确显示关键词降级，不产生假向量，也不阻止已授权的普通手机决策。
 
@@ -46,12 +46,14 @@
 除基础 E5 认知图外，现行系统还包含以下已接入 Runtime / RPC 的扩展子系统：
 
 - **三阶段只读记忆查证员（`MemoryAgent`，`src/memory-agent.ts`）**：维护独立表 `memory_agent_stats` / `memory_agent_runs`，通过本地预筛 → 轻量模型复核（支持二次改写查询）→ 原库原文水合，单轮最多注入 2 条 `verifiedRecalls`；支持异步补查交接以及模型主动发出 `{kind:'recall', query}` 动作查旧账。当 `cognition.enabled` 开启且未显式设 `memoryAgentEnabled = false` 时，配置了摘要模型或有聊天新消息时自动启用。
-- **5 合 1 认知与技能演进引擎（`AgiCognitionEngine`，`src/agi-cognition.ts`）**：持久化并在「记忆星图」页展示 L1 核心记忆块（`core_memory_blocks`，4 个槽位 `about_owner`/`current_obsessions`/`active_projects`/`self_notes`）、活体技能包（`living_skills`）、双时间线事实图谱（`bitemporal_facts`，`validFrom`/`validTo`/`supersededBy`）、夜间做梦与反事实复盘（`dream_logs`）及个人长期基准评测（`eval_runs`）。
+- **5 合 1 认知与技能演进引擎（`AgiCognitionEngine`，`src/agi-cognition.ts`）**：持久化并在「记忆星图」页展示 L1 核心记忆块（`core_memory_blocks`，4 个槽位 `about_owner`/`current_obsessions`/`active_projects`/`self_notes`）、活体技能包（`living_skills`，含 L1 软技能与 L2 肌肉记忆宏）、双时间线事实图谱（`bitemporal_facts`，`validFrom`/`validTo`/`supersededBy`）、夜间做梦与反事实复盘（`dream_logs`）及个人长期基准评测（`eval_runs`）。
+  - **L1 软技能与跨应用迁移**：自然语言攻略与探索技巧按当前应用、画面上下文与目标语义召回；支持同类应用间以假设形式迁移（`fromPackage` / `fromApp`），应用特有或手势冲突的习惯保留在具体包名下。非敏感 QQ/微信教学对话经 `asyncSlowMind` 由伙伴自主沉淀实用窍门。
+  - **L2 肌肉记忆宏（`run_skill`）**：参数化声明式语义步骤序列（`launch`、`tap_text`、`tap_and_type`、`scroll_until_text`、`scroll`、`key`、`wait`），本地执行无需逐轮往返模型；严格按应用绑定（同类应用不标为可执行）、禁止包含 `send_chat`/`voice_message`/`asset_share`/破坏性操作或固定像素坐标，每步做轻量断言（`expectPackage`/`expectText`），连续失败 2 次自动降级。
 - **视觉记忆相册（`VisualMemoryVault`，`src/visual-memory.ts`）**：独立表 `visual_memories`（上限 120 条 LRU，按 `imageSha256` 去重，屏蔽敏感/密码界面），复用同一本地 `multilingual-e5-small` 嵌入模型做视觉混合检索。
 - **交互式记忆星图（`cognitive-graph.ts` / `MemoryGraph`）**：基于 Cytoscape 展示上限 400 节点 / 1600 边的关联图谱（含筛选、时间范围、历史视图与 `topic` 主题节点）。
 - **App 界面状态地图（`UiStateGraph`，`src/ui-state-graph.ts`）**：记录各 App 页面状态节点（上限 260）与跳转边（上限 600）、变化率与卡点统计，并输入夜间做梦复盘。
 - **智能演进与世界模型校准底座（`IntelligenceSubstrate`，`src/intelligence-substrate.ts`）**：计算预期与实际变化的惊奇度误差、行为多样性熵与记忆复用率，并支持脱敏 JSONL 轨迹导出。
-- **自我演化策略本（`SelfEvolution`）与系统自迭代流水线（`SelfIterationPipeline`）**：前者沉淀特质/策略规则/社交手账并支持版本回滚；后者从失败事件挖掘痛点、起草源码补丁并经测试门禁校验应用或回滚（自动应用仅在显式配置 `freeRoam && autonomousSelfIteration` 时触发）。
+- **自我演化策略本（`SelfEvolution`）与系统自迭代/零 Token 痛点反馈（`SelfIterationPipeline`）**：前者沉淀特质/策略规则/社交手账并支持版本回滚；后者默认不调用后台 LLM 生成盲目补丁，而是以零 LLM 成本本地聚类反复出现的手机摩擦痛点（14 天冷却去重）与伙伴心愿写入 `feedbackForOwner`，供伙伴在 QQ/微信自然提及（`ownerFeedbackReported`）。仅在显式开启 `cognition.autonomousSelfIteration` 时，才运行痛点挖掘、源码补丁起草与测试门禁校验/回滚（自动应用还要求 `freeRoam` 同时开启）。
 
 ## 来源变化与再巩固
 
@@ -92,7 +94,7 @@
 
 ## 验证与独立维护入口
 
-关键测试见 [认知核心](../tests/cognitive-memory.test.ts)、[Runtime/RPC](../tests/runtime-cognition.test.ts)、[界面](../tests/cognition-panel.test.ts) 和 [真实语义验收](../tests/cognitive-semantic-smoke.test.ts)。真实验收使用合成材料与临时数据库，不发送手机消息，也不把用户私有记忆写到报告里。
+关键测试见 [认知核心](../tests/cognitive-memory.test.ts)、[Runtime/RPC](../tests/runtime-cognition.test.ts) 和 [真实语义验收](../tests/cognitive-semantic-smoke.test.ts)。真实验收使用合成材料与临时数据库，不发送手机消息，也不把用户私有记忆写到报告里。
 
 提供独立的本地维护入口（`lib/cognition.js` / `scripts/cognition-maintenance.mjs`），不导入 Android 控制器、模型路由、托管 LLM 或调度器。伙伴须处于暂停、无进行中动作和模型预留；它先备份数据库与笔记，`--preview` 只处理私有数据副本，`--enable` 才明确保存认知配置并补齐真实索引：
 

@@ -1,3 +1,4 @@
+import type { AgiCognitionEngine } from './agi-cognition.js';
 import type { AttentionInbox } from './attention.js';
 import {
   type AttentionCue,
@@ -48,6 +49,7 @@ export interface PerceivedTick {
   inlineCognitionBatch: ReflectionBatch | null;
   verifiedRecalls: VerifiedRecallItem[];
   attentionCue: AttentionCue | null;
+  livingSkills?: ReturnType<AgiCognitionEngine['skillsContextForPackage']>;
   decisionHasImage: boolean;
   sampled?: PendingMediaState;
   mediaFrames: TimedFrame[];
@@ -68,6 +70,7 @@ export interface PerceiveDeps {
   executionProgress: ExecutionProgress;
   livedMemory: LivedMemory;
   cognition: CognitiveMemory;
+  agiCognition?: AgiCognitionEngine;
   memoryAgent: MemoryAgent;
   askSummary: (prompt: string, c: Config, signal: AbortSignal) => Promise<string>;
 }
@@ -212,10 +215,12 @@ export async function perceiveTick(
     (c.cognition.memoryAgentEnabled === true ||
       (c.cognition.memoryAgentEnabled !== false &&
         (c.models.summary !== null || incomingCue.length > 0)));
+  const allowStrongScreenCue = Boolean(chat) || g?.source === 'human';
   if (
     autoMemoryAgentOn &&
     verifiedRecalls.length === 0 &&
-    (incomingCue.length > 0 || deps.memoryAgent.isStrongCue(visibleScreenText))
+    (incomingCue.length > 0 ||
+      (allowStrongScreenCue && deps.memoryAgent.isStrongCue(visibleScreenText)))
   ) {
     const maStart = performance.now();
     const reviewOutcome = await deps.memoryAgent.reviewWithBudget(
@@ -340,6 +345,18 @@ export async function perceiveTick(
     task: g?.title,
     title: chat?.title,
   });
+  const livingSkills = deps.agiCognition
+    ? await deps.agiCognition.recallSkillsForContext(
+        {
+          package: o.package,
+          screenText: visibleScreenText,
+          goalTitle: g?.title,
+          limit: 6,
+          freeRoam: c.freeRoam,
+        },
+        signal,
+      )
+    : undefined;
   traceStage('perceive-timing', {
     elapsedMs: Math.round(performance.now() - perceiveStarted),
     cognitionSearchMs: Math.round(cognitionSearchMs),
@@ -364,6 +381,7 @@ export async function perceiveTick(
     inlineCognitionBatch,
     verifiedRecalls,
     attentionCue,
+    ...(livingSkills ? { livingSkills } : {}),
     decisionHasImage,
     sampled,
     mediaFrames,

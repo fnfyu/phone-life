@@ -187,3 +187,112 @@ test('parseTickDecision accepts rest and infers continue/reason in freeRoam with
   assert.equal(d2.reason, '直接返回上一页');
   assert.deepEqual(d2.action, { kind: 'key', key: 'back' });
 });
+
+test('perceiveTick skips automatic MemoryAgent strong-cue lookup on casual non-chat feeds but runs for human goals', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phone-runtime-mind-ma-'));
+  const store = new Store(dir);
+  const cognition = new CognitiveMemory(store, undefined, () => store.config().cognition);
+  const memoryAgent = new MemoryAgent(store, cognition);
+  try {
+    const oldIso = new Date(Date.now() - 3600_000).toISOString();
+    store.remember('episodic', '上次看到那个独立游戏小蓝鲸的新关卡，记得继续体验一下', 0.8, 0.9, 'feed');
+    store.db.prepare('UPDATE memories SET createdAt=?, updatedAt=?').run(oldIso, oldIso);
+
+    const config = {
+      ...structuredClone(defaultConfig),
+      serial: 'FIXTURE',
+      freeRoam: true,
+      dataConsent: true,
+      dedicatedDeviceConfirmed: true,
+      cognition: { ...defaultConfig.cognition, enabled: true, memoryAgentEnabled: true },
+      models: {
+        planning: { provider: 'fixture', model: 'brain' },
+        vision: null,
+        summary: { provider: 'fixture', model: 'sum' },
+      },
+    };
+    store.saveConfig(config);
+
+    const feedObs: Observation = {
+      serial: 'FIXTURE',
+      connected: true,
+      package: 'com.ss.android.ugc.aweme',
+      battery: 85,
+      temperature: 28,
+      width: 1080,
+      height: 1920,
+      screenshot: 'ZmFrZQ==',
+      ui: [
+        {
+          id: 'ui-1',
+          text: '上次看到那个小蓝鲸新关卡继续聊聊',
+          description: '',
+          resourceId: 'tv_feed',
+          className: 'android.widget.TextView',
+          package: 'com.ss.android.ugc.aweme',
+          bounds: [40, 200, 900, 320],
+          clickable: false,
+          editable: false,
+          password: false,
+        },
+      ],
+      observedAt: new Date().toISOString(),
+      fingerprint: 'feed-strong-cue',
+    };
+
+    let summaryCalls = 0;
+    const baseDeps = {
+      store,
+      continuity: new Continuity(store),
+      attention: new AttentionInbox(store),
+      attentionDynamics: new AttentionDynamics(store),
+      experience: new ExperienceMemory(store),
+      executionProgress: new ExecutionProgress(store),
+      livedMemory: new LivedMemory(store),
+      cognition,
+      memoryAgent,
+      askSummary: async () => {
+        summaryCalls++;
+        return JSON.stringify({ selected: [] });
+      },
+    };
+
+    // Casual autonomous feed browse: does not invoke background MemoryAgent even with cue words
+    await perceiveTick(baseDeps, {
+      config,
+      observation: feedObs,
+      goal: undefined,
+      canUseImage: true,
+      pendingTextTargets: null,
+      signal: new AbortController().signal,
+    });
+    await memoryAgent.settle();
+    assert.equal(summaryCalls, 0);
+
+    // Human-directed goal: triggers MemoryAgent strong-cue lookup
+    await perceiveTick(baseDeps, {
+      config,
+      observation: feedObs,
+      goal: {
+        id: 'goal-human-1',
+        source: 'human',
+        title: '看看小蓝鲸新关卡',
+        reason: '主人提到过',
+        status: 'active',
+        actions: 0,
+        budget: 10,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      canUseImage: true,
+      pendingTextTargets: null,
+      signal: new AbortController().signal,
+    });
+    await memoryAgent.settle();
+    assert.equal(summaryCalls, 1);
+  } finally {
+    cognition.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

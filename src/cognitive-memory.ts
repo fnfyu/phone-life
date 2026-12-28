@@ -126,6 +126,7 @@ export class CognitiveMemory {
     { sig: string; content: string; evidence: string; digest: string }
   >();
   private linkedSummaryRevs = new Set<string>();
+  private pendingSummaryMissing = new Map<string, Set<string>>();
   private cachedNodesVer = '';
   private cachedNodesAll: Array<{ node: CognitiveNode; lowerText: string; rawMeta: string }> = [];
   private cachedNodesActive: Array<{ node: CognitiveNode; lowerText: string; rawMeta: string }> =
@@ -160,7 +161,9 @@ export class CognitiveMemory {
       .exec(`CREATE TABLE IF NOT EXISTS cognitive_nodes(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,kind TEXT NOT NULL,sourceType TEXT NOT NULL,sourceId TEXT NOT NULL,text TEXT NOT NULL,sourceKind TEXT NOT NULL,grounding TEXT NOT NULL,confidence REAL NOT NULL,importance REAL NOT NULL,status TEXT NOT NULL,revision INTEGER NOT NULL,at TEXT NOT NULL,updatedAt TEXT NOT NULL,hash TEXT NOT NULL,meta TEXT NOT NULL,protected INTEGER NOT NULL);
    CREATE INDEX IF NOT EXISTS cognitive_nodes_kind ON cognitive_nodes(status,kind,updatedAt);
    CREATE TABLE IF NOT EXISTS cognitive_sources(nodeId TEXT NOT NULL REFERENCES cognitive_nodes(id) ON DELETE CASCADE,revision INTEGER NOT NULL,sourceId TEXT NOT NULL REFERENCES cognitive_nodes(id) ON DELETE CASCADE,sourceHash TEXT NOT NULL DEFAULT '',sourceRevision INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(nodeId,revision,sourceId));
+   CREATE INDEX IF NOT EXISTS cognitive_sources_by_source ON cognitive_sources(sourceId,nodeId);
    CREATE TABLE IF NOT EXISTS cognitive_links(a TEXT NOT NULL REFERENCES cognitive_nodes(id) ON DELETE CASCADE,b TEXT NOT NULL REFERENCES cognitive_nodes(id) ON DELETE CASCADE,kind TEXT NOT NULL,weight REAL NOT NULL,reason TEXT NOT NULL,sources TEXT NOT NULL,PRIMARY KEY(a,b,kind));
+   CREATE INDEX IF NOT EXISTS cognitive_links_by_b ON cognitive_links(b,weight);
    CREATE TABLE IF NOT EXISTS cognitive_vectors(nodeId TEXT NOT NULL REFERENCES cognitive_nodes(id) ON DELETE CASCADE,modelKey TEXT NOT NULL,hash TEXT NOT NULL,dimensions INTEGER NOT NULL,vector BLOB NOT NULL,PRIMARY KEY(nodeId,modelKey));
    CREATE TABLE IF NOT EXISTS cognitive_versions(nodeId TEXT NOT NULL REFERENCES cognitive_nodes(id) ON DELETE CASCADE,revision INTEGER NOT NULL,text TEXT NOT NULL,at TEXT NOT NULL,actor TEXT NOT NULL,reason TEXT NOT NULL,sources TEXT NOT NULL,snapshot TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(nodeId,revision));
    CREATE TABLE IF NOT EXISTS cognitive_access(nodeId TEXT PRIMARY KEY REFERENCES cognitive_nodes(id) ON DELETE CASCADE,at TEXT NOT NULL,count INTEGER NOT NULL);
@@ -582,9 +585,11 @@ export class CognitiveMemory {
       this.lastSync = this.now();
       return;
     }
-    const existingRows = this.store.db
-      .prepare('SELECT id,hash,status,revision,sourceType FROM cognitive_nodes')
-      .all() as Array<{
+    this.store.db.exec('SAVEPOINT cog_sync');
+    try {
+      const existingRows = this.store.db
+        .prepare('SELECT id,hash,status,revision,sourceType FROM cognitive_nodes')
+        .all() as Array<{
       id: string;
       hash: string;
       status: string;
@@ -969,6 +974,17 @@ export class CognitiveMemory {
       .all() as { id: string; revision: number }[]) {
       const linkKey = `${row.id}:${row.revision}`;
       if (this.linkedSummaryRevs.has(linkKey)) continue;
+      const prevMissing = this.pendingSummaryMissing.get(linkKey);
+      if (prevMissing) {
+        let hasNew = false;
+        for (const mid of prevMissing) {
+          if (existing.has(mid)) {
+            hasNew = true;
+            break;
+          }
+        }
+        if (!hasNew) continue;
+      }
       const n = this.get(row.id)!;
       const evidence = String(n.meta.originalEvidence ?? '');
       const refs = evidence.startsWith('lived-day:')
@@ -979,20 +995,36 @@ export class CognitiveMemory {
               .split(',')
               .map((id) => 'memory:' + id.trim())
           : [];
-      let allPresent = true;
-      for (const sourceId of refs) {
-        if (sourceId === n.id) continue;
-        if (existing.has(sourceId)) {
+      const alreadyLinked = new Set(
+        (
           this.store.db
-            .prepare(
-              'INSERT OR IGNORE INTO cognitive_sources(nodeId,revision,sourceId,sourceHash,sourceRevision) VALUES(?,?,?,?,?)',
-            )
-            .run(n.id, n.revision, sourceId, '', 0);
+            .prepare('SELECT sourceId FROM cognitive_sources WHERE nodeId=? AND revision=?')
+            .all(row.id, row.revision) as Array<{ sourceId: string }>
+        ).map((x) => x.sourceId),
+      );
+      const missing = new Set<string>();
+      for (const sourceId of refs) {
+        if (!sourceId || sourceId === 'moment:' || sourceId === 'memory:' || sourceId === n.id)
+          continue;
+        if (existing.has(sourceId)) {
+          if (!alreadyLinked.has(sourceId)) {
+            this.store.db
+              .prepare(
+                'INSERT OR IGNORE INTO cognitive_sources(nodeId,revision,sourceId,sourceHash,sourceRevision) VALUES(?,?,?,?,?)',
+              )
+              .run(n.id, n.revision, sourceId, '', 0);
+            alreadyLinked.add(sourceId);
+          }
         } else {
-          allPresent = false;
+          missing.add(sourceId);
         }
       }
-      if (allPresent) this.linkedSummaryRevs.add(linkKey);
+      if (missing.size === 0) {
+        this.linkedSummaryRevs.add(linkKey);
+        this.pendingSummaryMissing.delete(linkKey);
+      } else {
+        this.pendingSummaryMissing.set(linkKey, missing);
+      }
     }
     for (const [sourceType, ids] of seen) {
       for (const id of existingByType.get(sourceType) ?? [])
@@ -1027,6 +1059,13 @@ export class CognitiveMemory {
     this.lastSyncForce = this.lastSyncForce || force;
     this.lastSyncSourceSig = this.syncSourceSig();
     this.lastSync = this.now();
+    this.store.db.exec('RELEASE cog_sync');
+    } catch (error) {
+      this.linkedSummaryRevs.clear();
+      this.pendingSummaryMissing.clear();
+      this.store.db.exec('ROLLBACK TO cog_sync; RELEASE cog_sync');
+      throw error;
+    }
   }
   private metaView(meta: Record<string, any>) {
     const out: Record<string, any> = {};
@@ -1292,7 +1331,7 @@ export class CognitiveMemory {
         }
         const edges = this.store.db
           .prepare(
-            "SELECT a,b,weight FROM cognitive_links WHERE (a=? OR b=?) AND weight>0 AND kind IN ('related','causal','about-person','about-topic','supersedes') ORDER BY weight DESC LIMIT 8",
+            "SELECT a,b,weight FROM (SELECT a,b,weight FROM cognitive_links WHERE a=? AND weight>0 AND kind IN ('related','causal','about-person','about-topic','supersedes') UNION ALL SELECT a,b,weight FROM cognitive_links WHERE b=? AND weight>0 AND kind IN ('related','causal','about-person','about-topic','supersedes')) ORDER BY weight DESC LIMIT 8",
           )
           .all(f.id, f.id) as any[];
         for (const e of edges) {
@@ -1706,11 +1745,25 @@ export class CognitiveMemory {
     if (!inline) {
       const pending = this.store.db
         .prepare(
-          "SELECT id,payload FROM cognitive_reflections WHERE kind='cognition' AND status='deferred' AND payload IS NOT NULL AND result IS NULL ORDER BY at LIMIT 8",
+          "SELECT id,payload,attempts FROM cognitive_reflections WHERE kind='cognition' AND status='deferred' AND payload IS NOT NULL AND result IS NULL ORDER BY at LIMIT 8",
         )
-        .all() as { id: string; payload: string }[];
+        .all() as { id: string; payload: string; attempts: number }[];
       for (const job of pending) {
         const batch = JSON.parse(job.payload) as ReflectionBatch;
+        if ((job.attempts ?? 0) >= 4) {
+          this.store.db
+            .prepare(
+              "UPDATE cognitive_reflections SET status='abandoned',checkpoint='max-attempts' WHERE id=?",
+            )
+            .run(job.id);
+          const demote = this.store.db.prepare(
+            'UPDATE cognitive_queue SET salience=MAX(0.05, salience*0.5) WHERE nodeId=?',
+          );
+          for (const src of batch.sources ?? []) {
+            demote.run(src.id);
+          }
+          continue;
+        }
         if (
           batch.sources.every((source) => this.get(source.id)?.hash === batch.hashes[source.id])
         ) {
@@ -1730,7 +1783,7 @@ export class CognitiveMemory {
       )
       .all() as { id: string }[];
     if (!rows.length || (!manual && rows.length < 6)) return null;
-    let budget = 14000;
+    let budget = inline ? 14000 : 10000;
     const sources: ReflectionBatch['sources'] = [],
       hashes: Record<string, string> = {};
     const planned = [...this.recalledIds.slice(0, 6).map((id) => ({ id })), ...rows].flatMap(
@@ -1767,15 +1820,21 @@ export class CognitiveMemory {
       sources.push(s);
       hashes[n.id] = n.hash;
     }
-    return sources.length
-      ? {
-          id:
-            'reflection:' +
-            hash(json([inline, sources.map((source) => [source.id, hashes[source.id]])])),
-          sources,
-          hashes,
-        }
-      : null;
+    if (!sources.length) return null;
+    const candidateId =
+      'reflection:' +
+      hash(json([inline, sources.map((source) => [source.id, hashes[source.id]])]));
+    if (!inline) {
+      const prior = this.store.db
+        .prepare('SELECT status FROM cognitive_reflections WHERE id=?')
+        .get(candidateId) as { status: string } | undefined;
+      if (prior?.status === 'abandoned') return null;
+    }
+    return {
+      id: candidateId,
+      sources,
+      hashes,
+    };
   }
   reserveReflection(batch: ReflectionBatch, charge = true) {
     const existing = this.store.db
@@ -2735,6 +2794,7 @@ export class CognitiveMemory {
   }
   close() {
     this.queryCache.clear();
+    this.pendingSummaryMissing.clear();
     this.recalledIds = [];
     this.embeddingInstance?.close();
     if (this.embeddingFactory) this.embeddingInstance = undefined;

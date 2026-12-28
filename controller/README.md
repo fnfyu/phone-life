@@ -40,7 +40,7 @@ Requests `{id, method, params}`; replies `{id, ok:true, result}` or `{id, ok:fal
 - **Audio, speech & hearing**: `capture-audio`, `capture-control`, `tts-export`, `tts-read`, `voice-message`, `play-audio`, `hearing-start`, `hearing-renew`, `hearing-poll`, `hearing-stop`.
 - **Phone assets**: `asset-list-phone`, `asset-read-phone`, `asset-share`.
 
-`execute` action kinds: `launch`, `relaunch`, `open_url`, `tap`, `double_tap`, `multi_tap`, `long_press`, `swipe`, `fling`, `edge_swipe`, `gesture`, `pinch_zoom`, `drag_slider`, `multi_gesture`, `two_finger_swipe`, `rotate_gesture`, `text`, `clear_text`, `text_select`, `clipboard_set`, `clipboard_get`, `hide_keyboard`, `key`, `system_action`, `set_orientation`, `speak`, `listen`, `inspect`.
+`execute` action kinds: `launch` (supports optional `closePackage` force-stop when switching away, protected by `_is_forbidden_force_stop`), `relaunch`, `close_app` (force-stop with system/launcher/bridge/Portal blocklist), `open_url`, `tap`, `double_tap`, `multi_tap`, `long_press`, `swipe`, `fling`, `edge_swipe`, `gesture`, `pinch_zoom`, `drag_slider`, `multi_gesture`, `two_finger_swipe`, `rotate_gesture`, `text`, `clear_text`, `text_select`, `clipboard_set`, `clipboard_get`, `hide_keyboard`, `key`, `system_action`, `set_orientation`, `speak`, `listen`, `inspect`.
 
 Continuous gestures, node inspection/clicks, and focused Accessibility text input run through the bundled **Phone Life Gestures and Focused Input** AccessibilityService (`com.dsh.phonelife.voice`), which declares `canRetrieveWindowContent="true"`, `canTakeScreenshot="true"`, and `flagRetrieveInteractiveWindows`, gated on `INJECT_EVENTS` and `Process.SHELL_UID`.
 

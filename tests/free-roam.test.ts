@@ -94,9 +94,52 @@ test('freeRoam keeps credential screens visible and does not stop for budget, lo
   assert.equal(rt.lastObservation?.sensitive,undefined);
   assert.equal(rt.lastObservation?.screenshot,'ZmFrZS1wbmc=');
   assert.equal(s.usage().requests,1,'usage is still recorded honestly');
-  assert.equal(seenPrompt.includes('"freshApps"'),false,'freeRoam omits app-switching freshApps nudges');
-  assert.equal(seenPrompt.includes('"monotonyScore"'),false,'freeRoam omits monotonyScore nudges');
-  assert.equal(seenPrompt.includes('"focusDrift"'),false,'freeRoam omits focusDrift nudges');
+  assert.equal(seenPrompt.includes('"monotonyScore"'),true,'freeRoam preserves monotonyScore as a non-binding cue');
+  assert.equal(seenPrompt.includes('"curiosityDrive"'),true,'freeRoam preserves curiosityDrive in lifeRhythm');
+ }finally{
+  await rt?.dispose();s.close();rmSync(d,{recursive:true,force:true});
+ }
+});
+
+test('freeRoam surfaces freshApps and focusDrift when monotonous browsing occurs',async()=>{
+ const d=mkdtempSync(join(tmpdir(),'phone-free-roam-explore-'));
+ const s=new Store(d);
+ const cfg:Config={...base,freeRoam:true,models:{planning:{provider:'fixture',model:'text'},vision:null,summary:null}};
+ s.saveConfig(cfg);
+ s.set('installedApps',[
+  {package:'com.max.xiaoheihe',label:'小黑盒'},
+  {package:'cn.toside.music.mobile',label:'LX Music'},
+ ]);
+ const obs=screen({package:'com.max.xiaoheihe',fingerprint:'mono-1',ui:[{id:'u1',text:'推荐帖子',description:'',resourceId:'t',className:'TextView',package:'com.max.xiaoheihe',bounds:[0,0,500,100],clickable:false,editable:false,password:false,focused:false}]});
+ let seenPrompt='';
+ let seenTemp:number|undefined;
+ let rt:Runtime|undefined;
+ try{
+  rt=new Runtime(s,{
+   async status(){return {...structuredClone(obs),observedAt:new Date().toISOString()};},
+   async observe(){return {...structuredClone(obs),observedAt:new Date().toISOString()};},
+   async execute(){return {acknowledged:true};},
+   abort(){},
+  },{
+   catalog(){return [];},
+   resolve(){return {};},
+   visionReady(){return false;},
+   async generate(input){
+    seenPrompt=input.prompt;
+    seenTemp=input.temperature;
+    return {text:JSON.stringify({reason:'去逛逛没打开过的应用',outcome:'continue',action:{kind:'launch',package:'cn.toside.music.mobile'}}),inputTokens:80,outputTokens:20,usageKnown:true};
+   },
+  });
+  for(let i=0;i<8;i++){
+   const stepObs={...obs,fingerprint:'mono-'+i};
+   rt.attentionDynamics.recordObservation(stepObs,undefined);
+   rt.attentionDynamics.recordAction({kind:'scroll',direction:'down',distance:'medium',area:'full'},stepObs);
+  }
+  rt.control('running');
+  await rt.tick();
+  assert.ok(seenPrompt.includes('"freshApps"'),'freeRoam surfaces freshApps for exploration');
+  assert.ok(seenPrompt.includes('"focusDrift"'),'freeRoam surfaces focusDrift when scroll streak builds');
+  assert.equal(seenTemp,0.95,'monotonous freeRoam turn uses elevated exploration temperature');
  }finally{
   await rt?.dispose();s.close();rmSync(d,{recursive:true,force:true});
  }

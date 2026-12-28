@@ -248,19 +248,54 @@ async function runShortcutScript(options = {}) {
   });
 }
 
+function extractFatalStderr(raw) {
+  return String(raw ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        line.length > 0 &&
+        !/ExperimentalWarning:/i.test(line) &&
+        !/^\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)$/i.test(
+          line,
+        ),
+    )
+    .join('\n')
+    .trim();
+}
+
 async function probeServer(url) {
   try {
     const response = await fetch(url + '/api/state', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Phone-Life': '1' },
       body: '{}',
-      signal: AbortSignal.timeout(1500),
+      signal: AbortSignal.timeout(4000),
     });
     if (!response.ok) return null;
     const body = await response.json();
     return body?.ok === true ? body.value : null;
   } catch {
     return null;
+  }
+}
+
+async function probeHealth(url, timeoutMs = 4000) {
+  try {
+    const response = await fetch(url + '/health', {
+      method: 'GET',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (response.ok) {
+      const body = await response.json();
+      return body?.ok === true && body?.ready === true;
+    }
+    if (response.status === 404) {
+      return Boolean(await probeServer(url));
+    }
+    return false;
+  } catch {
+    return false;
   }
 }
 
@@ -314,6 +349,7 @@ async function ensureBackend() {
   if (data) cliArgs.push('--data', data);
 
   let earlyExitError = null;
+  let ipcReady = false;
   const child = spawn(nodeBin, cliArgs, {
     cwd: projectRoot,
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
@@ -322,6 +358,12 @@ async function ensureBackend() {
   });
   backendChild = child;
   writeLog('INFO', `Spawned managed backend (PID ${child.pid}) on port ${port}`);
+
+  child.on('message', (msg) => {
+    if (msg && typeof msg === 'object' && msg.type === 'ready') {
+      ipcReady = true;
+    }
+  });
 
   let stderrBuf = '';
   child.stdout?.on('data', (chunk) => {
@@ -342,20 +384,29 @@ async function ensureBackend() {
     writeLog('INFO', `Backend process exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`);
     if (backendChild === child) backendChild = null;
     if (code !== 0 && !isQuitting) {
+      const fatal = extractFatalStderr(stderrBuf);
       earlyExitError = new Error(
-        stderrBuf.trim() || `Phone Life 后端服务意外退出（退出码 ${code ?? 'unknown'}）`,
+        fatal || `Phone Life 后端服务意外退出（退出码 ${code ?? 'unknown'}）`,
       );
     }
   });
 
-  const deadline = Date.now() + 20000;
+  const deadline = Date.now() + 60000;
   while (Date.now() < deadline) {
     if (earlyExitError) throw earlyExitError;
-    const ready = await probeServer(url);
-    if (ready) return url;
+    if (ipcReady) {
+      await probeHealth(url, 4000);
+      return url;
+    }
+    if (await probeHealth(url)) return url;
     await new Promise((done) => setTimeout(done, 250));
   }
-  throw new Error(stderrBuf.trim() || `等待 Phone Life 后端服务启动超时（${url}）。`);
+  const fatal = extractFatalStderr(stderrBuf);
+  throw new Error(
+    fatal
+      ? `等待 Phone Life 后端服务启动超时（60秒，${url}）：${fatal}`
+      : `等待 Phone Life 后端服务启动超时（60秒，${url}）。`,
+  );
 }
 
 async function stopBackendGracefully(timeoutMs = 8000) {

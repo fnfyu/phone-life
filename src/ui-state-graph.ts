@@ -77,6 +77,24 @@ function cleanText(value: unknown, max = 36): string {
     .slice(0, max);
 }
 
+const VOLATILE_LANDMARK_RE =
+  /^(?:\d+(?:[:.]\d+)?%?|\d+(?:\.\d+)?[万千亿kKmM+＋]?|\d+(?:\.\d+)?%[,，\s]*(?:进度条|progress)|(?:进度条|progress)[,，\s]*\d+(?:\.\d+)?%|BV[0-9A-Za-z]{8,}|av\d+)$/i;
+const DYNAMIC_MEDIA_STATS_RE =
+  /^(?:播放(?:量|数)?[\s:：]*\d|\d[\d.,]*(?:\s*[万千亿kKmM])?\s*(?:次)?播放|认证(?:个人|机构)\s)|position:\s*\d+:\d+|\b20\d{2}-\d{2}-\d{2}\b|\d+(?:\.\d+)?\s*[万千亿kKmM]?\s*(?:粉丝|获赞|次播放|次观看|弹幕)/i;
+
+function normalizeLandmarkText(text: string): string {
+  if (!text || text.length < 2) return '';
+  if (VOLATILE_LANDMARK_RE.test(text) || DYNAMIC_MEDIA_STATS_RE.test(text)) return '';
+  return text
+    .replace(
+      /(评论|回复|综合|动态|消息|通知|点赞|点踩|投币|收藏|分享|转发|在看|合集|选集)\s*\d+(?:\.\d+)?[万千亿kKmM+＋]*/g,
+      '$1',
+    )
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 28);
+}
+
 /**
  * Derive a stable, noise-tolerant screen state identity from an Observation.
  * Ignores volatile timestamps, playback progress numbers, and ephemeral view counts so
@@ -92,28 +110,23 @@ export function deriveUiStateSignature(o: Observation): {
   const visible = (o.ui ?? [])
     .filter((n) => n.visible !== false && !n.password)
     .map((n) => ({
-      text: cleanText(n.text || n.description, 28),
+      text: cleanText(n.text || n.description, 120),
       clickable: Boolean(n.clickable),
       editable: Boolean(n.editable),
       res: cleanText((n.resourceId || '').split('/').pop() ?? '', 28),
     }))
     .filter((n) => n.text || n.res);
 
-  // Exclude volatile numeric strings (0%, 12:34, 999万, etc.) from structural landmarks
+  // Exclude volatile numeric/progress/stats strings and strip dynamic counters from tab labels
   const landmarks = visible
-    .filter(
-      (n) =>
-        n.text &&
-        n.text.length >= 2 &&
-        !/^\d+(?:[:.]\d+)?%?$/.test(n.text) &&
-        !/^\d+(?:\.\d+)?[万千亿kKmM]?$/.test(n.text),
-    )
+    .map((n) => ({ ...n, text: normalizeLandmarkText(n.text) }))
+    .filter((n) => n.text.length >= 2)
     .slice(0, 8);
 
-  const tabsOrButtons = landmarks
-    .filter((n) => n.clickable)
-    .map((n) => n.text)
-    .slice(0, 5);
+  const tabsOrButtons = [...new Set(landmarks.filter((n) => n.clickable).map((n) => n.text))].slice(
+    0,
+    5,
+  );
   const topRes = [...new Set(visible.map((n) => n.res).filter(Boolean))].sort().slice(0, 6);
   const hasInput = visible.some((n) => n.editable);
 
@@ -187,6 +200,8 @@ export function summarizeActionForGraph(action: Action): string {
       return '收起软键盘';
     case 'relaunch':
       return `冷重启 ${cleanText(action.package || '当前应用', 36)}`;
+    case 'close_app':
+      return `关闭 ${cleanText(action.package || '当前应用', 36)}`;
     case 'multi_gesture':
       return `${action.strokes.length}指并发手势`;
     case 'two_finger_swipe': {
@@ -230,6 +245,8 @@ export function summarizeActionForGraph(action: Action): string {
       return `切换方向(${action.orientation})`;
     case 'action_sequence':
       return `连招(${action.steps.length}步)`;
+    case 'run_skill':
+      return `技能(${cleanText(action.id, 18)})`;
     default:
       return cleanText(action.kind, 24);
   }

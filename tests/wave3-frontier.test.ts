@@ -7,7 +7,7 @@ import { AgiCognitionEngine } from '../src/agi-cognition.js';
 import { Runtime, type DevicePort, type ModelPort } from '../src/runtime.js';
 import { screenContext } from '../src/screen-perception.js';
 import { Store } from '../src/store.js';
-import { AppUiStateGraph } from '../src/ui-state-graph.js';
+import { AppUiStateGraph, deriveUiStateSignature } from '../src/ui-state-graph.js';
 import { VisualMemoryVault } from '../src/visual-memory.js';
 
 function makeStore(prefix = 'phone-life-w3-') {
@@ -73,6 +73,121 @@ test('screenContext annotates unreliable 0% SeekBar nodes in video players', () 
   const title = ctx.ui.find((n: any) => n.id === 'ui-2') as any;
   assert.ok(seekbar?.hint && seekbar.hint.includes('0%'));
   assert.equal(title?.hint, undefined);
+});
+
+test('screenContext flags Flutter 0% seekbar and playback stats rows without mislabeling real play buttons or feed cards', () => {
+  const obs: any = {
+    serial: 'dev-1',
+    connected: true,
+    package: 'com.example.piliplus',
+    width: 1080,
+    height: 2408,
+    ui: [
+      {
+        id: 'ui-seek',
+        text: '',
+        description: '0%, 进度条',
+        resourceId: '',
+        className: 'android.view.View',
+        package: 'com.example.piliplus',
+        bounds: [0, 880, 1080, 920],
+        clickable: false,
+        editable: false,
+        password: false,
+        visible: true,
+        enabled: true,
+      },
+      {
+        id: 'ui-stats',
+        text: '',
+        description: '播放\n570.7万\n弹幕\n2.4万\n2026-12-06 16:00',
+        resourceId: '',
+        className: 'android.view.View',
+        package: 'com.example.piliplus',
+        bounds: [0, 2060, 1080, 2180],
+        clickable: true,
+        editable: false,
+        password: false,
+        visible: true,
+        enabled: true,
+      },
+      {
+        id: 'ui-real-play',
+        text: '',
+        description: '播放',
+        resourceId: '',
+        className: 'android.widget.Button',
+        package: 'com.example.piliplus',
+        bounds: [890, 1490, 1018, 1618],
+        clickable: true,
+        editable: false,
+        password: false,
+        visible: true,
+        enabled: true,
+      },
+      {
+        id: 'ui-card',
+        text: '',
+        description: '07:02 内蒙古野生卤虫，真红啊！ 09-30 无穷小亮的科普日常 播放 275万',
+        resourceId: '',
+        className: 'android.view.View',
+        package: 'com.example.piliplus',
+        bounds: [0, 1700, 1080, 1980],
+        clickable: true,
+        editable: false,
+        password: false,
+        visible: true,
+        enabled: true,
+      },
+    ],
+  };
+  const ctx = screenContext(obs, true);
+  const seek = ctx.ui.find((n: any) => n.id === 'ui-seek') as any;
+  const stats = ctx.ui.find((n: any) => n.id === 'ui-stats') as any;
+  const realPlay = ctx.ui.find((n: any) => n.id === 'ui-real-play') as any;
+  const card = ctx.ui.find((n: any) => n.id === 'ui-card') as any;
+  assert.match(seek?.hint ?? '', /0%.*假读数.*没有参考意义/);
+  assert.match(stats?.hint ?? '', /播放量\/简介统计栏.*不是播放器播放\/暂停键/);
+  assert.equal(realPlay?.hint, undefined);
+  assert.equal(card?.hint, undefined);
+});
+
+test('deriveUiStateSignature collapses different videos on the same player screen into one state node', () => {
+  const makeVideoObs = (commentCount: string, stats: string, author: string, likes: string): any => ({
+    serial: 'dev-1',
+    connected: true,
+    package: 'com.example.piliplus',
+    screen: { activity: '.MainActivity' },
+    ui: [
+      { id: 'u0', text: '', description: '0%, 进度条', clickable: false, visible: true },
+      { id: 'u1', text: '', description: '简介\n第 1 个标签，共 2 个', clickable: true, visible: true },
+      { id: 'u2', text: '', description: `评论 ${commentCount}\n第 2 个标签，共 2 个`, clickable: true, visible: true },
+      { id: 'u3', text: '', description: '发弹幕', clickable: true, visible: true },
+      { id: 'u4', text: '', description: stats, clickable: true, visible: true },
+      { id: 'u5', text: '', description: author, clickable: true, visible: true },
+      { id: 'u6', text: '', description: '关注', clickable: true, visible: true },
+      { id: 'u7', text: '', description: `点赞\n${likes}`, clickable: true, visible: true },
+    ],
+  });
+  const sigA = deriveUiStateSignature(
+    makeVideoObs(
+      '2.7万',
+      '播放\n570.7万\n弹幕\n2.4万\n2026-12-06 16:00',
+      '认证个人\n无穷小亮的科普日常\n1083万粉丝 471视频',
+      '46.3万',
+    ),
+  );
+  const sigB = deriveUiStateSignature(
+    makeVideoObs(
+      '88',
+      '播放\n2.2万\n弹幕\n33\n2020-11-14 18:00',
+      '认证机构\n央视频超长名字测试频道账号\n480.7万粉丝 1.8万视频',
+      '1204',
+    ),
+  );
+  assert.equal(sigA.stateId, sigB.stateId);
+  assert.equal(sigA.signature, sigB.signature);
+  assert.equal(sigA.label, '简介 第 1 个标签，共 2 个');
 });
 
 test('AppUiStateGraph learns transitions, flags stuck loops, skips sensitive screens, and feeds Dream Cycle', async () => {

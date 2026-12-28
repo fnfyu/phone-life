@@ -83,6 +83,13 @@ test('standalone GUI and persistent RPCs work without a harness, device or model
     assert.equal(r.status,200);return r.json();
   };
   try{
+    const healthRes = await fetch(service.url + '/health');
+    assert.equal(healthRes.status, 200);
+    assert.deepEqual(await healthRes.json(), { ok: true, ready: true });
+    assert.equal(
+      (await fetch(service.url + '/health', { headers: { origin: 'https://example.com' } })).status,
+      403,
+    );
     assert.match(await (await fetch(service.url)).text(),/Phone Life/);
     const bundle=await (await fetch(service.url+'/app.js')).text();
     assert.ok(bundle.length>10000);assert.doesNotMatch(bundle,/__ModuleLoader__|@deepseek-ai/);

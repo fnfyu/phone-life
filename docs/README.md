@@ -8,6 +8,7 @@
 | --- | --- |
 | [README.md](../README.md) | 项目总入口：启动与停止（Electron / 浏览器）、模型接入、权限边界、可选能力与脚本 |
 | [CHANGELOG.md](../CHANGELOG.md) | 版本演进历史（`0.8.0` 独立应用及此前各版本记录） |
+| [AGENTS.md](../AGENTS.md) | 项目开发与运行准则（`freeRoam` 原则、极简体验与去模板化、`living_skills` 分层、应用生命周期、零 Token 痛点反馈与工程规范） |
 
 ## 二、现行架构、契约与运维文档（`docs/`）
 

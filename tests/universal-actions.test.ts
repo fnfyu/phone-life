@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performRuntimeAction, type PerformActionDeps } from '../src/runtime-perform.js';
 import { parseAction, Safety } from '../src/safety.js';
+import { performSemanticAction } from '../src/semantic-actions.js';
 import { Store } from '../src/store.js';
 
 function makeStore() {
@@ -444,6 +445,218 @@ test('performRuntimeAction dispatches two_finger_swipe, fling, edge_swipe, redac
     assert.equal(seqRes.acknowledged, true);
     assert.equal(executed[4].kind, 'system_action');
     assert.equal(executed[5].kind, 'text_select');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('parseAction & Safety.check support run_skill and reject invalid ids or action_sequence nesting', () => {
+  const { dir, store } = makeStore();
+  try {
+    const safety = new Safety(store);
+    const freeCfg = store.config();
+    const normalCfg = {
+      ...freeCfg,
+      freeRoam: false,
+      allowApps: ['cn.toside.music.mobile'],
+    };
+    const obs: any = {
+      serial: 'dev-1',
+      connected: true,
+      package: 'cn.toside.music.mobile',
+      width: 1080,
+      height: 2400,
+      ui: [],
+    };
+    const parsedSkill = parseAction(
+      { kind: 'run_skill', id: 'skill:abc12345', params: { query: '小鲸鱼' } },
+      true,
+    );
+    assert.deepEqual(parsedSkill, {
+      kind: 'run_skill',
+      id: 'skill:abc12345',
+      params: { query: '小鲸鱼' },
+    });
+    assert.equal(safety.check(parsedSkill, obs, freeCfg, null).allowed, true);
+    assert.equal(safety.check(parsedSkill, obs, normalCfg, null).allowed, true);
+    assert.equal(
+      safety.check(parsedSkill, obs, { ...normalCfg, everydayActions: false }, null).allowed,
+      false,
+    );
+    assert.throws(() => parseAction({ kind: 'run_skill', id: 'bad-id' }, true));
+    assert.throws(() =>
+      parseAction(
+        {
+          kind: 'action_sequence',
+          steps: [
+            { kind: 'wait', duration: 200 },
+            { kind: 'run_skill', id: 'skill:abc12345' },
+          ],
+        },
+        true,
+      ),
+    );
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('parseAction & Safety.check support close_app and launch.closePrevious safely in both freeRoam and standard mode', () => {
+  const { dir, store } = makeStore();
+  try {
+    const safety = new Safety(store);
+    const freeCfg = store.config();
+    const normalCfg = {
+      ...freeCfg,
+      freeRoam: false,
+      allowApps: ['com.example.b', 'com.example.a'],
+    };
+    const appObs: any = {
+      serial: 'dev-1',
+      connected: true,
+      package: 'com.example.a',
+      width: 1080,
+      height: 2400,
+      ui: [],
+    };
+    const homeObs: any = {
+      ...appObs,
+      package: 'com.bbk.launcher2',
+    };
+
+    // 1. close_app defaults to foreground package or accepts explicit package
+    const closeDefault = parseAction({ kind: 'close_app' }, true);
+    const closeDefaultFree = safety.check(closeDefault, appObs, freeCfg, null);
+    assert.equal(closeDefaultFree.allowed, true);
+    assert.equal((closeDefaultFree.action as any).package, 'com.example.a');
+
+    const closeExplicit = parseAction({ kind: 'close_app', package: 'com.example.b' }, false);
+    const closeExplicitNormal = safety.check(closeExplicit, appObs, normalCfg, null);
+    assert.equal(closeExplicitNormal.allowed, true);
+    assert.equal((closeExplicitNormal.action as any).package, 'com.example.b');
+
+    assert.equal(
+      safety.check(closeDefault, appObs, { ...normalCfg, everydayActions: false }, null).allowed,
+      false,
+    );
+
+    // 2. Forbidden system, bridge, portal, and launcher packages are blocked for both close_app and relaunch
+    for (const forbidden of [
+      'com.android.systemui',
+      'com.dsh.phonelife.voice',
+      'com.mobilerun.portal',
+      'com.miui.home',
+      'com.bbk.launcher2',
+    ]) {
+      const badClose = parseAction({ kind: 'close_app', package: forbidden }, true);
+      assert.equal(safety.check(badClose, appObs, freeCfg, null).allowed, false);
+      assert.equal(safety.check(badClose, appObs, normalCfg, null).allowed, false);
+
+      const badRelaunch = parseAction({ kind: 'relaunch', package: forbidden }, true);
+      assert.equal(safety.check(badRelaunch, appObs, freeCfg, null).allowed, false);
+    }
+
+    // 3. launch with closePrevious:true resolves closePackage solely from observation.package
+    const rawSpoofedLaunch = parseAction(
+      {
+        kind: 'launch',
+        package: 'com.example.b',
+        closePrevious: true,
+        closePackage: 'com.mobilerun.portal',
+      },
+      true,
+    );
+    assert.equal((rawSpoofedLaunch as any).closePackage, undefined);
+    assert.equal((rawSpoofedLaunch as any).closePrevious, true);
+
+    const launchSwitchFree = safety.check(rawSpoofedLaunch, appObs, freeCfg, null);
+    assert.equal(launchSwitchFree.allowed, true);
+    assert.equal((launchSwitchFree.action as any).package, 'com.example.b');
+    assert.equal((launchSwitchFree.action as any).closePackage, 'com.example.a');
+
+    const launchSwitchNormal = safety.check(rawSpoofedLaunch, appObs, normalCfg, null);
+    assert.equal(launchSwitchNormal.allowed, true);
+    assert.equal((launchSwitchNormal.action as any).closePackage, 'com.example.a');
+
+    // Launching from home screen or launching the same app skips closePackage cleanly
+    const launchFromHome = safety.check(rawSpoofedLaunch, homeObs, freeCfg, null);
+    assert.equal(launchFromHome.allowed, true);
+    assert.equal((launchFromHome.action as any).closePackage, undefined);
+
+    const launchSame = safety.check(
+      parseAction({ kind: 'launch', package: 'com.example.a', closePrevious: true }, true),
+      appObs,
+      freeCfg,
+      null,
+    );
+    assert.equal(launchSame.allowed, true);
+    assert.equal((launchSame.action as any).closePackage, undefined);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('compose_text and send_chat keep nodeId and focus mutually exclusive in freeRoam and performSemanticAction', async () => {
+  const { dir, store } = makeStore();
+  try {
+    // 1. In freeRoam, parseAction prefers nodeId and drops focus instead of failing or passing both; standard mode still rejects.
+    const normalizedCompose = parseAction(
+      { kind: 'compose_text', text: '全海深', nodeId: 'ui-32', focus: { x: 489, y: 673 } },
+      true,
+    ) as any;
+    assert.equal(normalizedCompose.nodeId, 'ui-32');
+    assert.equal(normalizedCompose.focus, undefined);
+    assert.throws(() =>
+      parseAction({ kind: 'compose_text', text: '全海深', nodeId: 'ui-32', focus: { x: 489, y: 673 } }, false),
+    );
+
+    const normalizedSend = parseAction(
+      { kind: 'send_chat', nodeId: 'ui-9', focus: { x: 900, y: 1800 } },
+      true,
+    ) as any;
+    assert.equal(normalizedSend.nodeId, 'ui-9');
+    assert.equal(normalizedSend.focus, undefined);
+
+    // 2. performSemanticAction never forwards both nodeId and focus to device.semanticInput / semanticSend.
+    const semanticInputCalls: any[] = [];
+    const semanticSendCalls: any[] = [];
+    const obs: any = {
+      serial: 'dev-1',
+      connected: true,
+      package: 'com.vivo.browser',
+      fingerprint: 'fp-1',
+      width: 1080,
+      height: 2400,
+      ui: [],
+    };
+    const device: any = {
+      semanticInput: async (req: any) => {
+        semanticInputCalls.push(req);
+        return { status: 'text-visible', dispatched: true, acknowledged: true, verified: true };
+      },
+      semanticSend: async (req: any) => {
+        semanticSendCalls.push(req);
+        return { status: 'sent', dispatched: true, acknowledged: true, verified: true };
+      },
+    };
+    await performSemanticAction(
+      { store, device, observation: obs, onReason: () => {} },
+      { kind: 'compose_text', text: '全海深', nodeId: 'ui-32', focus: { x: 489, y: 673 } },
+      new AbortController().signal,
+    );
+    assert.equal(semanticInputCalls[0].nodeId, 'ui-32');
+    assert.equal('focus' in semanticInputCalls[0], false);
+
+    await performSemanticAction(
+      { store, device, observation: obs, onReason: () => {} },
+      { kind: 'send_chat', nodeId: 'ui-9', focus: { x: 900, y: 1800 } },
+      new AbortController().signal,
+    );
+    assert.equal(semanticSendCalls[0].nodeId, 'ui-9');
+    assert.equal('focus' in semanticSendCalls[0], false);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

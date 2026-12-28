@@ -111,8 +111,8 @@ export class VisualMemoryVault {
   }
 
   private get embedding(): MemoryEmbeddingPort | undefined {
-    if (!this.embeddingInstance && this.embeddingFactory) {
-      this.embeddingInstance = this.embeddingFactory();
+    if (this.embeddingFactory) {
+      return this.embeddingFactory();
     }
     return this.embeddingInstance;
   }
@@ -247,9 +247,15 @@ export class VisualMemoryVault {
     return Number(res.changes ?? 0) > 0;
   }
 
-  async backfillMissingVectors(batchLimit = 6, signal?: AbortSignal): Promise<number> {
+  async backfillMissingVectors(
+    batchLimit = 6,
+    signal?: AbortSignal,
+    allowWarm = false,
+  ): Promise<number> {
     const emb = this.embedding;
-    if (!emb || emb.status().state !== 'ready') return 0;
+    if (!emb) return 0;
+    const state = emb.status().state;
+    if (state === 'unavailable' || (!allowWarm && state !== 'ready')) return 0;
     const missing = this.store.db
       .prepare(
         'SELECT id, package, title, caption, tags FROM visual_memories WHERE vector IS NULL OR modelKey<>? ORDER BY at DESC LIMIT ?',
@@ -290,7 +296,7 @@ export class VisualMemoryVault {
     options: { package?: string; limit?: number; signal?: AbortSignal } = {},
   ): Promise<VisualMemoryHit[]> {
     // Lazily vectorize any visual memories saved before the local embedding worker became ready.
-    await this.backfillMissingVectors(8, options.signal).catch(() => {});
+    await this.backfillMissingVectors(8, options.signal, false).catch(() => {});
     const q = redact(String(query ?? '')).trim();
     const limit = Math.max(1, Math.min(12, options.limit ?? 4));
     const rows = this.store.db

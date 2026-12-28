@@ -454,7 +454,14 @@ export function estimateSurprise(input: {
   if (/失败|没反应|没变化|弹窗|验证|登录|异常|卡住|拒绝|未知/i.test(input.actualOutcome)) {
     score += 0.3;
   }
-  if (input.actionKind === 'swipe' && !input.actionErrored && !unchanged) {
+  const positiveDiscovery =
+    !input.actionErrored &&
+    !unchanged &&
+    /意外发现|居然|没想到|新玩法|藏着|有趣|新鲜|彩蛋|原来还能|惊喜/i.test(input.actualOutcome);
+  if (positiveDiscovery) {
+    score += 0.45;
+  }
+  if (input.actionKind === 'swipe' && !input.actionErrored && !unchanged && !positiveDiscovery) {
     score = Math.min(score, 0.25);
   }
   return Math.round(Math.max(0, Math.min(1, score)) * 100) / 100;

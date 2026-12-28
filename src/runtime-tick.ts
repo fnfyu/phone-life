@@ -7,6 +7,7 @@ import { observeChat, observeVisualChat } from './conversation.js';
 import type { ExperienceMemory } from './experience.js';
 import type { LivedMemory } from './lived-memory.js';
 import type { MediaJournal, TimedFrame } from './media.js';
+import { pickShareScreenTitle } from './proactive-share.js';
 import { ModelResponseFormatError } from './model-response.js';
 import type { PendingAttachmentState, PendingMediaState } from './runtime-prompt.js';
 import type { SelfEvolution } from './self-evolution.js';
@@ -143,13 +144,26 @@ export function applyTickDecisionUpdates(
   if (mediaFrames.length && sampled) {
     const to = mediaFrames.length;
     deps.media.presented(sampled.sessionId, to);
-    if (d.mediaReflection?.sessionId === sampled.sessionId)
+    const screenTitle = Array.isArray(o.ui) ? pickShareScreenTitle(o.ui, '') : '';
+    if (d.mediaReflection?.sessionId === sampled.sessionId) {
       deps.media.reflect(
         sampled.sessionId,
         d.mediaReflection.summary,
         d.mediaReflection.uncertainty,
         { from: 0, to },
+        { freeRoam: c.freeRoam, screenTitle },
       );
+    } else if (c.freeRoam) {
+      const reasonGist = typeof d.reason === 'string' ? d.reason.trim() : '';
+      const evalGist = typeof d.evaluation === 'string' ? d.evaluation.trim() : '';
+      const combinedGist =
+        evalGist && !reasonGist.includes(evalGist)
+          ? `${reasonGist}（${evalGist}）`
+          : reasonGist || evalGist;
+      if (combinedGist) {
+        deps.media.recordWatchedGist(sampled.sessionId, combinedGist, screenTitle);
+      }
+    }
     deps.clearPendingMedia();
   }
   if (input.feedbackFrame) deps.clearPendingFeedback();
@@ -359,7 +373,17 @@ export function applyTickDecisionUpdates(
     deps.selfEvolution.applySelfUpdate(d.selfUpdate, { freeRoam: c.freeRoam });
   }
   if (d.selfIterationRequest && deps.selfIteration) {
-    deps.selfIteration.queueRequest(d.selfIterationRequest);
+    if (c.freeRoam && c.cognition.autonomousSelfIteration) {
+      deps.selfIteration.queueRequest(d.selfIterationRequest);
+    } else {
+      deps.selfIteration.queueOwnerWish(d.selfIterationRequest);
+    }
+  }
+  if (Array.isArray(d.ownerFeedbackReported) && d.ownerFeedbackReported.length && deps.selfIteration) {
+    const ids = d.ownerFeedbackReported
+      .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      .slice(0, 10);
+    if (ids.length) deps.selfIteration.markOwnerFeedbackReported(ids);
   }
   if (Array.isArray(d.memoryUsed) && d.memoryUsed.length) {
     const rawUsed = d.memoryUsed.filter((id): id is string => typeof id === 'string').slice(0, 20);

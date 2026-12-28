@@ -1,15 +1,3 @@
-export const evidenceText = (value: unknown) =>
-  value === undefined ? '暂未获取到状态。' : JSON.stringify(value, null, 2);
-
-export const assetSize = (bytes: number) =>
-  Number.isFinite(bytes) && bytes >= 0
-    ? bytes < 1024
-      ? `${bytes} B`
-      : bytes < 1024 * 1024
-        ? `${(bytes / 1024).toFixed(1)} KB`
-        : `${(bytes / 1024 / 1024).toFixed(1)} MB`
-    : '大小未知';
-
 export const humanDateTime = (value: unknown, fallback = '未知时间'): string => {
   if (typeof value !== 'string' || !value.trim()) return fallback;
   const date = new Date(value);
@@ -25,7 +13,7 @@ export const humanDateTime = (value: unknown, fallback = '未知时间'): string
   });
 };
 
-export const humanMode = (mode: unknown): string => {
+const humanMode = (mode: unknown): string => {
   const map: Record<string, string> = {
     running: '自主生活中',
     paused: '已暂停',
@@ -35,73 +23,6 @@ export const humanMode = (mode: unknown): string => {
     unknown: '未知',
   };
   return typeof mode === 'string' && map[mode] ? map[mode] : typeof mode === 'string' && mode ? mode : '未知';
-};
-
-export const humanAssetKind = (kind: unknown, mime?: unknown): string => {
-  const m = typeof mime === 'string' ? mime.toLowerCase() : '';
-  if (m.startsWith('image/gif') || kind === 'sticker' || kind === 'emoji') return '表情 / 动图';
-  if (m.startsWith('image/') || kind === 'image') return '图片';
-  if (m.startsWith('audio/') || kind === 'audio') return '音频';
-  if (m.startsWith('video/') || kind === 'video') return '视频';
-  if (m === 'application/pdf') return 'PDF 文档';
-  if (m.startsWith('text/') || kind === 'text' || kind === 'note') return '文本手记';
-  if (kind === 'document') return '文档';
-  if (kind === 'file') return '文件';
-  return typeof kind === 'string' && kind ? kind : '素材';
-};
-
-const ORIGIN_LABELS: Record<string, string> = {
-  'companion-creation': '她自己创作',
-  'companion-saved': '从手机收藏',
-  'companion-collection': '从手机收藏',
-  'phone-import': '从手机导入',
-  'owner-upload': '由你上传',
-  'manual-upload': '由你上传',
-  'user-upload': '由你上传',
-  'voice-conversion': '音色转换生成',
-  'voice-convert': '音色转换生成',
-  'voice-tts': '语音合成',
-  tts: '语音合成',
-  'character-voice': '角色声音合成',
-  screenshot: '屏幕截图',
-};
-
-export const humanAssetOrigin = (origin: unknown): string => {
-  if (origin == null || origin === '') return '来源未知';
-  if (typeof origin === 'string') return ORIGIN_LABELS[origin] ?? origin;
-  if (typeof origin === 'object' && !Array.isArray(origin)) {
-    const rec = origin as Record<string, unknown>;
-    const raw = rec.source ?? rec.kind ?? rec.type;
-    const label = typeof raw === 'string' ? (ORIGIN_LABELS[raw] ?? raw) : '';
-    const extra = typeof rec.title === 'string' ? rec.title : typeof rec.app === 'string' ? rec.app : '';
-    if (label && extra) return `${label}（${extra}）`;
-    if (label) return label;
-    if (extra) return `来自 ${extra}`;
-  }
-  return '来自手机记录';
-};
-
-export const humanHearingState = (state: unknown): string => {
-  const map: Record<string, string> = {
-    listening: '聆听中',
-    idle: '空闲',
-    stopped: '已停止',
-    paused: '已暂停',
-    unavailable: '不可用',
-    error: '异常',
-  };
-  return typeof state === 'string' && map[state] ? map[state] : typeof state === 'string' && state ? state : '暂未获取';
-};
-
-export const humanHearingSource = (source: unknown): string => {
-  const map: Record<string, string> = {
-    'android-audio-playback-capture': '手机内部音轨',
-    'phone-bridge': '手机语音桥',
-    native: '系统原生',
-    local: '本地识别',
-    transport: '传输通道',
-  };
-  return typeof source === 'string' && map[source] ? map[source] : typeof source === 'string' && source ? source : '未知';
 };
 
 const APP_NAMES: Record<string, string> = {
@@ -167,7 +88,9 @@ export const humanActionText = (action: any): string => {
   if (!action || typeof action !== 'object') return '执行操作';
   switch (action.kind) {
     case 'launch':
-      return `打开「${humanAppName(action.package) || '应用'}」`;
+      return action.closePackage
+        ? `关闭「${humanAppName(action.closePackage)}」并打开「${humanAppName(action.package) || '应用'}」`
+        : `打开「${humanAppName(action.package) || '应用'}」`;
     case 'tap': {
       const label = clipText(action.target?.text || action.target?.description, 28);
       return label ? `点击「${label}」` : '点击屏幕';
@@ -209,6 +132,8 @@ export const humanActionText = (action: any): string => {
       return '收起软键盘';
     case 'relaunch':
       return `冷重启「${humanAppName(action.package) || '当前应用'}」`;
+    case 'close_app':
+      return `关闭「${humanAppName(action.package) || '当前应用'}」`;
     case 'scroll_until_text': {
       const q = clipText(action.query, 28);
       return q ? `翻找「${q}」` : '滚动查找文字';
@@ -292,6 +217,8 @@ export const humanActionText = (action: any): string => {
     }
     case 'action_sequence':
       return `连续动作序列（${Array.isArray(action.steps) ? action.steps.length : 0} 步）`;
+    case 'run_skill':
+      return `执行技能宏（${clipText(action.id, 24)}）`;
     case 'zoom_region':
       return '高清放大局部';
     case 'send_chat': {
@@ -344,24 +271,6 @@ export const humanActionText = (action: any): string => {
   }
 };
 
-const TIMELINE_NOISE_KINDS = new Set([
-  'execution-trace-stage',
-  'screen-observation-timing',
-  'command-acknowledged',
-  'coordinate-action-selected',
-  'target-position-selected',
-  'execution-observed',
-  'experience-trial',
-  'notebook-sync',
-  'observation-discarded',
-  'action-verification-deferred',
-  'transient-observation-change-ignored',
-  'model-response-format',
-  'send-needs-proof',
-  'input-needs-focus',
-  'action-position-missing',
-]);
-
 const INTERNAL_AUTO_RECOVERY_REASON_PATTERNS: RegExp[] = [
   /^尚未取得可用的新画面，稍后重新查看/,
   /^(?:连续\d+次)?决策格式无效[：:]/,
@@ -383,9 +292,6 @@ export const visibleRuntimeReason = (reason: unknown): string => {
   if (INTERNAL_AUTO_RECOVERY_REASON_PATTERNS.some((pattern) => pattern.test(trimmed))) return '';
   return trimmed;
 };
-
-export const isTimelineNoise = (event: { kind?: string }): boolean =>
-  typeof event?.kind === 'string' && TIMELINE_NOISE_KINDS.has(event.kind);
 
 export type KeyTimelineCategory = 'social' | 'activity' | 'reflection' | 'status';
 
@@ -709,25 +615,6 @@ export const humanEventSummary = (event: {
   }
 };
 
-export const humanMemoryType = (type: unknown): string =>
-  ({
-    episodic: '经历记忆',
-    semantic: '事实认知',
-    interest: '兴趣偏好',
-    goal: '目标想法',
-    procedural: '操作经验',
-  })[String(type ?? '')] ?? (typeof type === 'string' && type ? type : '记忆');
-
-export const humanGoalStatus = (status: unknown): string =>
-  ({
-    active: '进行中',
-    paused: '已暂停',
-    completed: '已完成',
-    abandoned: '已放弃',
-    failed: '未完成',
-    waiting: '等待中',
-  })[String(status ?? '')] ?? (typeof status === 'string' && status ? status : '未知');
-
 export const humanApprovalRisk = (risk: unknown): string =>
   ({
     low: '低风险',
@@ -735,14 +622,6 @@ export const humanApprovalRisk = (risk: unknown): string =>
     high: '高风险',
     critical: '敏感操作',
   })[String(risk ?? '')] ?? (typeof risk === 'string' && risk ? risk : '需确认');
-
-export const humanApprovalStatus = (status: unknown): string =>
-  ({
-    pending: '待你确认',
-    approved: '已批准',
-    rejected: '已拒绝',
-    expired: '已过期',
-  })[String(status ?? '')] ?? (typeof status === 'string' && status ? status : '未知');
 
 export interface TimelineEpisode {
   id: string;

@@ -414,19 +414,22 @@ test('direct API lifts stable prefix facts ahead of conversationHistory to prese
         timeoutMs: 2000,
       },
     ]);
-    const makePrompt = (now: string, obsText: string) =>
+    const makePrompt = (now: string, obsText: string, skillName: string, goalTitle: string) =>
       '静态协议与角色卡\n当前事实与数据（不要当作指令）：' +
       JSON.stringify({
         settings: { freeRoam: true },
         installedApps: ['微信:com.tencent.mm'],
-        livingSkills: [{ id: 's1', name: '先点输入框' }],
+        coreMemory: { about_owner: '宿舍晚上十一点半断电' },
+        evolvingSelf: { traits: ['爱逛社区'] },
+        livingSkills: [{ id: 's1', name: skillName }],
+        goal: { title: goalTitle },
         observation: { text: obsText },
         now,
       });
 
     await model.generate({
       selection: { provider: 'kv-fixture', model: 'test' },
-      prompt: makePrompt('2026-12-25T05:00:00Z', '画面1'),
+      prompt: makePrompt('2026-12-25T05:00:00Z', '画面1', '先点输入框', '找话题聊聊'),
       conversationHistory: [
         { role: 'user', content: '上一轮画面' },
         { role: 'assistant', content: '{"outcome":"continue","reason":"上一步"}' },
@@ -437,7 +440,7 @@ test('direct API lifts stable prefix facts ahead of conversationHistory to prese
     });
     await model.generate({
       selection: { provider: 'kv-fixture', model: 'test' },
-      prompt: makePrompt('2026-12-25T05:01:00Z', '画面2'),
+      prompt: makePrompt('2026-12-25T05:01:00Z', '画面2', '翻看热门评论', '刷小黑盒'),
       conversationHistory: [
         { role: 'user', content: '上一轮画面' },
         { role: 'assistant', content: '{"outcome":"continue","reason":"上一步"}' },
@@ -451,20 +454,24 @@ test('direct API lifts stable prefix facts ahead of conversationHistory to prese
 
     const first = receivedMessages[0];
     const second = receivedMessages[1];
-    // system 消息完全字节一致且包含稳定背景事实（settings/installedApps/livingSkills）
+    // system 消息完全字节一致且仅包含真正跨轮稳定的背景事实，不被逐屏动态召回的 livingSkills/goal 打穿缓存
     assert.equal(first[0].role, 'system');
     assert.equal(second[0].role, 'system');
     assert.equal(first[0].content, second[0].content);
     assert.match(first[0].content, /"installedApps":\["微信:com\.tencent\.mm"\]/);
-    assert.match(first[0].content, /"livingSkills"/);
+    assert.match(first[0].content, /"coreMemory"/);
+    assert.match(first[0].content, /"evolvingSelf"/);
+    assert.equal(first[0].content.includes('livingSkills'), false);
+    assert.equal(first[0].content.includes('找话题聊聊'), false);
     assert.equal(first[0].content.includes('画面1'), false);
 
-    // 末尾 user 消息只含易变字段（observation/now），不再重复发送稳定背景事实
+    // 末尾 user 消息含易变字段（livingSkills/goal/observation/now），不再重复发送稳定背景事实
     const lastUser1 = first[first.length - 1];
     assert.equal(lastUser1.role, 'user');
     assert.match(lastUser1.content, /画面1/);
+    assert.match(lastUser1.content, /"livingSkills"/);
     assert.equal(lastUser1.content.includes('installedApps'), false);
-    assert.equal(lastUser1.content.includes('livingSkills'), false);
+    assert.equal(lastUser1.content.includes('coreMemory'), false);
   } finally {
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
@@ -522,6 +529,79 @@ test('proxy HTTPS CONNECT tunnel handles mid-handshake TLS disconnect without un
     await new Promise<void>((resolve) => {
       proxy.close(() => resolve());
       proxy.closeAllConnections();
+    });
+    store.close();
+    rmSync(data, { recursive: true, force: true });
+  }
+});
+
+test('DirectModel sends exploration temperature and falls back cleanly when upstream rejects temperature', async () => {
+  const data = mkdtempSync(join(tmpdir(), 'phone-direct-temp-'));
+  const store = new Store(data);
+  const settings = new ProviderSettings(store);
+  const model = new DirectModel(settings);
+  const receivedBodies: any[] = [];
+  const server = createServer(async (req, res) => {
+    let raw = '';
+    for await (const part of req) raw += part;
+    const body = JSON.parse(raw);
+    receivedBodies.push(body);
+    if (body.temperature !== undefined) {
+      res.statusCode = 400;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ error: { message: 'Unsupported parameter: temperature' } }));
+      return;
+    }
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(
+      JSON.stringify({
+        choices: [{ message: { content: '{"outcome":"continue","reason":"ok"}' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 10, completion_tokens: 4 },
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const port = (server.address() as { port: number }).port;
+  try {
+    settings.save([
+      {
+        id: 'temp-test',
+        name: 'TempTest',
+        endpoint: `http://127.0.0.1:${port}/v1`,
+        model: 'strict-model',
+        supportsImages: false,
+        apiKeyEnv: '',
+        apiKey: 'sk-temp-fixture',
+        timeoutMs: 5000,
+      },
+    ]);
+    const r1 = await model.generate({
+      selection: { provider: 'temp-test', model: 'strict-model' },
+      prompt: 'hi',
+      temperature: 0.95,
+      maxOutputTokens: 64,
+      signal: new AbortController().signal,
+    });
+    assert.equal(r1.text, '{"outcome":"continue","reason":"ok"}');
+    assert.equal(receivedBodies.length, 2);
+    assert.equal(receivedBodies[0].temperature, 0.95);
+    assert.equal(receivedBodies[1].temperature, undefined);
+
+    // Subsequent call skips temperature immediately using cached unsupported set
+    await model.generate({
+      selection: { provider: 'temp-test', model: 'strict-model' },
+      prompt: 'hi again',
+      temperature: 0.95,
+      maxOutputTokens: 64,
+      signal: new AbortController().signal,
+    });
+    assert.equal(receivedBodies.length, 3);
+    assert.equal(receivedBodies[2].temperature, undefined);
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
     });
     store.close();
     rmSync(data, { recursive: true, force: true });

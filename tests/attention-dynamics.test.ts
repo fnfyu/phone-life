@@ -573,3 +573,50 @@ test('ownerContact waits a few turns when no chat history exists yet', () => {
     f.close();
   }
 });
+
+test('scroll/fling streaks and goalless stagnant loops trigger focusDrift', () => {
+  const f = makeTempStore('phone-attention-scroll-stagnant-');
+  try {
+    let clock = Date.parse('2026-11-29T10:00:00.000Z');
+    const dynamics = new AttentionDynamics(f.store, () => clock);
+
+    // 1. Goalless stagnant loop (>=10 same-app turns and >=3 unchanged screens) surfaces focusDrift
+    for (let i = 0; i < 10; i++) {
+      const o = screen(
+        { package: 'com.example.piliplus', fingerprint: i < 5 ? 'fp-' + i : 'same-fp' },
+        [i < 5 ? '换屏画面 ' + i : '静止虾池画面'],
+      );
+      dynamics.recordObservation(o, undefined);
+      if (i < 9) {
+        dynamics.recordAction({ kind: 'tap', x: 500, y: 500 }, o);
+      }
+      clock += 30_000;
+    }
+    const lastObs = screen({ package: 'com.example.piliplus', fingerprint: 'same-fp' }, ['静止虾池画面']);
+    dynamics.recordObservation(lastObs, undefined);
+    const cue = dynamics.buildCue({ o: lastObs, goal: undefined, chat: null });
+    assert.ok(cue?.focusDrift, 'goalless stagnant loop should surface focusDrift');
+    assert.equal(cue!.focusDrift!.hint.includes('或休息'), false);
+
+    // 2. Scroll/fling repetitive streak also counts toward monotonousBrowse
+    clock += 20 * 60_000;
+    for (let i = 0; i < 9; i++) {
+      const o = screen({ package: 'com.max.xiaoheihe', fingerprint: 'xh-' + i }, ['帖子 ' + i]);
+      dynamics.recordObservation(o, undefined);
+      dynamics.recordAction(
+        i % 2 === 0
+          ? { kind: 'scroll', direction: 'down', distance: 'medium', area: 'full' }
+          : { kind: 'fling', direction: 'down', speed: 'fast', area: 'full' },
+        o,
+      );
+      clock += 35_000;
+    }
+    const scrollObs = screen({ package: 'com.max.xiaoheihe', fingerprint: 'xh-end' }, ['帖子结尾']);
+    dynamics.recordObservation(scrollObs, undefined);
+    const scrollCue = dynamics.buildCue({ o: scrollObs, goal: undefined, chat: null });
+    assert.ok(scrollCue?.focusDrift, 'scroll/fling streak should trigger focusDrift');
+    assert.ok(scrollCue!.focusDrift!.repetitiveBrowseStreak >= 8);
+  } finally {
+    f.close();
+  }
+});

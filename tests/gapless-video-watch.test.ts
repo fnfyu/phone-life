@@ -267,3 +267,91 @@ test('performRuntimeAction tap_and_type does not send both nodeId and focus to s
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('MediaJournal records human-like watched video memory, merges multi-part watches, and surfaces matchedOnScreen in video apps', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phone-life-watched-'));
+  const store = new Store(dir);
+  try {
+    const media = new MediaJournal(store);
+    const t0 = Date.now() - 35_000;
+    const obs = makeObs('com.example.piliplus');
+
+    // 1. Sample with real screen titleHint stores actual title instead of "<pkg> 的视频片段".
+    const clip1 = {
+      source: 'adb-hw-timeline' as const,
+      package: 'com.example.piliplus',
+      startedAt: new Date(t0).toISOString(),
+      endedAt: new Date(t0 + 15_000).toISOString(),
+      timeBasis: 'host-hardware-timeline',
+      decodedFrames: 10,
+      duplicateFrames: 0,
+      droppedFrames: 0,
+      encodedBytes: 500,
+      maxDecodeGapMs: 500,
+      samples: [{ at: new Date(t0).toISOString(), text: '', index: 0, offsetMs: 0 }],
+      frames: [{ at: '0s–15s', screenshot: 'AAA', sampleCount: 3 }],
+    };
+    const res1 = await media.sample(
+      15_000,
+      async () => obs,
+      new AbortController().signal,
+      async () => {},
+      async () => clip1,
+      'watch',
+      '伊珍火山硫磺矿探险vlog',
+    );
+    assert.equal(res1.session.title, '伊珍火山硫磺矿探险vlog');
+
+    // 2. reflect(..., { freeRoam: true }) writes plain human memory with zero robotic disclaimers.
+    media.reflect(
+      res1.session.id,
+      '伊珍火山口在冒烟，湖水酸碱度只有0.5',
+      '',
+      { from: 0, to: 1 },
+      { freeRoam: true },
+    );
+    const memories1 = store.memories('', 10);
+    assert.equal(memories1.length, 1);
+    assert.match(memories1[0].content, /看过《伊珍火山硫磺矿探险vlog》：伊珍火山口在冒烟/);
+    assert.doesNotMatch(memories1[0].content, /非完整观看|丢弃|分镜页|解码接收时间/);
+
+    // 3. Second watch of the same video merges into one WatchedVideoEntry and updates the same memory row.
+    const t1 = t0 + 20_000;
+    const clip2 = {
+      ...clip1,
+      startedAt: new Date(t1).toISOString(),
+      endedAt: new Date(t1 + 12_000).toISOString(),
+    };
+    const res2 = await media.sample(
+      12_000,
+      async () => obs,
+      new AbortController().signal,
+      async () => {},
+      async () => clip2,
+      'watch',
+      '伊珍火山硫磺矿探险vlog',
+    );
+    media.recordWatchedGist(res2.session.id, '还拍了硫磺矿工凌晨背矿下山', '伊珍火山硫磺矿探险vlog');
+
+    const watched = media.watchedEntries();
+    assert.equal(watched.length, 1);
+    assert.equal(watched[0].watchCount, 2);
+    assert.equal(watched[0].watchedSeconds, 27);
+    assert.match(watched[0].gist, /酸碱度只有0\.5/);
+    assert.match(watched[0].gist, /硫磺矿工凌晨背矿下山/);
+    assert.equal(store.memories('', 10).length, 1);
+    assert.match(store.memories('', 10)[0].content, /硫磺矿工凌晨背矿下山/);
+
+    // 4. watchedContext returns recent list in video apps, flags matchedOnScreen when seen again, and is null outside video apps.
+    const feedMatch = media.watchedContext('com.example.piliplus', ['伊珍火山硫磺矿探险vlog', '点赞 3.2万']);
+    assert.ok(feedMatch);
+    assert.equal(feedMatch!.matchedOnScreen?.length, 1);
+    assert.equal(feedMatch!.matchedOnScreen![0].title, '伊珍火山硫磺矿探险vlog');
+    assert.equal(feedMatch!.recent.length, 1);
+
+    assert.equal(media.watchedContext('com.tencent.mm', ['晚上吃啥']), null);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
