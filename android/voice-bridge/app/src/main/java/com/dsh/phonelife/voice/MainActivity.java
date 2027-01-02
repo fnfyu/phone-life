@@ -85,7 +85,7 @@ public final class MainActivity extends Activity {
         setContentView(createContentView());
         offlineAsr = OfflineMandarinAsr.get(getApplicationContext());
         modelStateListener = this::onModelStateChanged;
-        offlineAsr.initialize(modelStateListener);
+        onModelStateChanged(offlineAsr.getModelState());
         initializeTextToSpeech();
     }
 
@@ -294,7 +294,7 @@ public final class MainActivity extends Activity {
                     asrStatusView.setText("离线中文识别模型：加载失败。请确认安装包内含模型 ZIP，并重新启动应用后重试。");
                     break;
                 default:
-                    asrStatusView.setText("离线中文识别模型：尚未初始化。");
+                    asrStatusView.setText("离线中文识别模型：按需加载（仅使用手机端离线语音识别时载入，平时不占内存）。");
                     break;
             }
         }
@@ -310,7 +310,12 @@ public final class MainActivity extends Activity {
             return;
         }
         OfflineMandarinAsr.ModelState state = offlineAsr.getModelState();
-        if (state == OfflineMandarinAsr.ModelState.LOADING || state == OfflineMandarinAsr.ModelState.NOT_STARTED) {
+        if (state == OfflineMandarinAsr.ModelState.NOT_STARTED) {
+            offlineAsr.initialize(modelStateListener);
+            setStatus("正在按需加载离线中文识别模型；不会连接网络。");
+            return;
+        }
+        if (state == OfflineMandarinAsr.ModelState.LOADING) {
             setStatus("正在等待离线中文识别模型就绪；不会连接网络。");
             return;
         }

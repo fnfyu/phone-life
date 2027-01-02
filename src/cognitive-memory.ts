@@ -114,6 +114,9 @@ export class CognitiveMemory {
   private recalledIds: string[] = [];
   private indexWork = { items: 0, chars: 0 };
   private nodeById: ReturnType<Store['db']['prepare']>;
+  private readonly sourcesByNodeStmt: ReturnType<Store['db']['prepare']>;
+  private readonly sourcesBySourceStmt: ReturnType<Store['db']['prepare']>;
+  private readonly linksByNodeStmt: ReturnType<Store['db']['prepare']>;
   private readonly dataVersionStmt: ReturnType<Store['db']['prepare']>;
   private readonly cogVerStmt: ReturnType<Store['db']['prepare']>;
   private readonly kvSyncStmt: ReturnType<Store['db']['prepare']>;
@@ -121,27 +124,66 @@ export class CognitiveMemory {
   private lastSyncSourceSig = '';
   private lastSyncForce = false;
   private syncedOnce = false;
+  private syncCacheValid = false;
+  private lastSyncDataVer = -1;
+  private lastMemoriesInsVer = -1;
+  private lastMemoriesMutVer = -1;
+  private lastJournalVer = -1;
+  private lastLivedMomentsVer = -1;
+  private lastNotebookVer = -1;
+  private lastLinksVer = -1;
+  private lastKvDigest = '';
+  private lastMemoryRowId = 0;
+  private cachedExisting = new Map<
+    string,
+    { hash: string; status: string; revision: number; sourceType: string }
+  >();
+  private cachedTombstones = new Set<string>();
   private memoryDigestCache = new Map<
     string,
     { sig: string; content: string; evidence: string; digest: string }
   >();
   private linkedSummaryRevs = new Set<string>();
   private pendingSummaryMissing = new Map<string, Set<string>>();
-  private cachedNodesVer = '';
-  private cachedNodesAll: Array<{ node: CognitiveNode; lowerText: string; rawMeta: string }> = [];
-  private cachedNodesActive: Array<{ node: CognitiveNode; lowerText: string; rawMeta: string }> =
-    [];
+  private cachedNodesLoaded = false;
+  private cachedNodesDataVer = -1;
+  private expectedNodeVer = 1;
+  private dirtyNodeIds = new Set<string>();
+  private dirtyNodesOverflow = true;
+  private cachedNodesAll: Array<{
+    node: CognitiveNode;
+    lowerText: string;
+    rawMeta: string;
+    baseAtMs: number;
+  }> = [];
+  private cachedNodesActive: Array<{
+    node: CognitiveNode;
+    lowerText: string;
+    rawMeta: string;
+    baseAtMs: number;
+  }> = [];
   private cachedNodesById = new Map<
     string,
-    { node: CognitiveNode; lowerText: string; rawMeta: string }
+    { node: CognitiveNode; lowerText: string; rawMeta: string; baseAtMs: number }
   >();
   private cachedVectorsKey = '';
+  private cachedVectorsDataVer = -1;
+  private expectedVectorVer = 1;
+  private dirtyVectorsOverflow = true;
   private cachedVectors: {
     ids: string[];
     hashes: string[];
+    indexById: Map<string, number>;
+    count: number;
+    capacity: number;
     dim: number;
     data: Float32Array;
   } | null = null;
+  private cachedAccessLoaded = false;
+  private cachedAccessDataVer = -1;
+  private expectedAccessVer = 1;
+  private dirtyAccessOverflow = true;
+  private cachedAccess = new Map<string, { at: string; atMs: number; count: number }>();
   private embeddingInstance?: MemoryEmbeddingPort;
   private embeddingFactory?: () => MemoryEmbeddingPort | undefined;
   private get embedding() {
@@ -160,6 +202,7 @@ export class CognitiveMemory {
     store.db
       .exec(`CREATE TABLE IF NOT EXISTS cognitive_nodes(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,kind TEXT NOT NULL,sourceType TEXT NOT NULL,sourceId TEXT NOT NULL,text TEXT NOT NULL,sourceKind TEXT NOT NULL,grounding TEXT NOT NULL,confidence REAL NOT NULL,importance REAL NOT NULL,status TEXT NOT NULL,revision INTEGER NOT NULL,at TEXT NOT NULL,updatedAt TEXT NOT NULL,hash TEXT NOT NULL,meta TEXT NOT NULL,protected INTEGER NOT NULL);
    CREATE INDEX IF NOT EXISTS cognitive_nodes_kind ON cognitive_nodes(status,kind,updatedAt);
+   CREATE INDEX IF NOT EXISTS cognitive_nodes_source_type ON cognitive_nodes(sourceType,grounding);
    CREATE TABLE IF NOT EXISTS cognitive_sources(nodeId TEXT NOT NULL REFERENCES cognitive_nodes(id) ON DELETE CASCADE,revision INTEGER NOT NULL,sourceId TEXT NOT NULL REFERENCES cognitive_nodes(id) ON DELETE CASCADE,sourceHash TEXT NOT NULL DEFAULT '',sourceRevision INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(nodeId,revision,sourceId));
    CREATE INDEX IF NOT EXISTS cognitive_sources_by_source ON cognitive_sources(sourceId,nodeId);
    CREATE TABLE IF NOT EXISTS cognitive_links(a TEXT NOT NULL REFERENCES cognitive_nodes(id) ON DELETE CASCADE,b TEXT NOT NULL REFERENCES cognitive_nodes(id) ON DELETE CASCADE,kind TEXT NOT NULL,weight REAL NOT NULL,reason TEXT NOT NULL,sources TEXT NOT NULL,PRIMARY KEY(a,b,kind));
@@ -168,6 +211,7 @@ export class CognitiveMemory {
    CREATE TABLE IF NOT EXISTS cognitive_versions(nodeId TEXT NOT NULL REFERENCES cognitive_nodes(id) ON DELETE CASCADE,revision INTEGER NOT NULL,text TEXT NOT NULL,at TEXT NOT NULL,actor TEXT NOT NULL,reason TEXT NOT NULL,sources TEXT NOT NULL,snapshot TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(nodeId,revision));
    CREATE TABLE IF NOT EXISTS cognitive_access(nodeId TEXT PRIMARY KEY REFERENCES cognitive_nodes(id) ON DELETE CASCADE,at TEXT NOT NULL,count INTEGER NOT NULL);
    CREATE TABLE IF NOT EXISTS cognitive_queue(nodeId TEXT PRIMARY KEY REFERENCES cognitive_nodes(id) ON DELETE CASCADE,hash TEXT NOT NULL,salience REAL NOT NULL,at TEXT NOT NULL);
+   CREATE INDEX IF NOT EXISTS cognitive_queue_salience ON cognitive_queue(salience DESC,at);
    CREATE TABLE IF NOT EXISTS cognitive_interest_evidence(topic TEXT NOT NULL,sourceId TEXT NOT NULL REFERENCES cognitive_nodes(id) ON DELETE CASCADE,day TEXT NOT NULL,stance TEXT NOT NULL,explicit INTEGER NOT NULL,engaged INTEGER NOT NULL,sourceHash TEXT NOT NULL DEFAULT '',PRIMARY KEY(topic,sourceId));
    CREATE TABLE IF NOT EXISTS cognitive_tombstones(id TEXT PRIMARY KEY,at TEXT NOT NULL);
    CREATE TABLE IF NOT EXISTS cognitive_reflections(id TEXT PRIMARY KEY,at TEXT NOT NULL,status TEXT NOT NULL,sourceIds TEXT NOT NULL);
@@ -192,30 +236,45 @@ export class CognitiveMemory {
         "ALTER TABLE cognitive_versions ADD COLUMN snapshot TEXT NOT NULL DEFAULT '{}'",
       );
     this.nodeById = store.db.prepare('SELECT * FROM cognitive_nodes WHERE id=?');
+    this.sourcesByNodeStmt = store.db.prepare(
+      'SELECT DISTINCT sourceId FROM cognitive_sources WHERE nodeId=? ORDER BY sourceId LIMIT 32',
+    );
+    this.sourcesBySourceStmt = store.db.prepare(
+      "SELECT DISTINCT n.id,n.revision,n.status FROM cognitive_sources s JOIN cognitive_nodes n ON n.id=s.nodeId WHERE s.sourceId=? ORDER BY CASE n.status WHEN 'active' THEN 0 WHEN 'contested' THEN 1 ELSE 2 END,n.revision DESC LIMIT 8",
+    );
+    this.linksByNodeStmt = store.db.prepare(
+      "SELECT a,b,weight FROM (SELECT a,b,weight FROM cognitive_links WHERE a=? AND weight>0 AND kind IN ('related','causal','about-person','about-topic','supersedes') UNION ALL SELECT a,b,weight FROM cognitive_links WHERE b=? AND weight>0 AND kind IN ('related','causal','about-person','about-topic','supersedes')) ORDER BY weight DESC LIMIT 8",
+    );
     store.db.exec(`CREATE TEMP TABLE IF NOT EXISTS _cog_ver(k TEXT PRIMARY KEY,v INTEGER NOT NULL);
-    INSERT OR IGNORE INTO temp._cog_ver VALUES('nodes',1),('vectors',1),('sources',1);
+    INSERT OR IGNORE INTO temp._cog_ver VALUES('nodes',1),('vectors',1),('sources',1),('memories_ins',1),('memories_mut',1),('journal',1),('lived_moments',1),('notebook_documents',1),('access',1),('links',1);
     CREATE TEMP TRIGGER IF NOT EXISTS _cog_nodes_ins AFTER INSERT ON cognitive_nodes BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='nodes'; END;
     CREATE TEMP TRIGGER IF NOT EXISTS _cog_nodes_upd AFTER UPDATE ON cognitive_nodes BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='nodes'; END;
     CREATE TEMP TRIGGER IF NOT EXISTS _cog_nodes_del AFTER DELETE ON cognitive_nodes BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='nodes'; END;
     CREATE TEMP TRIGGER IF NOT EXISTS _cog_vectors_ins AFTER INSERT ON cognitive_vectors BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='vectors'; END;
     CREATE TEMP TRIGGER IF NOT EXISTS _cog_vectors_upd AFTER UPDATE ON cognitive_vectors BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='vectors'; END;
     CREATE TEMP TRIGGER IF NOT EXISTS _cog_vectors_del AFTER DELETE ON cognitive_vectors BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='vectors'; END;
-    CREATE TEMP TRIGGER IF NOT EXISTS _cog_mem_ins AFTER INSERT ON memories BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='sources'; END;
-    CREATE TEMP TRIGGER IF NOT EXISTS _cog_mem_upd AFTER UPDATE ON memories BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='sources'; END;
-    CREATE TEMP TRIGGER IF NOT EXISTS _cog_mem_del AFTER DELETE ON memories BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='sources'; END;
-    CREATE TEMP TRIGGER IF NOT EXISTS _cog_jrn_ins AFTER INSERT ON journal BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='sources'; END;
-    CREATE TEMP TRIGGER IF NOT EXISTS _cog_jrn_upd AFTER UPDATE ON journal BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='sources'; END;
-    CREATE TEMP TRIGGER IF NOT EXISTS _cog_jrn_del AFTER DELETE ON journal BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='sources'; END;
+    CREATE TEMP TRIGGER IF NOT EXISTS _cog_mem_ins AFTER INSERT ON memories BEGIN UPDATE _cog_ver SET v=v+1 WHERE k IN ('sources','memories_ins'); END;
+    CREATE TEMP TRIGGER IF NOT EXISTS _cog_mem_upd AFTER UPDATE ON memories BEGIN UPDATE _cog_ver SET v=v+1 WHERE k IN ('sources','memories_mut'); END;
+    CREATE TEMP TRIGGER IF NOT EXISTS _cog_mem_del AFTER DELETE ON memories BEGIN UPDATE _cog_ver SET v=v+1 WHERE k IN ('sources','memories_mut'); END;
+    CREATE TEMP TRIGGER IF NOT EXISTS _cog_jrn_ins AFTER INSERT ON journal BEGIN UPDATE _cog_ver SET v=v+1 WHERE k IN ('sources','journal'); END;
+    CREATE TEMP TRIGGER IF NOT EXISTS _cog_jrn_upd AFTER UPDATE ON journal BEGIN UPDATE _cog_ver SET v=v+1 WHERE k IN ('sources','journal'); END;
+    CREATE TEMP TRIGGER IF NOT EXISTS _cog_jrn_del AFTER DELETE ON journal BEGIN UPDATE _cog_ver SET v=v+1 WHERE k IN ('sources','journal'); END;
     CREATE TEMP TRIGGER IF NOT EXISTS _cog_tmb_ins AFTER INSERT ON cognitive_tombstones BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='sources'; END;
     CREATE TEMP TRIGGER IF NOT EXISTS _cog_tmb_del AFTER DELETE ON cognitive_tombstones BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='sources'; END;
-    CREATE TEMP TRIGGER IF NOT EXISTS _cog_lnk_ins AFTER INSERT ON cognitive_links BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='sources'; END;
-    CREATE TEMP TRIGGER IF NOT EXISTS _cog_lnk_upd AFTER UPDATE ON cognitive_links BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='sources'; END;
-    CREATE TEMP TRIGGER IF NOT EXISTS _cog_lnk_del AFTER DELETE ON cognitive_links BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='sources'; END;`);
+    CREATE TEMP TRIGGER IF NOT EXISTS _cog_lnk_ins AFTER INSERT ON cognitive_links BEGIN UPDATE _cog_ver SET v=v+1 WHERE k IN ('sources','links'); END;
+    CREATE TEMP TRIGGER IF NOT EXISTS _cog_lnk_upd AFTER UPDATE ON cognitive_links BEGIN UPDATE _cog_ver SET v=v+1 WHERE k IN ('sources','links'); END;
+    CREATE TEMP TRIGGER IF NOT EXISTS _cog_lnk_del AFTER DELETE ON cognitive_links BEGIN UPDATE _cog_ver SET v=v+1 WHERE k IN ('sources','links'); END;
+    CREATE TEMP TRIGGER IF NOT EXISTS _cog_acc_ins AFTER INSERT ON cognitive_access BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='access'; END;
+    CREATE TEMP TRIGGER IF NOT EXISTS _cog_acc_upd AFTER UPDATE ON cognitive_access BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='access'; END;
+    CREATE TEMP TRIGGER IF NOT EXISTS _cog_acc_del AFTER DELETE ON cognitive_access BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='access'; END;`);
     this.dataVersionStmt = store.db.prepare('PRAGMA data_version');
     this.cogVerStmt = store.db.prepare('SELECT v FROM temp._cog_ver WHERE k=?');
     this.kvSyncStmt = store.db.prepare(
       "SELECT key,value FROM kv WHERE key IN ('companionPeople','proceduralExperiences','experienceTips','conversations') ORDER BY key",
     );
+    this.expectedNodeVer = this.cogVer('nodes');
+    this.expectedVectorVer = this.cogVer('vectors');
+    this.expectedAccessVer = this.cogVer('access');
     for (const r of store.db
       .prepare(
         "SELECT DISTINCT s.sourceId FROM cognitive_sources s JOIN cognitive_nodes n ON n.id=s.nodeId WHERE s.revision=n.revision AND n.sourceType='derived' AND s.sourceHash=''",
@@ -246,58 +305,209 @@ export class CognitiveMemory {
   enabled() {
     return this.configuration().enabled;
   }
+  private cogVer(key: string): number {
+    return (this.cogVerStmt.get(key) as { v: number } | undefined)?.v ?? 0;
+  }
+  private dataVersion(): number {
+    return (this.dataVersionStmt.get() as { data_version: number }).data_version;
+  }
+  private noteNodeWrite(id: string, changes: number | bigint) {
+    const count = Number(changes);
+    if (count > 0) this.expectedNodeVer += count;
+    if (this.cachedNodesLoaded && !this.dirtyNodesOverflow) {
+      if (this.dirtyNodeIds.size < 64) this.dirtyNodeIds.add(id);
+      else this.dirtyNodesOverflow = true;
+    }
+  }
+  private invalidateNodeCache() {
+    this.dirtyNodesOverflow = true;
+    this.dirtyNodeIds.clear();
+  }
+  private invalidateVectorCache() {
+    this.dirtyVectorsOverflow = true;
+  }
+  private invalidateSyncCache() {
+    this.syncCacheValid = false;
+    this.syncedOnce = false;
+    this.lastSyncSourceSig = '';
+    this.cachedExisting.clear();
+    this.cachedTombstones.clear();
+    this.invalidateNodeCache();
+    this.invalidateVectorCache();
+    this.dirtyAccessOverflow = true;
+  }
+  private patchVectorHash(nodeId: string, oldHash: string, newHash: string, changes: number) {
+    this.expectedVectorVer += changes;
+    if (!this.cachedVectors || this.dirtyVectorsOverflow) return;
+    const idx = this.cachedVectors.indexById.get(nodeId);
+    if (idx !== undefined && this.cachedVectors.hashes[idx] === oldHash) {
+      this.cachedVectors.hashes[idx] = newHash;
+    }
+  }
+  private upsertCachedVector(nodeId: string, nodeHash: string, vec: Float32Array) {
+    const cache = this.cachedVectors;
+    if (!cache || this.dirtyVectorsOverflow || vec.length !== cache.dim) return;
+    const existingIdx = cache.indexById.get(nodeId);
+    if (existingIdx !== undefined) {
+      cache.hashes[existingIdx] = nodeHash;
+      cache.data.set(vec, existingIdx * cache.dim);
+      return;
+    }
+    if (cache.count >= cache.capacity) {
+      const nextCap = Math.max(cache.capacity + 64, Math.ceil(cache.capacity * 1.25));
+      const nextData = new Float32Array(nextCap * cache.dim);
+      nextData.set(cache.data.subarray(0, cache.count * cache.dim));
+      cache.data = nextData;
+      cache.capacity = nextCap;
+    }
+    const idx = cache.count++;
+    cache.ids[idx] = nodeId;
+    cache.hashes[idx] = nodeHash;
+    cache.indexById.set(nodeId, idx);
+    cache.data.set(vec, idx * cache.dim);
+  }
+  private loadAccessMap(): Map<string, { at: string; atMs: number; count: number }> {
+    const ver = this.cogVer('access');
+    const dv = this.dataVersion();
+    if (
+      this.cachedAccessLoaded &&
+      !this.dirtyAccessOverflow &&
+      dv === this.cachedAccessDataVer &&
+      ver === this.expectedAccessVer
+    ) {
+      return this.cachedAccess;
+    }
+    const rows = this.store.db
+      .prepare('SELECT nodeId,at,count FROM cognitive_access')
+      .all() as Array<{ nodeId: string; at: string; count: number }>;
+    this.cachedAccess = new Map(
+      rows.map((r) => [r.nodeId, { at: r.at, atMs: Date.parse(r.at), count: r.count }]),
+    );
+    this.cachedAccessLoaded = true;
+    this.cachedAccessDataVer = dv;
+    this.expectedAccessVer = ver;
+    this.dirtyAccessOverflow = false;
+    return this.cachedAccess;
+  }
+  lastQueryVector(): {
+    package: string;
+    terms: ReadonlySet<string>;
+    vector: readonly number[];
+    at: number;
+  } | null {
+    const q = this.lastSemanticQuery;
+    if (!q) return null;
+    return { package: q.package, terms: q.terms, vector: q.vector, at: q.at };
+  }
   private ensureOptionalSyncTriggers() {
     for (const tbl of ['lived_moments', 'notebook_documents'] as const) {
       if (this.attachedSyncTriggers.has(tbl)) continue;
       if (!table(this.store, tbl)) continue;
       this.store.db.exec(
-        `CREATE TEMP TRIGGER IF NOT EXISTS _cog_${tbl}_ins AFTER INSERT ON ${tbl} BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='sources'; END;
-         CREATE TEMP TRIGGER IF NOT EXISTS _cog_${tbl}_upd AFTER UPDATE ON ${tbl} BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='sources'; END;
-         CREATE TEMP TRIGGER IF NOT EXISTS _cog_${tbl}_del AFTER DELETE ON ${tbl} BEGIN UPDATE _cog_ver SET v=v+1 WHERE k='sources'; END;`,
+        `CREATE TEMP TRIGGER IF NOT EXISTS _cog_${tbl}_ins AFTER INSERT ON ${tbl} BEGIN UPDATE _cog_ver SET v=v+1 WHERE k IN ('sources','${tbl}'); END;
+         CREATE TEMP TRIGGER IF NOT EXISTS _cog_${tbl}_upd AFTER UPDATE ON ${tbl} BEGIN UPDATE _cog_ver SET v=v+1 WHERE k IN ('sources','${tbl}'); END;
+         CREATE TEMP TRIGGER IF NOT EXISTS _cog_${tbl}_del AFTER DELETE ON ${tbl} BEGIN UPDATE _cog_ver SET v=v+1 WHERE k IN ('sources','${tbl}'); END;`,
       );
       this.attachedSyncTriggers.add(tbl);
       // Table just appeared; force a resync this turn.
       this.lastSyncSourceSig = '';
+      this.syncCacheValid = false;
     }
   }
-  private syncSourceSig(): string {
+  private syncSourceSig(kvDigestOverride?: string): string {
     this.ensureOptionalSyncTriggers();
-    const srcVer = (this.cogVerStmt.get('sources') as { v: number } | undefined)?.v ?? 0;
-    const nodeVer = (this.cogVerStmt.get('nodes') as { v: number } | undefined)?.v ?? 0;
-    const dv = (this.dataVersionStmt.get() as { data_version: number }).data_version;
-    const kvRows = this.kvSyncStmt.all() as Array<{ key: string; value: string }>;
-    const kvDigest = kvRows.length
-      ? hash(kvRows.map((r) => `${r.key}:${r.value}`).join('\0'))
-      : 'empty';
+    const srcVer = this.cogVer('sources');
+    const nodeVer = this.cogVer('nodes');
+    const dv = this.dataVersion();
+    const kvDigest = kvDigestOverride ?? this.computeKvDigest();
     return `${srcVer}:${nodeVer}:${dv}:${this.attachedSyncTriggers.size}:${kvDigest}`;
   }
-  private tableVersion(key: 'nodes' | 'vectors'): string {
-    const ver = (this.cogVerStmt.get(key) as { v: number } | undefined)?.v ?? 0;
-    const dv = (this.dataVersionStmt.get() as { data_version: number }).data_version;
-    return `${ver}:${dv}`;
+  private computeKvDigest(): string {
+    const kvRows = this.kvSyncStmt.all() as Array<{ key: string; value: string }>;
+    return kvRows.length ? hash(kvRows.map((r) => `${r.key}:${r.value}`).join('\0')) : 'empty';
   }
   private loadActiveNodes() {
-    const ver = this.tableVersion('nodes');
-    if (this.cachedNodesVer === ver) {
-      return {
-        all: this.cachedNodesAll,
-        active: this.cachedNodesActive,
-        byId: this.cachedNodesById,
-      };
+    const ver = this.cogVer('nodes');
+    const dv = this.dataVersion();
+    if (
+      this.cachedNodesLoaded &&
+      !this.dirtyNodesOverflow &&
+      dv === this.cachedNodesDataVer &&
+      ver === this.expectedNodeVer
+    ) {
+      if (this.dirtyNodeIds.size === 0) {
+        return {
+          all: this.cachedNodesAll,
+          active: this.cachedNodesActive,
+          byId: this.cachedNodesById,
+        };
+      }
+      if (this.dirtyNodeIds.size <= 64) {
+        for (const id of this.dirtyNodeIds) {
+          const r = this.nodeById.get(id) as any;
+          if (!r || (r.status !== 'active' && r.status !== 'contested')) {
+            this.cachedNodesById.delete(id);
+          } else {
+            const node = { ...r, meta: JSON.parse(r.meta), protected: !!r.protected } as CognitiveNode;
+            this.cachedNodesById.set(id, {
+              node,
+              lowerText: node.text.normalize('NFKC').toLowerCase(),
+              rawMeta: r.meta,
+              baseAtMs: Date.parse(
+                node.sourceType === 'derived' ? node.updatedAt : (node.meta.sourceUpdatedAt ?? node.at),
+              ),
+            });
+          }
+        }
+        const all: Array<{
+          node: CognitiveNode;
+          lowerText: string;
+          rawMeta: string;
+          baseAtMs: number;
+        }> = [];
+        const active: Array<{
+          node: CognitiveNode;
+          lowerText: string;
+          rawMeta: string;
+          baseAtMs: number;
+        }> = [];
+        for (const entry of this.cachedNodesById.values()) {
+          all.push(entry);
+          if (entry.node.status === 'active') active.push(entry);
+        }
+        this.cachedNodesAll = all;
+        this.cachedNodesActive = active;
+        this.dirtyNodeIds.clear();
+        return { all, active, byId: this.cachedNodesById };
+      }
     }
     const prevById = this.cachedNodesById;
     const rows = this.store.db
       .prepare("SELECT * FROM cognitive_nodes WHERE status IN ('active','contested')")
       .all() as any[];
-    const all: Array<{ node: CognitiveNode; lowerText: string; rawMeta: string }> = [];
-    const active: Array<{ node: CognitiveNode; lowerText: string; rawMeta: string }> = [];
-    const byId = new Map<string, { node: CognitiveNode; lowerText: string; rawMeta: string }>();
+    const all: Array<{
+      node: CognitiveNode;
+      lowerText: string;
+      rawMeta: string;
+      baseAtMs: number;
+    }> = [];
+    const active: Array<{
+      node: CognitiveNode;
+      lowerText: string;
+      rawMeta: string;
+      baseAtMs: number;
+    }> = [];
+    const byId = new Map<
+      string,
+      { node: CognitiveNode; lowerText: string; rawMeta: string; baseAtMs: number }
+    >();
     for (const r of rows) {
       const prev = prevById.get(r.id);
-      let entry: { node: CognitiveNode; lowerText: string; rawMeta: string };
+      let entry: { node: CognitiveNode; lowerText: string; rawMeta: string; baseAtMs: number };
       if (
         prev &&
         prev.node.hash === r.hash &&
+        prev.node.text === r.text &&
         prev.node.status === r.status &&
         prev.node.updatedAt === r.updatedAt &&
         prev.node.at === r.at &&
@@ -312,13 +522,20 @@ export class CognitiveMemory {
           node,
           lowerText: node.text.normalize('NFKC').toLowerCase(),
           rawMeta: r.meta,
+          baseAtMs: Date.parse(
+            node.sourceType === 'derived' ? node.updatedAt : (node.meta.sourceUpdatedAt ?? node.at),
+          ),
         };
       }
       all.push(entry);
       if (entry.node.status === 'active') active.push(entry);
       byId.set(entry.node.id, entry);
     }
-    this.cachedNodesVer = ver;
+    this.cachedNodesLoaded = true;
+    this.cachedNodesDataVer = dv;
+    this.expectedNodeVer = ver;
+    this.dirtyNodeIds.clear();
+    this.dirtyNodesOverflow = false;
     this.cachedNodesAll = all;
     this.cachedNodesActive = active;
     this.cachedNodesById = byId;
@@ -329,10 +546,17 @@ export class CognitiveMemory {
     queryVec: readonly number[],
     activeOnly: boolean,
   ): { scores: Map<string, number>; totalRows: number } {
-    // Key vector cache strictly on cognitive_vectors version (not cognitive_nodes) so new episodic
-    // nodes do not invalidate and re-copy 20k+ BLOB embeddings from SQLite on every turn.
-    const key = `${modelKey}|${this.tableVersion('vectors')}`;
-    if (this.cachedVectorsKey !== key || !this.cachedVectors) {
+    // Key vector cache strictly on cognitive_vectors version + data_version so incremental
+    // node/vector appends avoid re-copying 20k+ BLOB embeddings from SQLite on every turn.
+    const ver = this.cogVer('vectors');
+    const dv = this.dataVersion();
+    const cacheFresh =
+      this.cachedVectors !== null &&
+      this.cachedVectorsKey === modelKey &&
+      !this.dirtyVectorsOverflow &&
+      dv === this.cachedVectorsDataVer &&
+      ver === this.expectedVectorVer;
+    if (!cacheFresh) {
       const rows = this.store.db
         .prepare(
           'SELECT nodeId,hash,vector,dimensions FROM cognitive_vectors WHERE modelKey=?',
@@ -345,33 +569,40 @@ export class CognitiveMemory {
       }>;
       const dim = rows.length ? rows[0].dimensions : 0;
       const validRows = dim > 0 ? rows.filter((r) => r.dimensions === dim) : [];
-      const ids: string[] = new Array(validRows.length);
-      const hashes: string[] = new Array(validRows.length);
-      const data = new Float32Array(validRows.length * dim);
+      const count = validRows.length;
+      const capacity = count > 0 ? Math.max(count + 64, Math.ceil(count * 1.25)) : 0;
+      const ids: string[] = new Array(count);
+      const hashes: string[] = new Array(count);
+      const indexById = new Map<string, number>();
+      const data = new Float32Array(capacity * dim);
       const dataBytes = new Uint8Array(data.buffer);
       const rowByteLen = dim * 4;
-      for (let i = 0; i < validRows.length; i++) {
+      for (let i = 0; i < count; i++) {
         const r = validRows[i];
         ids[i] = r.nodeId;
         hashes[i] = r.hash;
+        indexById.set(r.nodeId, i);
         const src = r.vector;
         if (src.byteLength >= rowByteLen) {
           dataBytes.set(src.subarray(0, rowByteLen), i * rowByteLen);
         }
       }
-      this.cachedVectorsKey = key;
-      this.cachedVectors = { ids, hashes, dim, data };
+      this.cachedVectorsKey = modelKey;
+      this.cachedVectorsDataVer = dv;
+      this.expectedVectorVer = ver;
+      this.dirtyVectorsOverflow = false;
+      this.cachedVectors = { ids, hashes, indexById, count, capacity, dim, data };
     }
-    const cache = this.cachedVectors;
+    const cache = this.cachedVectors!;
     const scores = new Map<string, number>();
-    if (!cache.ids.length || cache.dim !== queryVec.length) {
+    if (!cache.count || cache.dim !== queryVec.length) {
       return { scores, totalRows: 0 };
     }
     const { byId } = this.loadActiveNodes();
-    const { ids, hashes, dim, data } = cache;
+    const { ids, hashes, count, dim, data } = cache;
     const qVec = Float32Array.from(queryVec);
     let totalRows = 0;
-    for (let idx = 0; idx < ids.length; idx++) {
+    for (let idx = 0; idx < count; idx++) {
       const id = ids[idx];
       const nodeEntry = byId.get(id);
       if (!nodeEntry || nodeEntry.node.hash !== hashes[idx]) continue;
@@ -380,7 +611,7 @@ export class CognitiveMemory {
       const base = idx * dim;
       let dot = 0;
       for (let j = 0; j < dim; j++) dot += data[base + j] * qVec[j];
-      if (Number.isFinite(dot)) scores.set(id, dot < 0 ? 0 : dot > 1 ? 1 : dot);
+      if (Number.isFinite(dot) && dot > 0) scores.set(id, dot > 1 ? 1 : dot);
     }
     return { scores, totalRows };
   }
@@ -392,7 +623,7 @@ export class CognitiveMemory {
     v: NodeInput,
     syncState?: {
       tombstones: Set<string>;
-      existing: Map<string, { hash: string; status: string; revision: number }>;
+      existing: Map<string, { hash: string; status: string; revision: number; sourceType: string }>;
       mutated: boolean;
     },
   ): string | undefined {
@@ -415,7 +646,7 @@ export class CognitiveMemory {
     if (syncState) syncState.mutated = true;
     const revision = (old?.revision ?? 0) + 1,
       at = new Date(this.now()).toISOString();
-    this.store.db
+    const nodeWrite = this.store.db
       .prepare(
         `INSERT INTO cognitive_nodes(id,kind,sourceType,sourceId,text,sourceKind,grounding,confidence,importance,status,revision,at,updatedAt,hash,meta,protected) VALUES(?,?,?,?,?,?,?,?,?,'active',?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET text=excluded.text,sourceKind=excluded.sourceKind,grounding=excluded.grounding,confidence=excluded.confidence,importance=excluded.importance,revision=excluded.revision,updatedAt=excluded.updatedAt,hash=excluded.hash,meta=excluded.meta,protected=excluded.protected,status='active'`,
       )
@@ -436,6 +667,7 @@ export class CognitiveMemory {
         json(meta),
         v.protected ? 1 : 0,
       );
+    this.noteNodeWrite(v.id, nodeWrite.changes);
     const novelty = old?.text === content.trim() ? 0.15 : 0.55;
     const goal = this.store.activeGoal()?.title ?? '';
     const relevant = goal ? Math.min(0.25, lexical(goal, content) * 0.05) : 0;
@@ -481,9 +713,12 @@ export class CognitiveMemory {
       )
         this.invalidateDependents(v.id, digest);
       else {
-        this.store.db
+        const vecUpd = this.store.db
           .prepare('UPDATE cognitive_vectors SET hash=? WHERE nodeId=? AND hash=?')
           .run(digest, v.id, old.hash);
+        if (Number(vecUpd.changes) > 0) {
+          this.patchVectorHash(v.id, old.hash, digest, Number(vecUpd.changes));
+        }
         this.store.db
           .prepare(
             'UPDATE cognitive_interest_evidence SET sourceHash=? WHERE sourceId=? AND sourceHash=?',
@@ -496,9 +731,9 @@ export class CognitiveMemory {
           .run(digest, revision, v.id, old.hash);
       }
     }
-    if (syncState) {
-      syncState.existing.set(v.id, { hash: digest, status: 'active', revision });
-    }
+    const entryMeta = { hash: digest, status: 'active', revision, sourceType: v.sourceType };
+    if (syncState) syncState.existing.set(v.id, entryMeta);
+    else if (this.syncCacheValid) this.cachedExisting.set(v.id, entryMeta);
     return digest;
   }
   private invalidateDependents(sourceId: string, sourceHash: string, force = false) {
@@ -526,11 +761,20 @@ export class CognitiveMemory {
           revision = n.revision + 1,
           at = new Date(this.now()).toISOString(),
           digest = hash(json([n.text, meta, revision]));
-        this.store.db
+        const archUpd = this.store.db
           .prepare(
             "UPDATE cognitive_nodes SET status='archived',revision=?,hash=?,meta=? WHERE id=?",
           )
           .run(revision, digest, json(meta), n.id);
+        this.noteNodeWrite(n.id, archUpd.changes);
+        if (this.syncCacheValid) {
+          this.cachedExisting.set(n.id, {
+            hash: digest,
+            status: 'archived',
+            revision,
+            sourceType: n.sourceType,
+          });
+        }
         this.store.db
           .prepare(
             'INSERT OR IGNORE INTO cognitive_sources(nodeId,revision,sourceId,sourceHash,sourceRevision) SELECT nodeId,?,sourceId,sourceHash,sourceRevision FROM cognitive_sources WHERE nodeId=? AND revision=?',
@@ -576,7 +820,8 @@ export class CognitiveMemory {
   }
   synchronize(force = false) {
     if (!this.enabled() && !force) return;
-    const currentSourceSig = this.syncSourceSig();
+    const kvDigest = this.computeKvDigest();
+    const currentSourceSig = this.syncSourceSig(kvDigest);
     if (
       this.syncedOnce &&
       this.lastSyncSourceSig === currentSourceSig &&
@@ -585,487 +830,650 @@ export class CognitiveMemory {
       this.lastSync = this.now();
       return;
     }
+    const dv = this.dataVersion();
+    const nodeVer = this.cogVer('nodes');
+    const memoriesInsVer = this.cogVer('memories_ins');
+    const memoriesMutVer = this.cogVer('memories_mut');
+    const journalVer = this.cogVer('journal');
+    const livedMomentsVer = this.cogVer('lived_moments');
+    const notebookVer = this.cogVer('notebook_documents');
+    const linksVer = this.cogVer('links');
+    const hasNotebookTable = table(this.store, 'notebook_documents');
+    const hasLivedTable = table(this.store, 'lived_moments');
+    const fullScan =
+      force ||
+      !this.syncCacheValid ||
+      dv !== this.lastSyncDataVer ||
+      nodeVer !== this.expectedNodeVer;
+    const memFullScan = fullScan || memoriesMutVer !== this.lastMemoriesMutVer;
+    const memIncScan = !memFullScan && memoriesInsVer !== this.lastMemoriesInsVer;
+    const journalScan = fullScan || journalVer !== this.lastJournalVer;
+    const kvScan = fullScan || kvDigest !== this.lastKvDigest;
+    const notebookScan = hasNotebookTable && (fullScan || notebookVer !== this.lastNotebookVer);
+    const livedScan = hasLivedTable && (fullScan || livedMomentsVer !== this.lastLivedMomentsVer);
+    const linksChanged = fullScan || linksVer !== this.lastLinksVer;
     this.store.db.exec('SAVEPOINT cog_sync');
     try {
-      const existingRows = this.store.db
-        .prepare('SELECT id,hash,status,revision,sourceType FROM cognitive_nodes')
-        .all() as Array<{
-      id: string;
-      hash: string;
-      status: string;
-      revision: number;
-      sourceType: string;
-    }>;
-    const existing = new Map<string, { hash: string; status: string; revision: number }>();
-    const existingByType = new Map<string, string[]>();
-    for (const r of existingRows) {
-      existing.set(r.id, { hash: r.hash, status: r.status, revision: r.revision });
-      const list = existingByType.get(r.sourceType);
-      if (list) list.push(r.id);
-      else existingByType.set(r.sourceType, [r.id]);
-    }
-    const tombstones = new Set(
-      (this.store.db.prepare('SELECT id FROM cognitive_tombstones').all() as { id: string }[]).map(
-        (r) => r.id,
-      ),
-    );
-    const syncState = { tombstones, existing, mutated: false };
-    const seen = new Map<string, Set<string>>();
-    const rememberSource = (v: NodeInput) => {
-      const group = seen.get(v.sourceType) ?? new Set<string>();
-      group.add(v.id);
-      seen.set(v.sourceType, group);
-      const before = existing.get(v.id);
-      const digest = this.putSource(v, syncState);
-      if (v.meta?.memoryStatus === 'archived') {
-        const after = existing.get(v.id);
-        if (after && after.status !== 'archived') {
-          this.store.db.prepare("UPDATE cognitive_nodes SET status='archived' WHERE id=?").run(v.id);
-          after.status = 'archived';
-          syncState.mutated = true;
-          if (!before || before.status !== 'archived')
-            this.invalidateDependents(v.id, after.hash, true);
+      let existing: Map<
+        string,
+        { hash: string; status: string; revision: number; sourceType: string }
+      >;
+      let tombstones: Set<string>;
+      const existingByType = new Map<string, string[]>();
+      if (fullScan) {
+        const existingRows = this.store.db
+          .prepare('SELECT id,hash,status,revision,sourceType FROM cognitive_nodes')
+          .all() as Array<{
+          id: string;
+          hash: string;
+          status: string;
+          revision: number;
+          sourceType: string;
+        }>;
+        existing = new Map();
+        for (const r of existingRows) {
+          existing.set(r.id, {
+            hash: r.hash,
+            status: r.status,
+            revision: r.revision,
+            sourceType: r.sourceType,
+          });
+        }
+        tombstones = new Set(
+          (this.store.db.prepare('SELECT id FROM cognitive_tombstones').all() as { id: string }[]).map(
+            (r) => r.id,
+          ),
+        );
+        this.cachedExisting = existing;
+        this.cachedTombstones = tombstones;
+      } else {
+        existing = this.cachedExisting;
+        tombstones = this.cachedTombstones;
+      }
+      const needDeletionMap = memFullScan || journalScan || kvScan || notebookScan;
+      if (needDeletionMap) {
+        for (const [id, meta] of existing) {
+          const list = existingByType.get(meta.sourceType);
+          if (list) list.push(id);
+          else existingByType.set(meta.sourceType, [id]);
         }
       }
-      return digest;
-    };
-    const memSeen = new Set<string>();
-    for (const m of this.store.db.prepare('SELECT * FROM memories').all() as any[]) {
-      const id = 'memory:' + m.id;
-      memSeen.add(id);
-      const sig = `${m.updatedAt}|${m.revision}|${m.status}|${m.confidence}|${m.importance}|${m.type}|${m.sourceKind ?? ''}|${m.occurredAt ?? ''}|${m.createdAt ?? ''}|${m.recordedAt ?? ''}`;
-      const cached = this.memoryDigestCache.get(id);
-      const existingNode = existing.get(id);
-      if (
-        cached &&
-        cached.sig === sig &&
-        cached.content === m.content &&
-        cached.evidence === m.evidence &&
-        existingNode?.hash === cached.digest &&
-        (m.status !== 'archived' || existingNode.status === 'archived')
-      ) {
-        continue;
-      }
-      const inference =
-          m.sourceKind === 'inference' ||
-          ((!m.sourceKind || m.sourceKind === 'legacy') && /model inference/i.test(m.evidence)),
-        browseImpression = m.evidence.startsWith('browse-impression:'),
-        browsePackage = browseImpression ? m.evidence.split(':')[1] || undefined : undefined,
-        summary =
-          m.sourceKind === 'summary' ||
-          browseImpression ||
-          ((!m.sourceKind || m.sourceKind === 'legacy') &&
-            /^(lived-day:|compressed evidence:)/.test(m.evidence));
-      const grounding: Grounding =
-        m.sourceKind === 'owner' || m.type === 'goal'
-          ? 'reported'
-          : m.sourceKind === 'observation'
-            ? 'observed'
-            : m.sourceKind === 'command'
-              ? 'command'
-              : summary
-                ? 'summary'
-                : inference
-                  ? 'inferred'
-                  : 'legacy';
-      const digest = rememberSource({
-        id,
-        kind:
-          m.type === 'episodic'
-            ? 'episode'
-            : m.type === 'procedural'
-              ? 'procedure'
-              : m.type === 'semantic'
-                ? 'note'
-                : m.type,
-        sourceType: 'memory',
-        sourceId: m.id,
-        content: m.content,
-        sourceKind:
-          m.sourceKind === 'owner'
-            ? 'owner-statement'
-            : browseImpression
-              ? 'browse-impression'
-              : summary
-                ? 'consolidated-summary'
-                : inference
-                  ? 'model-inference'
-                  : 'legacy-memory',
-        grounding,
-        confidence: Math.min(
-          m.confidence,
-          m.type === 'goal' ? 1 : browseImpression ? 0.55 : summary || inference ? 0.65 : 0.75,
-        ),
-        importance: m.importance,
-        at: m.occurredAt ?? m.createdAt,
-        meta: {
-          sourceUpdatedAt: m.updatedAt,
-          memoryRevision: m.revision,
-          memoryStatus: m.status,
-          occurredAt: m.occurredAt,
-          recordedAt: m.recordedAt,
-          ...(browsePackage ? { package: browsePackage } : {}),
-          originalEvidence: text(m.evidence, 2000),
-          selfReport: m.type === 'interest' && inference,
-        },
-        protected: true,
-      });
-      if (digest) {
-        this.memoryDigestCache.set(id, {
-          sig,
-          content: m.content,
-          evidence: m.evidence,
-          digest,
-        });
-      }
-    }
-    if (memSeen.size) seen.set('memory', memSeen);
-    for (const j of this.store.db.prepare('SELECT * FROM journal').all() as any[])
-      rememberSource({
-        id: 'journal:' + j.id,
-        kind: 'episode',
-        sourceType: 'journal',
-        sourceId: String(j.id),
-        content: j.content,
-        sourceKind: 'journal-report',
-        grounding: 'reported',
-        confidence: 0.6,
-        importance: 0.65,
-        at: j.createdAt,
-        meta: {
-          sourceUpdatedAt: j.createdAt,
-          package: j.package,
-          mood: j.mood,
-          goalId: j.goalId,
-          selfReport: true,
-        },
-        protected: true,
-      });
-    const people = this.store.companionPeople(500);
-    for (const p of people)
-      rememberSource({
-        id: 'person:' + p.id,
-        kind: 'person',
-        sourceType: 'person',
-        sourceId: p.id,
-        content: [
-          p.name,
-          ...(p.traits ?? []),
-          ...(p.facts ?? []),
-          ...(p.topics ?? []),
-          ...(p.pending ?? []),
-        ].join('；'),
-        sourceKind: 'person-ledger',
-        grounding: 'reported',
-        confidence: 0.65,
-        importance: 0.85,
-        at: p.firstSeenAt,
-        meta: { personIds: [p.id], sourceUpdatedAt: p.lastSeenAt, selfReport: false },
-        protected: true,
-      });
-    for (const p of this.store.get<any[]>('proceduralExperiences') ?? []) {
-      const verified =
-        p.outcome === 'confirmed' && p.evidenceSummary?.some((e: any) => e.status === 'verified');
-      rememberSource({
-        id: 'procedure:' + p.id,
-        kind: 'procedure',
-        sourceType: 'procedure',
-        sourceId: p.id,
-        content: [p.title, ...(p.steps ?? []), p.notes].join('\n'),
-        sourceKind: 'verified-procedure',
-        grounding: verified ? 'observed' : 'inferred',
-        confidence: verified ? 0.85 : 0.5,
-        importance: 0.8,
-        at: p.createdAt,
-        meta: {
-          sourceUpdatedAt: p.updatedAt,
-          package: p.package,
-          verifiedProcedure: !!verified,
-          evidence: p.evidenceSummary ?? [],
-        },
-        protected: true,
-      });
-    }
-    for (const tip of this.store.get<any[]>('experienceTips') ?? []) {
-      if (!tip || tip.status === 'retired') continue;
-      rememberSource({
-        id: 'tip:' + tip.id,
-        kind: 'note',
-        sourceType: 'tip',
-        sourceId: tip.id,
-        content: [tip.title, `适用情况：${tip.when}`, `做法：${tip.how}`, tip.notes]
-          .filter(Boolean)
-          .join('\n'),
-        sourceKind: 'practical-tip',
-        grounding: 'inferred',
-        confidence: 0.65,
-        importance: 0.75,
-        at: tip.createdAt,
-        meta: {
-          sourceUpdatedAt: tip.updatedAt,
-          ...(tip.package && tip.package !== '*' ? { package: tip.package } : {}),
-          verifiedProcedure: false,
-          evidence: tip.evidenceSummary ?? [],
-        },
-        protected: false,
-      });
-    }
-    if (table(this.store, 'notebook_documents'))
-      for (const n of this.store.db
-        .prepare(
-          'SELECT * FROM notebook_documents WHERE deleted=0 AND (managed=0 OR revision<>generatedRevision)',
-        )
-        .all() as any[]) {
-        let content = n.content,
-          sourceKind = n.editor === 'external' ? 'agent-notebook' : 'owner-notebook';
-        if (n.managed) {
-          if (n.path.startsWith('topics/'))
-            content = content.replace(
-              /<!-- phone-life:links:start -->[\s\S]*?<!-- phone-life:links:end -->/g,
-              '',
-            );
-          else if (n.generatedContent) {
-            const generated = new Set(
-              n.generatedContent.split(/\r?\n/).map((line: string) => line.trim()),
-            );
-            content = content
-              .split(/\r?\n/)
-              .filter((line: string) => !generated.has(line.trim()))
-              .join('\n');
-          } else if (sourceKind === 'owner-notebook') sourceKind = 'mixed-notebook';
+      const syncState = { tombstones, existing, mutated: false };
+      const seen = new Map<string, Set<string>>();
+      const scannedTypes = new Set<string>();
+      const rememberSource = (v: NodeInput) => {
+        const group = seen.get(v.sourceType) ?? new Set<string>();
+        group.add(v.id);
+        seen.set(v.sourceType, group);
+        const before = existing.get(v.id);
+        const digest = this.putSource(v, syncState);
+        if (v.meta?.memoryStatus === 'archived') {
+          const after = existing.get(v.id);
+          if (after && after.status !== 'archived') {
+            const arch = this.store.db
+              .prepare("UPDATE cognitive_nodes SET status='archived' WHERE id=?")
+              .run(v.id);
+            this.noteNodeWrite(v.id, arch.changes);
+            after.status = 'archived';
+            syncState.mutated = true;
+            if (!before || before.status !== 'archived')
+              this.invalidateDependents(v.id, after.hash, true);
+          }
         }
-        const owner = sourceKind === 'owner-notebook';
-        rememberSource({
-          id: 'note:' + hash(n.pathKey),
-          kind: 'note',
-          sourceType: 'notebook',
-          sourceId: n.pathKey,
-          content: n.title + '\n' + content,
-          sourceKind,
-          grounding: owner ? 'reported' : 'inferred',
-          confidence: owner ? 0.85 : 0.65,
-          importance: 0.8,
-          at: n.updatedAt,
-          meta: {
-            sourceUpdatedAt: n.updatedAt,
-            path: n.path,
-            sourceRevision: n.revision,
-            ownerEdited: owner,
-          },
-          protected: true,
-        });
-      }
-    // Only bounded new + recent archive rows are decoded each turn, including
-    // updates to an in-flight command whose stable sequence did not change.
-    if (table(this.store, 'lived_moments')) {
-      const cursor = this.store.get<number>('cognitiveMomentCursorV1') ?? 0;
-      const old = this.store.db
-        .prepare('SELECT seq,value FROM lived_moments WHERE seq>? ORDER BY seq LIMIT 128')
-        .all(cursor) as any[];
-      const recent = this.store.db
-        .prepare('SELECT seq,value FROM lived_moments ORDER BY seq DESC LIMIT 128')
-        .all() as any[];
-      const convPersonById = new Map(
-        this.store.conversations().map((c) => [c.id, c.personId] as const),
-      );
-      const peopleSet = new Set(people.map((p) => p.id));
-      const recentSeqs = new Set(recent.map((r) => r.seq));
-      const recentPersonLinks: Array<[string, string]> = [];
-      for (const r of new Map([...old, ...recent].map((r) => [r.seq, r])).values()) {
-        const m = JSON.parse(r.value) as LivedMoment,
-          isAction = m.kind === 'action',
-          candidate = m.threadId ? convPersonById.get(m.threadId) : undefined,
-          personId = candidate && peopleSet.has(candidate) ? candidate : undefined;
-        const engaged =
-          isAction &&
-          m.commandAcknowledged === true &&
-          m.dispatched !== false &&
-          m.participation === true &&
-          ['watch', 'listen_media', 'read_attachment'].includes(m.actionKind ?? '');
-        const engagement = engaged
-          ? 'participation'
-          : isAction && m.commandAcknowledged && m.dispatched !== false
-            ? 'choice'
-            : isAction
-              ? 'attempt'
-              : 'exposure';
-        const passiveSwipe = isAction && m.actionKind === 'swipe' && !engaged;
-        const sceneExcerpt =
-          !m.messages?.length && m.kind !== 'chat-reading' && m.scene?.text
-            ? text(m.scene.text, 240)
-            : '';
-        this.putSource(
-          {
-            id: 'moment:' + m.id,
-            kind: 'episode',
-            sourceType: 'moment',
+        return digest;
+      };
+      let newSummaryInserted = false;
+      if (memFullScan || memIncScan) {
+        if (memFullScan) scannedTypes.add('memory');
+        const memSeen = new Set<string>();
+        const memRows = memFullScan
+          ? (this.store.db.prepare('SELECT rowid AS _rowid, * FROM memories').all() as any[])
+          : (this.store.db
+              .prepare('SELECT rowid AS _rowid, * FROM memories WHERE rowid>? ORDER BY rowid')
+              .all(this.lastMemoryRowId) as any[]);
+        let maxRowId = memFullScan ? 0 : this.lastMemoryRowId;
+        for (const m of memRows) {
+          if (typeof m._rowid === 'number' && m._rowid > maxRowId) maxRowId = m._rowid;
+          const id = 'memory:' + m.id;
+          memSeen.add(id);
+          const sig = `${m.updatedAt}|${m.revision}|${m.status}|${m.confidence}|${m.importance}|${m.type}|${m.sourceKind ?? ''}|${m.occurredAt ?? ''}|${m.createdAt ?? ''}|${m.recordedAt ?? ''}`;
+          const cached = this.memoryDigestCache.get(id);
+          const existingNode = existing.get(id);
+          if (
+            cached &&
+            cached.sig === sig &&
+            cached.content === m.content &&
+            cached.evidence === m.evidence &&
+            existingNode?.hash === cached.digest &&
+            (m.status !== 'archived' || existingNode.status === 'archived')
+          ) {
+            continue;
+          }
+          const inference =
+              m.sourceKind === 'inference' ||
+              ((!m.sourceKind || m.sourceKind === 'legacy') && /model inference/i.test(m.evidence)),
+            browseImpression = m.evidence.startsWith('browse-impression:'),
+            browsePackage = browseImpression ? m.evidence.split(':')[1] || undefined : undefined,
+            summary =
+              m.sourceKind === 'summary' ||
+              browseImpression ||
+              ((!m.sourceKind || m.sourceKind === 'legacy') &&
+                /^(lived-day:|compressed evidence:)/.test(m.evidence));
+          if (memIncScan && summary) newSummaryInserted = true;
+          const grounding: Grounding =
+            m.sourceKind === 'owner' || m.type === 'goal'
+              ? 'reported'
+              : m.sourceKind === 'observation'
+                ? 'observed'
+                : m.sourceKind === 'command'
+                  ? 'command'
+                  : summary
+                    ? 'summary'
+                    : inference
+                      ? 'inferred'
+                      : 'legacy';
+          const digest = rememberSource({
+            id,
+            kind:
+              m.type === 'episodic'
+                ? 'episode'
+                : m.type === 'procedural'
+                  ? 'procedure'
+                  : m.type === 'semantic'
+                    ? 'note'
+                    : m.type,
+            sourceType: 'memory',
             sourceId: m.id,
-            content: json({
-              at: m.at,
-              title: m.title,
-              action: m.actionKind,
-              text: m.text,
-              ...(sceneExcerpt ? { seen: sceneExcerpt } : {}),
-              intent: m.reason,
-              stage: m.stage,
-              dispatched: m.dispatched,
-              commandAcknowledged: m.commandAcknowledged,
-              messages: m.messages,
-              outcome: m.outcome,
-              goal: m.goal,
-              rest: m.rest,
-              note: m.note,
-            }),
-            sourceKind: isAction ? 'command-record' : m.source,
-            grounding: isAction
-              ? 'command'
-              : ['same-brain-vision', 'model-decision'].includes(m.source)
-                ? 'inferred'
-                : 'observed',
-            confidence:
-              isAction || m.source === 'runtime-record'
-                ? 1
-                : ['same-brain-vision', 'model-decision'].includes(m.source)
-                  ? 0.6
-                  : 0.75,
-            importance: engaged ? 0.7 : passiveSwipe ? 0.25 : m.text ? 0.6 : 0.4,
-            at: m.at,
+            content: m.content,
+            sourceKind:
+              m.sourceKind === 'owner'
+                ? 'owner-statement'
+                : browseImpression
+                  ? 'browse-impression'
+                  : summary
+                    ? 'consolidated-summary'
+                    : inference
+                      ? 'model-inference'
+                      : 'legacy-memory',
+            grounding,
+            confidence: Math.min(
+              m.confidence,
+              m.type === 'goal' ? 1 : browseImpression ? 0.55 : summary || inference ? 0.65 : 0.75,
+            ),
+            importance: m.importance,
+            at: m.occurredAt ?? m.createdAt,
             meta: {
-              ...(m.rest ? { sourceUpdatedAt: m.rest.resumedAt ?? m.at } : {}),
-              personIds: personId ? [personId] : [],
-              package: m.package,
-              threadId: m.threadId,
-              title: m.title,
-              stage: m.stage,
-              dispatched: m.dispatched,
-              commandAcknowledged: m.commandAcknowledged,
-              actionKind: m.actionKind,
-              engaged,
-              participation: engaged,
-              engagement,
-              networkDeliveryVerified: false,
+              sourceUpdatedAt: m.updatedAt,
+              memoryRevision: m.revision,
+              memoryStatus: m.status,
+              occurredAt: m.occurredAt,
+              recordedAt: m.recordedAt,
+              ...(browsePackage ? { package: browsePackage } : {}),
+              originalEvidence: text(m.evidence, 2000),
+              selfReport: m.type === 'interest' && inference,
             },
             protected: true,
-          },
-          syncState,
+          });
+          if (digest) {
+            this.memoryDigestCache.set(id, {
+              sig,
+              content: m.content,
+              evidence: m.evidence,
+              digest,
+            });
+          }
+        }
+        this.lastMemoryRowId = maxRowId;
+        if (memFullScan && memSeen.size) seen.set('memory', memSeen);
+      }
+      if (journalScan) {
+        scannedTypes.add('journal');
+        for (const j of this.store.db.prepare('SELECT * FROM journal').all() as any[])
+          rememberSource({
+            id: 'journal:' + j.id,
+            kind: 'episode',
+            sourceType: 'journal',
+            sourceId: String(j.id),
+            content: j.content,
+            sourceKind: 'journal-report',
+            grounding: 'reported',
+            confidence: 0.6,
+            importance: 0.65,
+            at: j.createdAt,
+            meta: {
+              sourceUpdatedAt: j.createdAt,
+              package: j.package,
+              mood: j.mood,
+              goalId: j.goalId,
+              selfReport: true,
+            },
+            protected: true,
+          });
+      }
+      let people: ReturnType<Store['companionPeople']> | null = null;
+      if (kvScan || livedScan) {
+        people = this.store.companionPeople(500);
+      }
+      if (kvScan) {
+        scannedTypes.add('person');
+        scannedTypes.add('procedure');
+        scannedTypes.add('tip');
+        for (const p of people!)
+          rememberSource({
+            id: 'person:' + p.id,
+            kind: 'person',
+            sourceType: 'person',
+            sourceId: p.id,
+            content: [
+              p.name,
+              ...(p.traits ?? []),
+              ...(p.facts ?? []),
+              ...(p.topics ?? []),
+              ...(p.pending ?? []),
+            ].join('；'),
+            sourceKind: 'person-ledger',
+            grounding: 'reported',
+            confidence: 0.65,
+            importance: 0.85,
+            at: p.firstSeenAt,
+            meta: { personIds: [p.id], sourceUpdatedAt: p.lastSeenAt, selfReport: false },
+            protected: true,
+          });
+        for (const p of this.store.get<any[]>('proceduralExperiences') ?? []) {
+          const verified =
+            p.outcome === 'confirmed' && p.evidenceSummary?.some((e: any) => e.status === 'verified');
+          rememberSource({
+            id: 'procedure:' + p.id,
+            kind: 'procedure',
+            sourceType: 'procedure',
+            sourceId: p.id,
+            content: [p.title, ...(p.steps ?? []), p.notes].join('\n'),
+            sourceKind: 'verified-procedure',
+            grounding: verified ? 'observed' : 'inferred',
+            confidence: verified ? 0.85 : 0.5,
+            importance: 0.8,
+            at: p.createdAt,
+            meta: {
+              sourceUpdatedAt: p.updatedAt,
+              package: p.package,
+              verifiedProcedure: !!verified,
+              evidence: p.evidenceSummary ?? [],
+            },
+            protected: true,
+          });
+        }
+        for (const tip of this.store.get<any[]>('experienceTips') ?? []) {
+          if (!tip || tip.status === 'retired') continue;
+          rememberSource({
+            id: 'tip:' + tip.id,
+            kind: 'note',
+            sourceType: 'tip',
+            sourceId: tip.id,
+            content: [tip.title, `适用情况：${tip.when}`, `做法：${tip.how}`, tip.notes]
+              .filter(Boolean)
+              .join('\n'),
+            sourceKind: 'practical-tip',
+            grounding: 'inferred',
+            confidence: 0.65,
+            importance: 0.75,
+            at: tip.createdAt,
+            meta: {
+              sourceUpdatedAt: tip.updatedAt,
+              ...(tip.package && tip.package !== '*' ? { package: tip.package } : {}),
+              verifiedProcedure: false,
+              evidence: tip.evidenceSummary ?? [],
+            },
+            protected: false,
+          });
+        }
+      }
+      if (notebookScan) {
+        scannedTypes.add('notebook');
+        for (const n of this.store.db
+          .prepare(
+            'SELECT * FROM notebook_documents WHERE deleted=0 AND (managed=0 OR revision<>generatedRevision)',
+          )
+          .all() as any[]) {
+          let content = n.content,
+            sourceKind = n.editor === 'external' ? 'agent-notebook' : 'owner-notebook';
+          if (n.managed) {
+            if (n.path.startsWith('topics/'))
+              content = content.replace(
+                /<!-- phone-life:links:start -->[\s\S]*?<!-- phone-life:links:end -->/g,
+                '',
+              );
+            else if (n.generatedContent) {
+              const generated = new Set(
+                n.generatedContent.split(/\r?\n/).map((line: string) => line.trim()),
+              );
+              content = content
+                .split(/\r?\n/)
+                .filter((line: string) => !generated.has(line.trim()))
+                .join('\n');
+            } else if (sourceKind === 'owner-notebook') sourceKind = 'mixed-notebook';
+          }
+          const owner = sourceKind === 'owner-notebook';
+          rememberSource({
+            id: 'note:' + hash(n.pathKey),
+            kind: 'note',
+            sourceType: 'notebook',
+            sourceId: n.pathKey,
+            content: n.title + '\n' + content,
+            sourceKind,
+            grounding: owner ? 'reported' : 'inferred',
+            confidence: owner ? 0.85 : 0.65,
+            importance: 0.8,
+            at: n.updatedAt,
+            meta: {
+              sourceUpdatedAt: n.updatedAt,
+              path: n.path,
+              sourceRevision: n.revision,
+              ownerEdited: owner,
+            },
+            protected: true,
+          });
+        }
+      }
+      // Only bounded new + recent archive rows are decoded each turn, including
+      // updates to an in-flight command whose stable sequence did not change.
+      if (livedScan) {
+        const cursor = this.store.get<number>('cognitiveMomentCursorV1') ?? 0;
+        const old = this.store.db
+          .prepare('SELECT seq,value FROM lived_moments WHERE seq>? ORDER BY seq LIMIT 128')
+          .all(cursor) as any[];
+        const recent = this.store.db
+          .prepare('SELECT seq,value FROM lived_moments ORDER BY seq DESC LIMIT 128')
+          .all() as any[];
+        const convPersonById = new Map(
+          this.store.conversations().map((c) => [c.id, c.personId] as const),
         );
-        if (personId && recentSeqs.has(r.seq)) {
-          recentPersonLinks.push(['moment:' + m.id, 'person:' + personId]);
-        }
-      }
-      if (old.length) this.store.set('cognitiveMomentCursorV1', Math.max(...old.map((r) => r.seq)));
-      for (const [momentId, personNodeId] of recentPersonLinks) {
-        if (existing.has(momentId) && existing.has(personNodeId)) {
-          this.link(
-            momentId,
-            personNodeId,
-            'about-person',
-            0.8,
-            '已有会话账本的人物关联，不是新的账号证明',
-            [momentId, personNodeId],
+        const peopleSet = new Set((people ?? []).map((p) => p.id));
+        const recentSeqs = new Set(recent.map((r) => r.seq));
+        const recentPersonLinks: Array<[string, string]> = [];
+        for (const r of new Map([...old, ...recent].map((r) => [r.seq, r])).values()) {
+          const m = JSON.parse(r.value) as LivedMoment,
+            isAction = m.kind === 'action',
+            candidate = m.threadId ? convPersonById.get(m.threadId) : undefined,
+            personId = candidate && peopleSet.has(candidate) ? candidate : undefined;
+          const engaged =
+            isAction &&
+            m.commandAcknowledged === true &&
+            m.dispatched !== false &&
+            m.participation === true &&
+            ['watch', 'listen_media', 'read_attachment'].includes(m.actionKind ?? '');
+          const engagement = engaged
+            ? 'participation'
+            : isAction && m.commandAcknowledged && m.dispatched !== false
+              ? 'choice'
+              : isAction
+                ? 'attempt'
+                : 'exposure';
+          const passiveSwipe = isAction && m.actionKind === 'swipe' && !engaged;
+          const sceneExcerpt =
+            !m.messages?.length && m.kind !== 'chat-reading' && m.scene?.text
+              ? text(m.scene.text, 240)
+              : '';
+          this.putSource(
+            {
+              id: 'moment:' + m.id,
+              kind: 'episode',
+              sourceType: 'moment',
+              sourceId: m.id,
+              content: json({
+                at: m.at,
+                title: m.title,
+                action: m.actionKind,
+                text: m.text,
+                ...(sceneExcerpt ? { seen: sceneExcerpt } : {}),
+                intent: m.reason,
+                stage: m.stage,
+                dispatched: m.dispatched,
+                commandAcknowledged: m.commandAcknowledged,
+                messages: m.messages,
+                outcome: m.outcome,
+                goal: m.goal,
+                rest: m.rest,
+                note: m.note,
+              }),
+              sourceKind: isAction ? 'command-record' : m.source,
+              grounding: isAction
+                ? 'command'
+                : ['same-brain-vision', 'model-decision'].includes(m.source)
+                  ? 'inferred'
+                  : 'observed',
+              confidence:
+                isAction || m.source === 'runtime-record'
+                  ? 1
+                  : ['same-brain-vision', 'model-decision'].includes(m.source)
+                    ? 0.6
+                    : 0.75,
+              importance: engaged ? 0.7 : passiveSwipe ? 0.25 : m.text ? 0.6 : 0.4,
+              at: m.at,
+              meta: {
+                ...(m.rest ? { sourceUpdatedAt: m.rest.resumedAt ?? m.at } : {}),
+                personIds: personId ? [personId] : [],
+                package: m.package,
+                threadId: m.threadId,
+                title: m.title,
+                stage: m.stage,
+                dispatched: m.dispatched,
+                commandAcknowledged: m.commandAcknowledged,
+                actionKind: m.actionKind,
+                engaged,
+                participation: engaged,
+                engagement,
+                networkDeliveryVerified: false,
+              },
+              protected: true,
+            },
+            syncState,
           );
-        }
-      }
-    }
-    for (const row of this.store.db
-      .prepare(
-        "SELECT id,revision FROM cognitive_nodes WHERE sourceType='memory' AND grounding='summary'",
-      )
-      .all() as { id: string; revision: number }[]) {
-      const linkKey = `${row.id}:${row.revision}`;
-      if (this.linkedSummaryRevs.has(linkKey)) continue;
-      const prevMissing = this.pendingSummaryMissing.get(linkKey);
-      if (prevMissing) {
-        let hasNew = false;
-        for (const mid of prevMissing) {
-          if (existing.has(mid)) {
-            hasNew = true;
-            break;
+          if (personId && recentSeqs.has(r.seq)) {
+            recentPersonLinks.push(['moment:' + m.id, 'person:' + personId]);
           }
         }
-        if (!hasNew) continue;
-      }
-      const n = this.get(row.id)!;
-      const evidence = String(n.meta.originalEvidence ?? '');
-      const refs = evidence.startsWith('lived-day:')
-        ? (evidence.split('sources:')[1] ?? '').split(',').map((id) => 'moment:' + id.trim())
-        : evidence.startsWith('compressed evidence:')
-          ? evidence
-              .slice('compressed evidence:'.length)
-              .split(',')
-              .map((id) => 'memory:' + id.trim())
-          : [];
-      const alreadyLinked = new Set(
-        (
-          this.store.db
-            .prepare('SELECT sourceId FROM cognitive_sources WHERE nodeId=? AND revision=?')
-            .all(row.id, row.revision) as Array<{ sourceId: string }>
-        ).map((x) => x.sourceId),
-      );
-      const missing = new Set<string>();
-      for (const sourceId of refs) {
-        if (!sourceId || sourceId === 'moment:' || sourceId === 'memory:' || sourceId === n.id)
-          continue;
-        if (existing.has(sourceId)) {
-          if (!alreadyLinked.has(sourceId)) {
-            this.store.db
-              .prepare(
-                'INSERT OR IGNORE INTO cognitive_sources(nodeId,revision,sourceId,sourceHash,sourceRevision) VALUES(?,?,?,?,?)',
-              )
-              .run(n.id, n.revision, sourceId, '', 0);
-            alreadyLinked.add(sourceId);
+        if (old.length) this.store.set('cognitiveMomentCursorV1', Math.max(...old.map((r) => r.seq)));
+        for (const [momentId, personNodeId] of recentPersonLinks) {
+          if (existing.has(momentId) && existing.has(personNodeId)) {
+            this.link(
+              momentId,
+              personNodeId,
+              'about-person',
+              0.8,
+              '已有会话账本的人物关联，不是新的账号证明',
+              [momentId, personNodeId],
+            );
           }
-        } else {
-          missing.add(sourceId);
         }
       }
-      if (missing.size === 0) {
-        this.linkedSummaryRevs.add(linkKey);
-        this.pendingSummaryMissing.delete(linkKey);
-      } else {
-        this.pendingSummaryMissing.set(linkKey, missing);
-      }
-    }
-    for (const [sourceType, ids] of seen) {
-      for (const id of existingByType.get(sourceType) ?? [])
-        if (!ids.has(id)) {
-          this.erase(id, false);
-          this.memoryDigestCache.delete(id);
-          syncState.mutated = true;
+      if (
+        fullScan ||
+        memFullScan ||
+        livedScan ||
+        newSummaryInserted ||
+        this.pendingSummaryMissing.size > 0 ||
+        (syncState.mutated && !memIncScan)
+      ) {
+        for (const row of this.store.db
+          .prepare(
+            "SELECT id,revision FROM cognitive_nodes WHERE sourceType='memory' AND grounding='summary'",
+          )
+          .all() as { id: string; revision: number }[]) {
+          const linkKey = `${row.id}:${row.revision}`;
+          if (this.linkedSummaryRevs.has(linkKey)) continue;
+          const prevMissing = this.pendingSummaryMissing.get(linkKey);
+          if (prevMissing) {
+            let hasNew = false;
+            for (const mid of prevMissing) {
+              if (existing.has(mid)) {
+                hasNew = true;
+                break;
+              }
+            }
+            if (!hasNew) continue;
+          }
+          const n = this.get(row.id)!;
+          const evidence = String(n.meta.originalEvidence ?? '');
+          const refs = evidence.startsWith('lived-day:')
+            ? (evidence.split('sources:')[1] ?? '').split(',').map((id) => 'moment:' + id.trim())
+            : evidence.startsWith('compressed evidence:')
+              ? evidence
+                  .slice('compressed evidence:'.length)
+                  .split(',')
+                  .map((id) => 'memory:' + id.trim())
+              : [];
+          const alreadyLinked = new Set(
+            (
+              this.store.db
+                .prepare('SELECT sourceId FROM cognitive_sources WHERE nodeId=? AND revision=?')
+                .all(row.id, row.revision) as Array<{ sourceId: string }>
+            ).map((x) => x.sourceId),
+          );
+          const missing = new Set<string>();
+          for (const sourceId of refs) {
+            if (!sourceId || sourceId === 'moment:' || sourceId === 'memory:' || sourceId === n.id)
+              continue;
+            if (existing.has(sourceId)) {
+              if (!alreadyLinked.has(sourceId)) {
+                this.store.db
+                  .prepare(
+                    'INSERT OR IGNORE INTO cognitive_sources(nodeId,revision,sourceId,sourceHash,sourceRevision) VALUES(?,?,?,?,?)',
+                  )
+                  .run(n.id, n.revision, sourceId, '', 0);
+                alreadyLinked.add(sourceId);
+              }
+            } else {
+              missing.add(sourceId);
+            }
+          }
+          if (missing.size === 0) {
+            this.linkedSummaryRevs.add(linkKey);
+            this.pendingSummaryMissing.delete(linkKey);
+          } else {
+            this.pendingSummaryMissing.set(linkKey, missing);
+          }
         }
-    }
-    // Handle an entirely removed source category (e.g. last person/note deleted).
-    for (const type of [
-      'memory',
-      'journal',
-      'person',
-      'procedure',
-      'tip',
-      ...(table(this.store, 'notebook_documents') ? ['notebook'] : []),
-    ])
-      if (!seen.has(type)) {
-        for (const id of existingByType.get(type) ?? []) {
-          this.erase(id, false);
-          this.memoryDigestCache.delete(id);
-          syncState.mutated = true;
-        }
       }
-    if (!this.syncedOnce || syncState.mutated) {
-      this.store.db.exec(
-        "UPDATE cognitive_nodes AS topic SET status=CASE WHEN EXISTS(SELECT 1 FROM cognitive_links l JOIN cognitive_nodes source ON source.id=l.a WHERE l.b=topic.id AND l.kind='about-topic' AND l.weight>0 AND source.status IN ('active','contested')) THEN 'active' ELSE 'archived' END WHERE topic.sourceType='topic'",
-      );
-    }
-    this.syncedOnce = true;
-    this.lastSyncForce = this.lastSyncForce || force;
-    this.lastSyncSourceSig = this.syncSourceSig();
-    this.lastSync = this.now();
-    this.store.db.exec('RELEASE cog_sync');
+      if (needDeletionMap) {
+        for (const [sourceType, ids] of seen) {
+          if (!scannedTypes.has(sourceType)) continue;
+          for (const id of existingByType.get(sourceType) ?? [])
+            if (!ids.has(id)) {
+              this.erase(id, false);
+              this.memoryDigestCache.delete(id);
+              syncState.mutated = true;
+            }
+        }
+        // Handle an entirely removed source category (e.g. last person/note deleted).
+        for (const type of scannedTypes)
+          if (!seen.has(type)) {
+            for (const id of existingByType.get(type) ?? []) {
+              this.erase(id, false);
+              this.memoryDigestCache.delete(id);
+              syncState.mutated = true;
+            }
+          }
+      }
+      if (!this.syncedOnce || syncState.mutated || linksChanged) {
+        const topicUpd = this.store.db
+          .prepare(
+            `UPDATE cognitive_nodes AS topic
+             SET status=CASE
+               WHEN EXISTS(
+                 SELECT 1 FROM cognitive_links l JOIN cognitive_nodes source ON source.id=l.a
+                 WHERE l.b=topic.id AND l.kind='about-topic' AND l.weight>0 AND source.status IN ('active','contested')
+               ) THEN 'active' ELSE 'archived' END
+             WHERE topic.sourceType='topic'
+               AND topic.status <> CASE
+                 WHEN EXISTS(
+                   SELECT 1 FROM cognitive_links l JOIN cognitive_nodes source ON source.id=l.a
+                   WHERE l.b=topic.id AND l.kind='about-topic' AND l.weight>0 AND source.status IN ('active','contested')
+                 ) THEN 'active' ELSE 'archived' END`,
+          )
+          .run();
+        if (Number(topicUpd.changes) > 0) this.invalidateNodeCache();
+      }
+      this.syncedOnce = true;
+      this.syncCacheValid = true;
+      this.lastSyncForce = this.lastSyncForce || force;
+      this.lastSyncDataVer = this.dataVersion();
+      this.lastMemoriesInsVer = this.cogVer('memories_ins');
+      this.lastMemoriesMutVer = this.cogVer('memories_mut');
+      this.lastJournalVer = this.cogVer('journal');
+      this.lastLivedMomentsVer = this.cogVer('lived_moments');
+      this.lastNotebookVer = this.cogVer('notebook_documents');
+      this.lastLinksVer = this.cogVer('links');
+      this.lastKvDigest = kvDigest;
+      this.lastSyncSourceSig = this.syncSourceSig(kvDigest);
+      this.lastSync = this.now();
+      this.pruneCognitiveQueue();
+      this.store.db.exec('RELEASE cog_sync');
     } catch (error) {
       this.linkedSummaryRevs.clear();
       this.pendingSummaryMissing.clear();
+      this.invalidateSyncCache();
       this.store.db.exec('ROLLBACK TO cog_sync; RELEASE cog_sync');
       throw error;
     }
+  }
+  /** 老化裁剪积压的普通 episode 待反思队列，保留高显著性、来源已变更及非 episode 节点。 */
+  pruneCognitiveQueue(maxRows = 600, staleEpisodeDays = 7): number {
+    const total = Number(
+      (this.store.db.prepare('SELECT COUNT(*) n FROM cognitive_queue').get() as { n: number } | undefined)
+        ?.n ?? 0,
+    );
+    if (total <= maxRows) return 0;
+    let removed = 0;
+    // 1. 清理已失效或已归档且非 sourceChanged 的节点
+    const dead = this.store.db
+      .prepare(
+        `DELETE FROM cognitive_queue
+         WHERE nodeId NOT IN (
+           SELECT id FROM cognitive_nodes
+           WHERE (status='active' AND kind<>'topic')
+              OR (status='archived' AND COALESCE(json_extract(meta,'$.sourceChanged'),0)=1)
+         )`,
+      )
+      .run();
+    removed += Number(dead.changes);
+
+    // 2. 清理超期低显著性的普通 episode 流水
+    const cutoffIso = new Date(this.now() - staleEpisodeDays * DAY).toISOString();
+    const stale = this.store.db
+      .prepare(
+        `DELETE FROM cognitive_queue
+         WHERE nodeId IN (
+           SELECT q.nodeId FROM cognitive_queue q
+           JOIN cognitive_nodes n ON n.id = q.nodeId
+           WHERE n.kind = 'episode'
+             AND q.salience < 0.7
+             AND q.at < ?
+             AND COALESCE(json_extract(n.meta,'$.sourceChanged'),0) <> 1
+         )`,
+      )
+      .run(cutoffIso);
+    removed += Number(stale.changes);
+
+    // 3. 若仍超上限，仅按显著性从低到高、时间从早到晚裁剪多余的普通 episode
+    const remaining = total - removed;
+    if (remaining > maxRows) {
+      const excess = remaining - maxRows;
+      const trimmed = this.store.db
+        .prepare(
+          `DELETE FROM cognitive_queue
+           WHERE nodeId IN (
+             SELECT q.nodeId FROM cognitive_queue q
+             JOIN cognitive_nodes n ON n.id = q.nodeId
+             WHERE n.kind = 'episode'
+               AND COALESCE(json_extract(n.meta,'$.sourceChanged'),0) <> 1
+             ORDER BY q.salience ASC, q.at ASC
+             LIMIT ?
+           )`,
+        )
+        .run(excess);
+      removed += Number(trimmed.changes);
+    }
+    return removed;
   }
   private metaView(meta: Record<string, any>) {
     const out: Record<string, any> = {};
@@ -1196,6 +1604,7 @@ export class CognitiveMemory {
       signal?.throwIfAborted();
       if (vectors.length !== rows.length || vectors.some((v) => !this.validVector(v)))
         throw Error('本地语义向量维度或数值无效');
+      const written: Array<{ id: string; hash: string; vector: Float32Array }> = [];
       this.store.db.exec('BEGIN IMMEDIATE');
       try {
         for (let i = 0; i < rows.length; i++) {
@@ -1203,15 +1612,27 @@ export class CognitiveMemory {
           if (!n || n.hash !== rows[i].hash || !['active', 'contested'].includes(n.status))
             continue;
           const vector = Float32Array.from(vectors[i]);
-          this.store.db
+          const vecRes = this.store.db
             .prepare(
               'INSERT INTO cognitive_vectors VALUES(?,?,?,?,?) ON CONFLICT(nodeId,modelKey) DO UPDATE SET hash=excluded.hash,dimensions=excluded.dimensions,vector=excluded.vector',
             )
             .run(n.id, modelKey, n.hash, vector.length, Buffer.from(vector.buffer));
+          if (Number(vecRes.changes) > 0) written.push({ id: n.id, hash: n.hash, vector });
         }
         this.store.db.exec('COMMIT');
+        if (written.length > 0) {
+          this.expectedVectorVer += written.length;
+          if (
+            this.cachedVectors &&
+            this.cachedVectorsKey === modelKey &&
+            !this.dirtyVectorsOverflow
+          ) {
+            for (const w of written) this.upsertCachedVector(w.id, w.hash, w.vector);
+          }
+        }
       } catch (e) {
         this.store.db.exec('ROLLBACK');
+        this.invalidateVectorCache();
         throw e;
       }
       this.lastError = '';
@@ -1292,7 +1713,14 @@ export class CognitiveMemory {
     const { all: cachedNodes, byId: cachedById } = this.loadActiveNodes();
     const queryTerms = q ? terms(q) : [];
     const goalTerms = context.goal ? terms(context.goal) : [];
-    const direct: Array<{ n: CognitiveNode; lowerText: string; l: number; s: number; base: number }> = [];
+    const direct: Array<{
+      n: CognitiveNode;
+      lowerText: string;
+      baseAtMs: number;
+      l: number;
+      s: number;
+    }> = [];
+    const topFrontier: Array<{ id: string; base: number }> = [];
     let maxSemantic = 0;
     for (const entry of cachedNodes) {
       const n = entry.node;
@@ -1300,24 +1728,25 @@ export class CognitiveMemory {
       const l = queryTerms.length ? Math.min(1, lexicalPrepared(queryTerms, entry.lowerText) * 0.22) : 0;
       const s = semantic.get(n.id) ?? 0;
       if (s > maxSemantic) maxSemantic = s;
-      direct.push({ n, lowerText: entry.lowerText, l, s, base: l + s });
+      direct.push({ n, lowerText: entry.lowerText, baseAtMs: entry.baseAtMs, l, s });
+      if (l > 0 || s > 0.68) {
+        const base = l + s;
+        if (topFrontier.length < 8 || base > topFrontier[topFrontier.length - 1].base) {
+          let pos = topFrontier.length;
+          while (pos > 0 && base > topFrontier[pos - 1].base) pos--;
+          topFrontier.splice(pos, 0, { id: n.id, base });
+          if (topFrontier.length > 8) topFrontier.pop();
+        }
+      }
     }
-    direct.sort((a, b) => b.base - a.base);
     const graph = new Map<string, number>(),
       updatedSources = new Set<string>();
-    let frontier = direct
-      .filter((v) => v.l > 0 || v.s > 0.68)
-      .slice(0, 8)
-      .map((v) => ({ id: v.n.id, weight: 1 }));
+    let frontier = topFrontier.map((v) => ({ id: v.id, weight: 1 }));
     const visited = new Set(frontier.map((v) => v.id));
     for (let hop = 0; hop < 2; hop++) {
       const next: typeof frontier = [];
       for (const f of frontier) {
-        const versions = this.store.db
-          .prepare(
-            "SELECT DISTINCT n.id,n.revision,n.status FROM cognitive_sources s JOIN cognitive_nodes n ON n.id=s.nodeId WHERE s.sourceId=? ORDER BY CASE n.status WHEN 'active' THEN 0 WHEN 'contested' THEN 1 ELSE 2 END,n.revision DESC LIMIT 8",
-          )
-          .all(f.id) as any[];
+        const versions = this.sourcesBySourceStmt.all(f.id) as any[];
         for (const n of versions) {
           const target = cachedById.get(n.id)?.node ?? this.get(n.id);
           if (!target || !this.matchesContext(target, context)) continue;
@@ -1329,11 +1758,7 @@ export class CognitiveMemory {
             next.push({ id: n.id, weight: w });
           }
         }
-        const edges = this.store.db
-          .prepare(
-            "SELECT a,b,weight FROM (SELECT a,b,weight FROM cognitive_links WHERE a=? AND weight>0 AND kind IN ('related','causal','about-person','about-topic','supersedes') UNION ALL SELECT a,b,weight FROM cognitive_links WHERE b=? AND weight>0 AND kind IN ('related','causal','about-person','about-topic','supersedes')) ORDER BY weight DESC LIMIT 8",
-          )
-          .all(f.id, f.id) as any[];
+        const edges = this.linksByNodeStmt.all(f.id, f.id) as any[];
         for (const e of edges) {
           const id = e.a === f.id ? e.b : e.a;
           const target = cachedById.get(id)?.node ?? this.get(id);
@@ -1349,10 +1774,7 @@ export class CognitiveMemory {
       frontier = next;
     }
     const semanticFloor = Math.max(0.68, maxSemantic - 0.035);
-    const accessRows = this.store.db
-      .prepare('SELECT nodeId,at,count FROM cognitive_access')
-      .all() as Array<{ nodeId: string; at: string; count: number }>;
-    const accessMap = new Map(accessRows.map((r) => [r.nodeId, r]));
+    const accessMap = this.loadAccessMap();
     const nowMs = this.now();
     interface ScoredCandidate {
       n: CognitiveNode;
@@ -1364,14 +1786,13 @@ export class CognitiveMemory {
       g: number;
     }
     const scoredCandidates: ScoredCandidate[] = [];
-    for (const { n, lowerText, l, s } of direct) {
+    for (const { n, lowerText, baseAtMs, l, s } of direct) {
       if (n.kind === 'topic') continue;
       const g = graph.get(n.id) ?? 0;
       if (q && l <= 0 && s < semanticFloor && g <= 0) continue;
       const access = accessMap.get(n.id);
-      const baseAt = n.sourceType === 'derived' ? n.updatedAt : (n.meta.sourceUpdatedAt ?? n.at);
-      const parsedAccess = access?.at ? Date.parse(access.at) : Number.NaN;
-      const parsedBase = Date.parse(baseAt);
+      const parsedAccess = access ? access.atMs : Number.NaN;
+      const parsedBase = baseAtMs;
       const latestAt =
         Number.isFinite(parsedAccess) && Number.isFinite(parsedBase)
           ? Math.max(parsedAccess, parsedBase)
@@ -1408,11 +1829,14 @@ export class CognitiveMemory {
     }
     scoredCandidates.sort((a, b) => b.score - a.score);
     // Diverse memory types share one explicit context budget.
-    const groups = new Map<string, ScoredCandidate[]>();
+    const groups = new Map<string, { list: ScoredCandidate[]; idx: number }>();
     for (const h of scoredCandidates) {
-      const grp = groups.get(h.n.kind) ?? [];
-      grp.push(h);
-      groups.set(h.n.kind, grp);
+      let grp = groups.get(h.n.kind);
+      if (!grp) {
+        grp = { list: [], idx: 0 };
+        groups.set(h.n.kind, grp);
+      }
+      grp.list.push(h);
     }
     const materialize = (cand: ScoredCandidate): CognitiveHit => {
       const { n, score, s, l, time, c, g } = cand;
@@ -1443,10 +1867,14 @@ export class CognitiveMemory {
     };
     const selected: CognitiveHit[] = [];
     let budget = this.configuration().contextChars;
-    while (groups.size && selected.length < Math.min(30, Math.max(1, limit)))
+    const maxSelected = Math.min(30, Math.max(1, limit));
+    while (groups.size && selected.length < maxSelected && budget >= 280)
       for (const [kind, group] of groups) {
-        const cand = group.shift()!;
-        if (!group.length) groups.delete(kind);
+        const cand = group.list[group.idx++];
+        if (group.idx >= group.list.length) groups.delete(kind);
+        const minTextLen = cand.n.text.length <= 720 ? cand.n.text.length : 160;
+        const minHitChars = 250 + cand.n.id.length + cand.n.hash.length + minTextLen;
+        if (minHitChars > budget) continue;
         const h = materialize(cand);
         const size = json(h).length;
         if (size <= budget) {
@@ -1454,7 +1882,7 @@ export class CognitiveMemory {
           selected.push(h);
           if (trackAccess) this.activate(h.id);
         }
-        if (selected.length >= limit) break;
+        if (selected.length >= limit || budget < 280) break;
       }
     if (trackAccess) this.recalledIds = selected.map((n) => n.id);
     memoryMetric(this.store, 'retrieval', started, selected.length, json(selected).length, cold);
@@ -1527,8 +1955,7 @@ export class CognitiveMemory {
       if (!this.matchesContext(n, context)) continue;
 
       const samePackage = typeof n.meta.package === 'string' && n.meta.package === exclude.currentPackage;
-      const baseAt = n.sourceType === 'derived' ? n.updatedAt : (n.meta.sourceUpdatedAt ?? n.at);
-      const age = nowMs - Date.parse(baseAt);
+      const age = nowMs - entry.baseAtMs;
       const effectiveMinAge =
         n.sourceKind === 'browse-impression' && !samePackage
           ? Math.min(minAgeMs, 5 * 60_000)
@@ -1598,15 +2025,22 @@ export class CognitiveMemory {
     return (start ? '…' : '') + content.slice(start, start + max);
   }
   private activate(id: string) {
-    const old = this.store.db
-      .prepare('SELECT at,count FROM cognitive_access WHERE nodeId=?')
-      .get(id) as any;
-    if (old && this.now() - Date.parse(old.at) < 6 * 3600000) return;
-    this.store.db
+    const cache = this.loadAccessMap();
+    const old = cache.get(id);
+    const nowMs = this.now();
+    if (old && nowMs - old.atMs < 6 * 3600000) return;
+    const at = new Date(nowMs).toISOString();
+    const res = this.store.db
       .prepare(
         'INSERT INTO cognitive_access VALUES(?,?,1) ON CONFLICT(nodeId) DO UPDATE SET at=excluded.at,count=count+1',
       )
-      .run(id, new Date(this.now()).toISOString());
+      .run(id, at);
+    if (Number(res.changes) > 0) {
+      this.expectedAccessVer += Number(res.changes);
+      if (!this.dirtyAccessOverflow) {
+        cache.set(id, { at, atMs: nowMs, count: (old?.count ?? 0) + 1 });
+      }
+    }
   }
   private currentSources(id: string, revision: number) {
     return (
@@ -1618,13 +2052,7 @@ export class CognitiveMemory {
     ).map((r) => r.sourceId);
   }
   private sources(id: string) {
-    return (
-      this.store.db
-        .prepare(
-          'SELECT DISTINCT sourceId FROM cognitive_sources WHERE nodeId=? ORDER BY sourceId LIMIT 32',
-        )
-        .all(id) as { sourceId: string }[]
-    ).map((r) => r.sourceId);
+    return (this.sourcesByNodeStmt.all(id) as { sourceId: string }[]).map((r) => r.sourceId);
   }
   private origin(n: CognitiveNode) {
     if (n.sourceType === 'journal')
@@ -2203,11 +2631,20 @@ export class CognitiveMemory {
       digest = hash(json([node.text, meta, revision]));
     this.store.db.exec('SAVEPOINT cognitive_archive');
     try {
-      this.store.db
+      const archUpd = this.store.db
         .prepare(
           'UPDATE cognitive_nodes SET status=?,revision=?,hash=?,meta=?,updatedAt=? WHERE id=?',
         )
         .run(archived ? 'archived' : 'active', revision, digest, json(meta), at, id);
+      this.noteNodeWrite(id, archUpd.changes);
+      if (this.syncCacheValid) {
+        this.cachedExisting.set(id, {
+          hash: digest,
+          status: archived ? 'archived' : 'active',
+          revision,
+          sourceType: node.sourceType,
+        });
+      }
       this.store.db
         .prepare(
           'INSERT INTO cognitive_sources SELECT nodeId,?,sourceId,sourceHash,sourceRevision FROM cognitive_sources WHERE nodeId=? AND revision=?',
@@ -2229,6 +2666,7 @@ export class CognitiveMemory {
       this.store.db.exec('RELEASE cognitive_archive');
       return { node: this.get(id) };
     } catch (error) {
+      this.invalidateSyncCache();
       this.store.db.exec('ROLLBACK TO cognitive_archive; RELEASE cognitive_archive');
       throw error;
     }
@@ -2316,7 +2754,7 @@ export class CognitiveMemory {
       actor,
     };
     const digest = hash(json([content, sourceIds, meta, revision]));
-    this.store.db
+    const deriveWrite = this.store.db
       .prepare(
         `INSERT INTO cognitive_nodes(id,kind,sourceType,sourceId,text,sourceKind,grounding,confidence,importance,status,revision,at,updatedAt,hash,meta,protected) VALUES(?,'belief','derived',? ,? ,?,?,?,?,'active',?,?,?,?,?,0) ON CONFLICT(id) DO UPDATE SET text=excluded.text,sourceKind=excluded.sourceKind,grounding=excluded.grounding,confidence=excluded.confidence,importance=excluded.importance,revision=excluded.revision,updatedAt=excluded.updatedAt,hash=excluded.hash,meta=excluded.meta,status='active'`,
       )
@@ -2334,6 +2772,10 @@ export class CognitiveMemory {
         digest,
         json(meta),
       );
+    this.noteNodeWrite(id, deriveWrite.changes);
+    if (this.syncCacheValid) {
+      this.cachedExisting.set(id, { hash: digest, status: 'active', revision, sourceType: 'derived' });
+    }
     for (const sourceId of sourceIds)
       this.store.db
         .prepare(
@@ -2381,9 +2823,18 @@ export class CognitiveMemory {
           other.text !== content
         ) {
           if (actor === 'owner') {
-            this.store.db
+            const supUpd = this.store.db
               .prepare("UPDATE cognitive_nodes SET status='superseded' WHERE id=?")
               .run(other.id);
+            this.noteNodeWrite(other.id, supUpd.changes);
+            if (this.syncCacheValid) {
+              this.cachedExisting.set(other.id, {
+                hash: other.hash,
+                status: 'superseded',
+                revision: other.revision,
+                sourceType: other.sourceType,
+              });
+            }
             this.invalidateDependents(other.id, other.hash, true);
             this.link(
               id,
@@ -2399,9 +2850,16 @@ export class CognitiveMemory {
               )
               .run(id, other.id, other.id, id);
           } else {
-            this.store.db
+            const conUpd = this.store.db
               .prepare("UPDATE cognitive_nodes SET status='contested' WHERE id IN (?,?)")
               .run(id, other.id);
+            if (Number(conUpd.changes) > 0) this.invalidateNodeCache();
+            if (this.syncCacheValid) {
+              const curEntry = this.cachedExisting.get(id);
+              if (curEntry) curEntry.status = 'contested';
+              const othEntry = this.cachedExisting.get(other.id);
+              if (othEntry) othEntry.status = 'contested';
+            }
             this.link(
               id,
               other.id,
@@ -2472,6 +2930,7 @@ export class CognitiveMemory {
       this.store.db.exec('RELEASE cognitive_revise');
       return { node };
     } catch (error) {
+      this.invalidateSyncCache();
       this.store.db.exec('ROLLBACK TO cognitive_revise; RELEASE cognitive_revise');
       throw error;
     }
@@ -2574,8 +3033,15 @@ export class CognitiveMemory {
           this.store.db
             .prepare('INSERT OR REPLACE INTO cognitive_tombstones VALUES(?,?)')
             .run(nodeId, erasedAt);
-        this.store.db.prepare('DELETE FROM cognitive_nodes WHERE id=?').run(nodeId);
+        const delRes = this.store.db.prepare('DELETE FROM cognitive_nodes WHERE id=?').run(nodeId);
+        this.noteNodeWrite(nodeId, delRes.changes);
+        if (this.syncCacheValid) {
+          this.cachedExisting.delete(nodeId);
+          if (tombstone) this.cachedTombstones.add(nodeId);
+        }
       }
+      this.invalidateVectorCache();
+      this.dirtyAccessOverflow = true;
       for (const l of this.store.db
         .prepare('SELECT a,b,kind,sources FROM cognitive_links')
         .all() as any[])
@@ -2591,6 +3057,7 @@ export class CognitiveMemory {
       this.store.db.exec('COMMIT');
     } catch (e) {
       this.store.db.exec('ROLLBACK');
+      this.invalidateSyncCache();
       throw e;
     }
     this.queryCache.clear();
@@ -2796,6 +3263,10 @@ export class CognitiveMemory {
     this.queryCache.clear();
     this.pendingSummaryMissing.clear();
     this.recalledIds = [];
+    this.invalidateVectorCache();
+    this.invalidateNodeCache();
+    this.dirtyAccessOverflow = true;
+    this.syncCacheValid = false;
     this.embeddingInstance?.close();
     if (this.embeddingFactory) this.embeddingInstance = undefined;
   }

@@ -162,6 +162,13 @@ export class RuntimeCognitionMaintenance {
     await this.indexingTask;
   }
 
+  hasPendingSlowMindWork(): boolean {
+    return (
+      this.fastActionBuffer.length >= 4 ||
+      this.fastActionBuffer.some((entry) => (entry.incomingMessages?.length ?? 0) > 0)
+    );
+  }
+
   queue(): void {
     if (
       this.deps.isDisposed() ||
@@ -371,7 +378,7 @@ export class RuntimeCognitionMaintenance {
     try {
       const prompt =
         `你是${c.companionName}。刚才你连续用“快手行动”完成了以下几步操作（期间没有写慢思考）。请作为同一个脑，用自然简短的白话复盘这一小段经历，除了记下真正重要的承诺和长期事实外，也多留意刚刚有没有冒出好玩的新发现、怪梗、想尝试的新玩法或好奇念头（顺手记进 curiosity 或 memories 的 interest）；只在真正冒出明显不同、值得跨应用再挖的新好奇或新角度时才填 curiosity（别每次常规操作都新建种子；若只是 activeCuriosities 里已有话题的延伸，直接填它的原 id）；如果刚才用上了 activeSkills 里的某条技能，顺带在 skillsEvaluated 里评估它帮没帮上忙（helped:true/false），若流程已成熟高频且稳定，也可给 skillProposal 带上 domain 与声明式 macro（params + steps: launch/tap_text/tap_and_type/scroll_until_text/scroll/key/wait）。没有特别重要的就省略，宁缺毋滥。\n` +
-        '注意：1) 遇到“我答应去做但还没做完的事”（如去通过好友申请、去回某人），才写进 plan（status:"active"），已有同类待办则用原 id 更新，真正做完再标 completed；普通随手逛逛、突发奇想不需要建严肃待办，用 curiosity 就够了；2) 写 factUpdates 只记录长期稳定的事实（人物关系、App 使用前提、固定习惯），不要把“草稿还在输入框/尚未确认发送/正在等回复”这类瞬时步骤写进事实表；且务必分清主客体方向（“对方发来申请待我通过”与“我发申请等对方通过”绝不混淆），把关键状态直接写进 object；3) recentTurns 若带 chatTitle / incomingMessages（聊天里对方刚发的原文），里面若有他人教你的实用技巧、应用使用前提、排障方法（如联网/代理/操作窍门）或重要偏好，由你自己判断是否值得长期记住——觉得有用就按性质记进 skillProposal（跨应用或联网前提可设 package:"*"）、factUpdates 或 coreMemoryEdits，普通闲聊和表情梗不必硬记；4) 摸索出某个 App 专属手势或按钮用法（如单击/双击/长按图标的效果）时，按该 App 实际包名记进 skillProposal（别笼统写成 "*"），方便以后同类新软件参考迁移又不混淆各 App 差异。\n' +
+        '注意：1) 遇到“我答应去做但还没做完的事”（如去通过好友申请、去回某人），才写进 plan（status:"active"），已有同类待办则用原 id 更新，真正做完再标 completed；普通随手逛逛、突发奇想不需要建严肃待办，用 curiosity 就够了；2) 写 factUpdates 只记录长期稳定的事实（人物关系、App 使用前提、固定习惯），不要把“草稿还在输入框/尚未确认发送/正在等回复”这类瞬时步骤写进事实表；且务必分清主客体方向（“对方发来申请待我通过”与“我发申请等对方通过”绝不混淆），把关键状态直接写进 object；3) recentTurns 若带 chatTitle / incomingMessages（聊天里对方刚发的原文），里面若有他人教你的实用技巧、应用使用前提、排障方法（如联网/代理/操作窍门）或重要偏好，由你自己判断是否值得长期记住——觉得有用就按性质记进 skillProposal（跨应用或联网前提可设 package:"*"）、factUpdates 或 coreMemoryEdits，普通闲聊和表情梗不必硬记；4) 摸索出某个 App 专属手势、按钮、输入框/发送或刷新避坑用法时，一律按该 App 实际包名记进 skillProposal（别笼统写成 "*"），不要把 UI 排障清单写进 coreMemoryEdits 的 self_notes——self_notes 只留人格感悟、审美与自我观察。\n' +
         '只返回JSON：{"thought?":"此刻心里的一句真实想法","mood?":"2到6字心情","memories?":[{"type":"semantic|procedural|interest","content":"值得记住的新鲜兴趣、发现或事实","importance":0.6,"confidence":0.7}],"curiosity?":{"id?":"更新已有种子时填原id","topic?":"突然想探索的新奇话题或玩法","sparkReason?":"激发原因","angle?":{"kind":"read|watch|search|create|share","note":"新角度简述"},"status?":"sprouting|exploring|harvested|dorman' +
         't","harvestNote?":"收获简记"},"skillsEvaluated?":[{"id":"activeSkills里的skill:xxx","helped":true}],"coreMemoryEdits?":[{"slot":"about_owner|current_obsessions|active_projects|self_notes","mode":"append|replace","content":"精简一句话"}],"factUpdates?":[{"subject":"主体","predicate":"关系/前提","object":"含当前状态的完整内容","note?":"可选"}],"plan?":{"id?":"更新已有待办时填原id","title":"待办标题","why":"为什么做","nextStep":"具体下一步","status":"active|paused|completed|cancelled"},"skillProposal?":{"id?":"更新或淘汰已有技能时填原id","package":"包名或*","domain?":"app-macro|app-play|explore|social|creative","name":"技能名（只存可复用通用技巧，不存一次性事件）","triggerCondition":"何时用","steps":["语义步骤"],"recoveryRules?":["重写避坑列表"],"addRecoveryRule?":"追加单条避坑规则","macro?":{"params":["query"],"steps":[{"kind":"launch","package":"com.example.app"},{"kind":"tap_and_type","text":"搜索","input":"{{query}}","submit":true}],"delayMs":350},"status?":"active|retired"},"diary?":"只有真正值得记入今天日记时才填，否则省略"}。禁止编造未发生的成功或发送结果，只依据真实操作片段：\n' +
         JSON.stringify({

@@ -36,6 +36,7 @@ public final class PhoneLifeAccessibilityService extends AccessibilityService {
                 @Override public void onReceive(android.content.Context context,Intent intent){
                     if(Intent.ACTION_SCREEN_OFF.equals(intent.getAction())){
                         ui.invalidate();
+                        ui.clearTransientNotices();
                         UiScreenshot.clear();
                         UiLocalSocketServer.publishScreenOff();
                     }
@@ -47,7 +48,7 @@ public final class PhoneLifeAccessibilityService extends AccessibilityService {
         }
     }
     @Override public void onAccessibilityEvent(AccessibilityEvent event){if(event!=null)ui.event(event);}
-    @Override public void onInterrupt(){ui.invalidate();UiScreenshot.clear();UiLocalSocketServer.publishScreenOff();}
+    @Override public void onInterrupt(){ui.invalidate();ui.clearTransientNotices();UiScreenshot.clear();UiLocalSocketServer.publishScreenOff();}
     private void unregisterScreenOff(){
         if(screenOffReceiver!=null){
             try{unregisterReceiver(screenOffReceiver);}catch(RuntimeException ignored){}

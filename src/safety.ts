@@ -45,6 +45,27 @@ const isForbiddenForceStopPackage = (pkg: string) =>
   ) ||
   /launcher|home/i.test(pkg);
 
+const KEEP_ALIVE_ON_SWITCH_PACKAGES = new Set([
+  'com.tencent.mm',
+  'com.tencent.mobileqq',
+  'com.tencent.tim',
+  'org.telegram.messenger',
+  'com.discord',
+  'com.github.metacubex.clash.meta',
+  'com.github.kr328.clash',
+  'com.v2ray.ang',
+  'moe.nb4a',
+  'io.nekohasekai.sfa',
+  'com.wireguard.android',
+  'com.tailscale.ipn',
+]);
+
+const isKeepAliveOnSwitchPackage = (pkg: string) =>
+  KEEP_ALIVE_ON_SWITCH_PACKAGES.has(pkg) ||
+  /(?:^|\.)(?:clash|v2ray|singbox|sing_box|nekobox|shadowsocks|wireguard|tailscale|vpn)(?:\.|$)/i.test(
+    pkg,
+  );
+
 function resolveLaunchClosePackage(
   action: Extract<Action, { kind: 'launch' }>,
   o: Observation,
@@ -53,7 +74,12 @@ function resolveLaunchClosePackage(
     return { kind: 'launch', package: action.package };
   }
   const prevPkg = (o.package || '').trim();
-  if (prevPkg && prevPkg !== action.package && !isForbiddenForceStopPackage(prevPkg)) {
+  if (
+    prevPkg &&
+    prevPkg !== action.package &&
+    !isForbiddenForceStopPackage(prevPkg) &&
+    !isKeepAliveOnSwitchPackage(prevPkg)
+  ) {
     return { kind: 'launch', package: action.package, closePrevious: true, closePackage: prevPkg };
   }
   return { kind: 'launch', package: action.package };
@@ -1222,8 +1248,8 @@ export function parseAction(value: unknown, freeRoam = false): Action {
       ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace)) &&
     (freeRoam || !(a.nodeId !== undefined && a.focus !== undefined))
   ) {
-    // 自由模式若同时给了 nodeId 和 focus，优先用 nodeId 避免下游 semantic-input 报互斥错误
-    const resolvedFocus = a.nodeId !== undefined ? undefined : a.focus;
+    // 自由模式 _compose_free 只有传 focus 才会先点击聚焦；若同时给了 nodeId 和 focus，保留 focus、去掉 nodeId
+    const resolvedNodeId = a.focus !== undefined ? undefined : a.nodeId;
     // 自由模式允许一次传 2~4 条短句 messages 连续发出；标准模式仍严格单条分步
     const rawBurst =
       freeRoam && Array.isArray(a.messages)
@@ -1242,8 +1268,8 @@ export function parseAction(value: unknown, freeRoam = false): Action {
         kind: a.kind,
         text: rawBurst[0],
         ...(rawBurst.length >= 2 ? { messages: rawBurst } : {}),
-        ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : {}),
-        ...(resolvedFocus !== undefined ? { focus: { x: resolvedFocus.x, y: resolvedFocus.y } } : {}),
+        ...(resolvedNodeId !== undefined ? { nodeId: resolvedNodeId } : {}),
+        ...(a.focus !== undefined ? { focus: { x: a.focus.x, y: a.focus.y } } : {}),
         ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
         send: true,
       };
@@ -1252,8 +1278,8 @@ export function parseAction(value: unknown, freeRoam = false): Action {
       return {
         kind: a.kind,
         text: a.text,
-        ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : {}),
-        ...(resolvedFocus !== undefined ? { focus: { x: resolvedFocus.x, y: resolvedFocus.y } } : {}),
+        ...(resolvedNodeId !== undefined ? { nodeId: resolvedNodeId } : {}),
+        ...(a.focus !== undefined ? { focus: { x: a.focus.x, y: a.focus.y } } : {}),
         ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
         ...(freeRoam && a.send === true ? { send: true } : {}),
       };
@@ -1274,15 +1300,15 @@ export function parseAction(value: unknown, freeRoam = false): Action {
       !['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace)
     )
       throw new Error('发送坐标空间无效');
-    const resolvedFocus = a.nodeId !== undefined ? undefined : a.focus;
+    const resolvedNodeId = a.focus !== undefined ? undefined : a.nodeId;
     return {
       kind: 'send_chat',
       ...(typeof a.conversationId === 'string' && a.conversationId.length <= 256
         ? { conversationId: a.conversationId }
         : {}),
       ...(a.expectedText !== undefined ? { expectedText: a.expectedText } : {}),
-      ...(a.nodeId !== undefined ? { nodeId: a.nodeId } : {}),
-      ...(resolvedFocus !== undefined ? { focus: { x: resolvedFocus.x, y: resolvedFocus.y } } : {}),
+      ...(resolvedNodeId !== undefined ? { nodeId: resolvedNodeId } : {}),
+      ...(a.focus !== undefined ? { focus: { x: a.focus.x, y: a.focus.y } } : {}),
       ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
     };
   }
@@ -1330,21 +1356,39 @@ export function parseAction(value: unknown, freeRoam = false): Action {
   )
     return { kind: 'recall', query: a.query.trim() };
   if (a.kind === 'zoom_region') {
+    const rawRegion =
+      Array.isArray(a.region)
+        ? a.region
+        : a.region && typeof a.region === 'object'
+          ? [a.region.x1, a.region.y1, a.region.x2, a.region.y2]
+          : undefined;
+    const isNum4 =
+      Array.isArray(rawRegion) &&
+      rawRegion.length === 4 &&
+      rawRegion.every((v: unknown) => typeof v === 'number' && Number.isFinite(v));
+    const isUnitRatio =
+      isNum4 &&
+      rawRegion.every((v: number) => v >= 0 && v <= 1) &&
+      rawRegion[2] > rawRegion[0] + 0.01 &&
+      rawRegion[3] > rawRegion[1] + 0.01;
+    const normalizedArr = isUnitRatio
+      ? rawRegion.map((v: number) => Math.round(v * 1000))
+      : rawRegion;
     const validArr =
-      Array.isArray(a.region) &&
-      a.region.length === 4 &&
-      a.region.every((v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1000) &&
-      a.region[2] > a.region[0] + 10 &&
-      a.region[3] > a.region[1] + 10;
+      Array.isArray(normalizedArr) &&
+      normalizedArr.length === 4 &&
+      normalizedArr.every((v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1000) &&
+      normalizedArr[2] > normalizedArr[0] + 10 &&
+      normalizedArr[3] > normalizedArr[1] + 10;
     if (a.region === 'auto' || a.region === undefined || validArr) {
       return {
         kind: 'zoom_region',
         region: validArr
           ? [
-              Math.round(a.region[0]),
-              Math.round(a.region[1]),
-              Math.round(a.region[2]),
-              Math.round(a.region[3]),
+              Math.round(normalizedArr[0]),
+              Math.round(normalizedArr[1]),
+              Math.round(normalizedArr[2]),
+              Math.round(normalizedArr[3]),
             ]
           : 'auto',
         ...(typeof a.reason === 'string' && a.reason.trim()
@@ -1401,8 +1445,10 @@ export function parseAction(value: unknown, freeRoam = false): Action {
     };
   }
   if (a.kind === 'tap_and_type' && prose(a.text)) {
-    const focusX = a.x ?? (a.focus && !Array.isArray(a.focus) ? a.focus.x : undefined);
-    const focusY = a.y ?? (a.focus && !Array.isArray(a.focus) ? a.focus.y : undefined);
+    const focusArr =
+      Array.isArray(a.focus) && a.focus.length === 2 ? a.focus : undefined;
+    const focusX = a.x ?? (focusArr ? focusArr[0] : a.focus && !Array.isArray(a.focus) ? a.focus.x : undefined);
+    const focusY = a.y ?? (focusArr ? focusArr[1] : a.focus && !Array.isArray(a.focus) ? a.focus.y : undefined);
     if (
       (a.nodeId === undefined || (typeof a.nodeId === 'string' && /^ui-\d{1,6}$/.test(a.nodeId))) &&
       (focusX === undefined || point(focusX)) &&
@@ -2011,35 +2057,47 @@ export function parseAction(value: unknown, freeRoam = false): Action {
     a.kind === 'long_press' &&
     (typeof a.nodeId === 'string' || (point(a.x) && point(a.y))) &&
     (a.coordinateSpace === undefined ||
-      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace)) &&
-    Number.isInteger(a.duration) &&
-    a.duration >= 500 &&
-    a.duration <= 3000
-  )
-    return {
-      kind: a.kind,
-      ...(typeof a.nodeId === 'string' ? { nodeId: a.nodeId } : { x: a.x, y: a.y }),
-      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
-      duration: a.duration,
-    };
+      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace))
+  ) {
+    const rawDuration =
+      freeRoam && a.duration === undefined
+        ? 800
+        : freeRoam && typeof a.duration === 'number' && Number.isFinite(a.duration)
+          ? Math.round(a.duration)
+          : a.duration;
+    if (Number.isInteger(rawDuration) && rawDuration >= 500 && rawDuration <= 3000) {
+      return {
+        kind: a.kind,
+        ...(typeof a.nodeId === 'string' ? { nodeId: a.nodeId } : { x: a.x, y: a.y }),
+        ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+        duration: rawDuration,
+      };
+    }
+  }
   if (
     a.kind === 'swipe' &&
     [a.x1, a.y1, a.x2, a.y2].every(point) &&
     (a.coordinateSpace === undefined ||
-      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace)) &&
-    Number.isInteger(a.duration) &&
-    a.duration >= 100 &&
-    a.duration <= 3000
-  )
-    return {
-      kind: a.kind,
-      x1: a.x1,
-      y1: a.y1,
-      x2: a.x2,
-      y2: a.y2,
-      duration: a.duration,
-      ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
-    };
+      ['device-px', 'image-px', 'normalized-1000'].includes(a.coordinateSpace))
+  ) {
+    const rawDuration =
+      freeRoam && a.duration === undefined
+        ? 350
+        : freeRoam && typeof a.duration === 'number' && Number.isFinite(a.duration)
+          ? Math.round(a.duration)
+          : a.duration;
+    if (Number.isInteger(rawDuration) && rawDuration >= 100 && rawDuration <= 3000) {
+      return {
+        kind: a.kind,
+        x1: a.x1,
+        y1: a.y1,
+        x2: a.x2,
+        y2: a.y2,
+        duration: rawDuration,
+        ...(a.coordinateSpace !== undefined ? { coordinateSpace: a.coordinateSpace } : {}),
+      };
+    }
+  }
   if (
     a.kind === 'gesture' &&
     Array.isArray(a.points) &&

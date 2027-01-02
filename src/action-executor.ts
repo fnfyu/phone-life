@@ -11,7 +11,7 @@ import { computeScreenDelta, type ScreenDeltaSummary } from './screen-delta.js';
 import { isSocialSendAction,socialBlockReason,socialPolicyStatus } from './social-policy.js';
 import { Store,redact } from './store.js';
 import type { TapPlacement } from './tap-practice.js';
-import type { Action,Config,Observation } from './types.js';
+import type { Action, Config, Observation, TransientNotice } from './types.js';
 
 export interface ActionExecutionOptions {
   goalId: string | null;
@@ -39,7 +39,12 @@ interface ActionExecutionIO {
     capture: boolean,
     config: Config,
     signal: AbortSignal,
-    options: { notBefore: number; expected?: SemanticTarget['expected']; ocr?: boolean },
+    options: {
+      notBefore: number;
+      expected?: SemanticTarget['expected'];
+      ocr?: boolean;
+      flashScanSinceMs?: number;
+    },
   ): Promise<Observation>;
   recordAccessibilityOutcome(
     kind: Action['kind'],
@@ -47,10 +52,13 @@ interface ActionExecutionIO {
     signal: AbortSignal,
   ): Promise<unknown>;
   feedback(value: { serial: string; package: string; frame: TimedFrame }): void;
+  lastObservation?(): Observation | null;
   postObservation?(
     observation: Observation,
     meta: {
       actionKind: Action['kind'];
+      action?: Action;
+      before?: Observation;
       uiChanged: boolean | null;
       visualChanged: boolean | null;
       delta?: ScreenDeltaSummary;
@@ -131,12 +139,28 @@ export class ActionExecutor {
         (action.kind === 'compose_text' && action.send === true) ||
         action.kind === 'send_chat' ||
         action.kind === 'voice_message';
-      const capture =
-        needsPostActionScreenshot &&
+      const nonVisualActions: ReadonlySet<Action['kind']> = new Set([
+        'watch',
+        'listen',
+        'listen_media',
+        'recall',
+        'read_attachment',
+        'zoom_region',
+        'asset_create',
+        'asset_synthesize',
+        'asset_sing',
+        'voice_convert',
+        'clipboard_get',
+      ]);
+      const visionReady =
         priorConfig.dataConsent &&
-        (priorConfig.perception.ocrEnabled ||
-          (await (model.visionReady?.(priorConfig.models.vision ?? priorConfig.models.planning) ??
-            false)));
+        (await (model.visionReady?.(priorConfig.models.vision ?? priorConfig.models.planning) ??
+          false));
+      const capture = priorConfig.freeRoam
+        ? priorConfig.dataConsent && visionReady && !nonVisualActions.has(action.kind)
+        : needsPostActionScreenshot &&
+          priorConfig.dataConsent &&
+          (priorConfig.perception.ocrEnabled || visionReady);
       signal.throwIfAborted();
       const submitted = executionProgress.dispatch(attempt.id);
       livedMemory.recordAction(
@@ -161,6 +185,7 @@ export class ActionExecutor {
           dispatched: false,
         });
       const dispatchStarted = performance.now();
+      const dispatchStartedWallMs = Date.now();
       const result = resolution
         ? await device.executeTarget!(resolution, attempt.id, signal)
         : await io.dispatch(action, signal);
@@ -210,11 +235,19 @@ export class ActionExecutor {
           );
         }
       }
+      const composeSendMissed =
+        action.kind === 'compose_text' &&
+        (action.send === true || (Array.isArray(action.messages) && action.messages.length >= 2)) &&
+        content?.sent === false;
       if (
         ['text', 'compose_text', 'send_chat'].includes(action.kind) &&
-        acknowledged.commandAcknowledged
+        acknowledged.commandAcknowledged &&
+        !composeSendMissed
       )
         store.set('lastInputHint', null);
+      if (acknowledged.commandAcknowledged && action.kind !== 'compose_text') {
+        store.set('pendingChatDraftV1', null);
+      }
       store.set('inFlight', {
         event,
         action,
@@ -256,7 +289,7 @@ export class ActionExecutor {
         const goal = store.goals().find((g) => g.id === goalId);
         if (goal) store.updateGoal(goal.id, { actions: goal.actions + 1 });
       }
-      if (isSocialSendAction(action, before.package) && acknowledged.dispatched === true) {
+      if (isSocialSendAction(action, before.package) && acknowledged.dispatched === true && !composeSendMissed) {
         const socialAt = new Date().toISOString();
         store.set('lastSocialActionAt', socialAt);
         store.event(
@@ -281,21 +314,76 @@ export class ActionExecutor {
         !c.freeRoam ||
         Boolean(expected && ['visible-text', 'text-absent'].includes(expected.kind));
       const postObserveStarted = performance.now();
-      const o = await io.observe(capture && c.dataConsent, c, signal, {
-        notBefore: actionSettledAt,
-        expected,
-        ocr: postActionOcr,
-      });
+      const reusableDispatchObs =
+        action.kind === 'zoom_region' && before.connected && before.screen?.current !== false
+          ? before
+          : action.kind === 'scroll' && !expected && io.lastObservation
+            ? (() => {
+                const latest = io.lastObservation!();
+                if (!latest || latest === before) return null;
+                if (latest.serial !== before.serial || !latest.connected) return null;
+                if (
+                  before.screen?.observationId &&
+                  latest.screen?.observationId === before.screen.observationId
+                )
+                  return null;
+                if (latest.screen && !latest.screen.current) return null;
+                const ts = Date.parse(latest.capturedAt ?? latest.observedAt);
+                if (!Number.isFinite(ts) || ts < dispatchStartedWallMs) return null;
+                if (capture && c.dataConsent && !latest.screenshot) return null;
+                return latest;
+              })()
+            : null;
+      const flashScanActions: ReadonlySet<Action['kind']> = new Set([
+        'tap',
+        'long_press',
+        'double_tap',
+        'multi_tap',
+        'compose_text',
+        'send_chat',
+        'tap_and_type',
+        'replace_text',
+        'key',
+        'action_sequence',
+        'run_skill',
+        'asset_share',
+        'voice_message',
+      ]);
+      const o =
+        reusableDispatchObs ??
+        (await io.observe(capture && c.dataConsent, c, signal, {
+          notBefore: actionSettledAt,
+          expected,
+          ocr: postActionOcr,
+          ...(flashScanActions.has(action.kind) ? { flashScanSinceMs: dispatchStartedWallMs } : {}),
+        }));
       const postObserveElapsedMs = performance.now() - postObserveStarted;
       postObservationAvailable = true;
       failurePhase = 'recording';
-      const feedback = store.config().freeRoam ? before : o;
-      if (feedback.screenshot && action.kind !== 'watch')
+      const uiChanged = before ? before.fingerprint !== o.fingerprint : null;
+      const visualChanged =
+        before?.visualFingerprint && o.visualFingerprint
+          ? before.visualFingerprint !== o.visualFingerprint
+          : before?.screenshot && o.screenshot
+            ? before.screenshot !== o.screenshot
+            : null;
+      const isFreeRoam = store.config().freeRoam;
+      const isCanvasSurface =
+        before.ui.some((n) => /canvas|glsurface|flutterview/i.test(n.className)) &&
+        ['swipe', 'gesture', 'drag_slider', 'pinch_zoom', 'tap', 'long_press'].includes(action.kind);
+      const needsFeedbackFrame =
+        !isFreeRoam ||
+        Boolean(request.tapPlacement) ||
+        isCanvasSurface ||
+        (uiChanged === false && visualChanged === false) ||
+        ['compose_text', 'send_chat', 'voice_message'].includes(action.kind);
+      const feedback = isFreeRoam ? before : o;
+      if (feedback.screenshot && action.kind !== 'watch' && needsFeedbackFrame)
         io.feedback({
           serial: o.serial,
           package: o.package,
           frame: {
-            at: `${store.config().freeRoam ? '上次动作前画面' : '动作后采样'} ${feedback.capturedAt ?? feedback.observedAt}`,
+            at: `${isFreeRoam ? '上次动作前画面' : '动作后采样'} ${feedback.capturedAt ?? feedback.observedAt}`,
             screenshot: feedback.screenshot,
           },
         });
@@ -315,14 +403,32 @@ export class ActionExecutor {
           String(event),
         );
       }
-      const uiChanged = before ? before.fingerprint !== o.fingerprint : null;
-      const visualChanged =
-        before?.visualFingerprint && o.visualFingerprint
-          ? before.visualFingerprint !== o.visualFingerprint
-          : before?.screenshot && o.screenshot
-            ? before.screenshot !== o.screenshot
-            : null;
       const businessEvidence = verifyScreenTarget(resolution, action, before, o, result);
+      const foregroundNotifications: TransientNotice[] = [];
+      if (!o.sensitive && c.allowNotificationAwareness) {
+        const inbox =
+          store.get<
+            Array<{ package: string; postedAt: string; title?: string; text?: string }>
+          >('attentionInbox') ?? [];
+        const relevantPkgs = new Set([before.package, o.package].filter(Boolean));
+        for (const item of inbox.slice(-12)) {
+          if (!relevantPkgs.has(item.package)) continue;
+          const postedMs = Date.parse(item.postedAt);
+          if (!Number.isFinite(postedMs) || postedMs < dispatchStartedWallMs - 1000) continue;
+          const title = (item.title ?? '').trim();
+          const body = (item.text ?? '').trim();
+          const combined =
+            title && body && !body.includes(title) ? `${title}：${body}` : body || title;
+          if (!combined || combined.length < 2) continue;
+          foregroundNotifications.push({
+            at: item.postedAt,
+            package: item.package,
+            kind: 'notification',
+            text: redact(combined).slice(0, 160),
+            source: 'notification',
+          });
+        }
+      }
       const delta = computeScreenDelta({
         action,
         before,
@@ -331,11 +437,15 @@ export class ActionExecutor {
         visualChanged,
         dispatchElapsedMs,
         postObserveElapsedMs,
+        dispatchStartedWallMs,
+        foregroundNotifications,
         verification: businessEvidence,
       });
       if (!manualMode) {
         io.postObservation?.(o, {
           actionKind: action.kind,
+          action,
+          before,
           uiChanged,
           visualChanged,
           delta,
@@ -711,7 +821,9 @@ export class ActionExecutor {
           ? { kind: 'observed-menu', detail: visibleMenu[0] }
           : undefined,
     });
-    const observedChat = observeChat(store, o);
+    const observedChat = observeChat(store, o, {
+      reuseStableContactByTitle: store.config().freeRoam,
+    });
     livedMemory.observeChat(o, observedChat);
     const g = store.goals().find((x) => x.id === goalId);
     if (!manualMode)

@@ -171,6 +171,45 @@ class TextTargets(unittest.TestCase):
                 text_targets.run_tesseract('fixture-exe', 'fixture-data', png_bytes(10, 10), 1)
             self.assertEqual(error.exception.code, 'OCR_FAILED')
 
+    def test_regional_ocr_recovers_white_text_on_wechat_green_pill(self):
+        from unittest.mock import patch
+        try:
+            from PIL import Image, ImageDraw
+        except ImportError:
+            self.skipTest('Pillow unavailable')
+        import io
+        # Draw a synthetic 1080x2400 screenshot with a WeChat green (#07C160) Send pill & white strokes at (900, 2100)-(1040, 2180)
+        img = Image.new('RGB', (1080, 2400), (247, 247, 247))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([900, 2100, 1040, 2180], fill=(7, 193, 96))
+        draw.rectangle([925, 2125, 960, 2155], fill=(255, 255, 255))
+        draw.rectangle([980, 2125, 1015, 2155], fill=(255, 255, 255))
+        buf = io.BytesIO()
+        img.save(buf, format='PNG')
+        raw_png = buf.getvalue()
+
+        calls = []
+        def fake_tesseract(exe, data, p, timeout, psm=6):
+            calls.append((psm, text_targets.png_size(p)))
+            header = 'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n'
+            if psm == 6:
+                return header  # Standard binarization misses white-on-green 发送
+            # psm 11 inverted button pass reads 发送 inside the padded 2x crop
+            return header + '5\t1\t1\t1\t1\t1\t50\t40\t120\t60\t94.0\t发送\n'
+
+        with patch('text_targets.run_tesseract', side_effect=fake_tesseract):
+            result = text_targets.text_targets(
+                raw_png, 1080, 2400, 'fake-exe', 'fake-data',
+                region=[734, 672, 1080, 2400],
+                transform=dict(crop=[0, 0, 1080, 2400], rotation=0, scaleX=1, scaleY=1),
+            )
+        self.assertEqual([c[0] for c in calls], [6, 11])
+        self.assertEqual(len(result['textTargets']), 1)
+        hit = result['textTargets'][0]
+        self.assertEqual(hit['text'], '发送')
+        self.assertTrue(880 <= hit['tap'][0] <= 1050, f"unexpected tap x: {hit['tap']}")
+        self.assertTrue(2080 <= hit['tap'][1] <= 2190, f"unexpected tap y: {hit['tap']}")
+
 
 if __name__ == "__main__":
     unittest.main()

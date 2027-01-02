@@ -43,27 +43,56 @@ const DEDUP_WINDOW_MS = 30 * 60_000;
 const SAME_APP_MEDIA_WINDOW_MS = 20 * 60_000;
 const UNREAD_TTL_MS = 30 * 60_000;
 
+const INVISIBLE_BIDI_RE = /[\u200e\u200f\u202a-\u202e\ufeff]/g;
+
 const CHROME_UI_TITLE_RE =
-  /^(?:\d+[:.]\d+|\d+%|\d+%[,，\s]*进度条|已加载\s*\d+%|加载\s*\d+%|进度条|播放|暂停|重新播放|重播|继续播放|跳过片头|返回|关闭|登录|注册|取消|确定|完成|更多|分享|收藏|点赞|评论|投币|转发|关注|已关注|刷新|搜索|全屏|小窗播放|倍速|清晰度|弹幕设置|静音|取消静音|缓存|投屏|加载中|正在加载|正在缓冲|正在打开|正在跳转|页面加载中|网络异常|展开更多|收起|换一换|网页防护|安全网址|安全访问|隐私保护|无痕浏览|大家都在搜|搜索历史|热门搜索|猜你想搜|搜索或输入网址|请输入搜索内容|输入网址|更多选项|新建标签页|添加书签|复制链接|打开\s*App|打开客户端|立即下载|去下载|去打开|下载\s*App|\d+(?:\.\d+)?[万亿]?\s*(?:本场点赞|点赞|人气|在线|观看|热度|人看过|人在看))$/i;
+  /^(?:\d+[:.]\d+|\d+%|\d+%[,，\s]*进度条|已加载\s*\d+%|加载\s*\d+%|进度条|播放|暂停|重新播放|重播|继续播放|跳过片头|返回|关闭|登录|注册|取消|确定|完成|更多|分享|收藏|点赞|评论|投币|转发|关注|已关注|刷新|搜索|全屏|小窗播放|倍速|清晰度|弹幕设置|静音|取消静音|缓存|投屏|加载中|正在加载|正在缓冲|正在打开|正在跳转|页面加载中|网络异常|展开更多|收起|换一换|网页防护|安全网址|安全访问|隐私保护|无痕浏览|大家都在搜|搜索历史|热门搜索|猜你想搜|搜索或输入网址|请输入搜索内容|输入网址|更多选项|新建标签页|添加书签|复制链接|打开\s*App|打开客户端|立即下载|去下载|去打开|下载\s*App|刚看到的画面|刚发现的好东西|夸克[-—]?新生代智能搜索|搜我所想.*|默认排序|综合排序|按热度(?:排序)?|按时间(?:排序)?|最新发布|最多播放|最多弹幕|最多收藏|全部时长|全部分区|全部视频|[^\s]{1,16}\s+推荐|(?:未|已)(?:点赞|喜欢|收藏|关注|投币|转发)(?:[,，\s].*)?|\d{1,2}[-/.]\d{1,2}\s*[·•]\s*[\u4e00-\u9fa5]{2,8}|(?:点赞|评论|收藏|转发|分享|喜欢|弹幕|关注|合集)\s*\d*(?:\.\d+)?[万亿]?\s*(?:[,，]\s*按钮)?|(?:播放量?|观看量?|阅读量?)\s*\d+(?:\.\d+)?[万亿]?|\d+(?:\.\d+)?[万亿]?\s*(?:本场点赞|点赞|人气|在线|观看|热度|人看过|人在看))$/i;
 
 const CHROME_UI_SUBSTR_RE =
-  /第\s*\d+\s*个标签|共\s*\d+\s*个|进度条|网页防护|安全防护|搜索或输入网址/;
+  /第\s*\d+\s*个标签|共\s*\d+\s*个|进度条|网页防护|安全防护|搜索或输入网址|^(?:相关搜索|大家都在搜|作者声明|内容声明)\s*[：:]|该内容(?:属于|由)\s*AI\s*生成|含\s*AI\s*生成内容|新人专属红包|最终下发金额|登录后真实领取|[,，]\s*按钮$|让\s*Grok\s*解释|继续(?:下拉|上拉)加载|(?:隐藏答案|附带答案).*(?:复制文案|保存图片)|生成中[…\.]{1,3}|^\d{2,4}年\d{1,2}月\d{1,2}日.*次浏览|^在前面[一二两三四五六七八九十\d]+期给?大家/i;
+
+const BARE_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
+const BARE_HANDLE_RE = /^@[a-z0-9_.-]{2,32}$/i;
+const UNCLOSED_TRAIL_BRACKET_RE = /[（(【「《]\s*$/;
+
+const LOW_VALUE_SHARE_MSG_RE =
+  /(?:分享卡|结果框|领奖提示).*(?:又冒出来|又挡路|挡路|关掉|叉掉|继续薅)|(?:关掉|叉掉)继续薅|(?:字写进去了|字进框了|草稿还在|输入框也空了|键盘也收了).*(?:点准|点它|点发送|右下角)|(?:帖子未发送|你已经发过这条了|这句已经发过|已被判重复|不重试了|别再重发)|^(?:先关掉|先叉掉|再点一下|点准它|关掉再|叉掉再)/;
+
+export function isLowValueShareMessage(raw: string): boolean {
+  const text = redact(String(raw ?? '')).replace(/\s+/g, ' ').trim();
+  if (text.length < 4) return true;
+  return LOW_VALUE_SHARE_MSG_RE.test(text);
+}
 
 const CHANNEL_STAT_TAIL_RE =
   /\s+\d+(?:\.\d+)?[万亿]?粉丝(?:\s+\d+(?:\.\d+)?[万亿]?(?:视频|作品|投稿|动态))?$/;
 
+const CARD_DURATION_PREFIX_RE = /^\d{1,2}:\d{2}(?::\d{2})?\s+/;
+const CARD_PLAY_STAT_TAIL_RE =
+  /\s+播放\s*\d+(?:\.\d+)?[万亿]?(?:\s+弹幕\s*\d+(?:\.\d+)?[万亿]?)?(?:\s+UP[：:].*)?$/i;
+
 export function isChromeUiTitle(raw: string): boolean {
-  const text = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  const text = String(raw ?? '').replace(INVISIBLE_BIDI_RE, '').replace(/\s+/g, ' ').trim();
   if (text.length < 4 || text.length > 48) return true;
   if (CHROME_UI_TITLE_RE.test(text) || CHROME_UI_SUBSTR_RE.test(text)) return true;
-  if (/^https?:\/\/\S+$/i.test(text) || /^[\d\s.,:%/+-]+$/.test(text)) return true;
+  if (
+    /^https?:\/\/\S+$/i.test(text) ||
+    BARE_HOSTNAME_RE.test(text) ||
+    BARE_HANDLE_RE.test(text) ||
+    UNCLOSED_TRAIL_BRACKET_RE.test(text) ||
+    /^[\d\s.,:%/+-]+$/.test(text)
+  )
+    return true;
   return false;
 }
 
 export function cleanShareTitle(raw: string): string {
   const cleaned = redact(String(raw ?? ''))
+    .replace(INVISIBLE_BIDI_RE, '')
     .replace(/\s+/g, ' ')
     .replace(/^认证机构\s+/, '')
+    .replace(CARD_DURATION_PREFIX_RE, '')
+    .replace(CARD_PLAY_STAT_TAIL_RE, '')
     .replace(CHANNEL_STAT_TAIL_RE, '')
     .trim();
   if (!cleaned || isChromeUiTitle(cleaned)) return '';
@@ -154,6 +183,7 @@ export class ProactiveShareHub {
     const title = isChromeUiTitle(rawTitle) ? '' : cleanShareTitle(rawTitle) || rawTitle;
     const message = polishShareMessage(input.message);
     if (!message || message.length < 4) return null;
+    if (input.kind === 'media-highlight' && isLowValueShareMessage(message)) return null;
     const pkg = String(input.package ?? '').trim().slice(0, 160);
     const mood = redact(String(input.mood ?? '好奇')).trim().slice(0, 20) || '好奇';
     const currentNow = this.now();

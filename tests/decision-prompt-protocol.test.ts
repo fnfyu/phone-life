@@ -79,6 +79,8 @@ test('free-roam decision prompt keeps shared protocol boundaries without leaking
   assert.match(prompt, /long_press.*pinch_zoom/);
   assert.match(prompt, /fromPackage\/fromApp/);
   assert.match(prompt, /不要写“当前未点赞\/未评论\/未送礼\/外放保持静音”这类合规汇报套话/);
+  assert.match(prompt, /vpnActive/);
+  assert.match(prompt, /Clash Meta/);
 });
 
 test('voice and personal asset protocol rules stay gated behind their capability flags', () => {

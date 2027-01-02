@@ -12,7 +12,7 @@ Android 侧同时提供两条受控通道（均为 `SHELL_UID` / `INJECT_EVENTS`
 `UiBridge` 支持的方法：
 
 - `ui_capabilities {}`：PackageManager 实际安装版本/SDK/build；AccessibilityManager 实际 enabled、连接实例 connected、retrieve-content/interactive-windows/gesture/screenshot 能力；`uiProtocolVersion: 1`。
-- `ui_snapshot {observationId,expectedPackage,maxNodes?}`：`status,uiProtocolVersion,observationId,snapshotId,serviceSessionId,generation,eventSequence,capturedAt,capturedElapsedMs,elapsedMs,displayId,width,height,rotation,activeWindowId,foregroundPackage,windowFingerprint,treeStatus,complete,truncated,windows,nodes,diagnostics`。Android rotation 使用 Surface `0..3`，主机统一为 `0/90/180/270` 度。`windows` 含 `windowId/type/layer/bounds/package/active/focused/rootStatus`；`nodes` 含不透明 `nodeRef/parentRef/windowId` 及属性，密码正文必须去掉。最多 600 节点 / 256 KB 总字节上限；只返回目标包窗口节点，其他窗口保留遮挡元数据。
+- `ui_snapshot {observationId,expectedPackage,maxNodes?}`：`status,uiProtocolVersion,observationId,snapshotId,serviceSessionId,generation,eventSequence,capturedAt,capturedElapsedMs,elapsedMs,displayId,width,height,rotation,activeWindowId,foregroundPackage,windowFingerprint,treeStatus,complete,truncated,windows,nodes,transientNotices,diagnostics`。Android rotation 使用 Surface `0..3`，主机统一为 `0/90/180/270` 度。`windows` 含 `windowId/type/layer/bounds/package/active/focused/rootStatus`；`nodes` 含不透明 `nodeRef/parentRef/windowId` 及属性，密码正文必须去掉。最多 600 节点 / 256 KB 总字节上限；只返回目标包窗口节点，其他窗口保留遮挡元数据。`transientNotices` 为 `UiAccessibility` 采集的有界瞬时 toast/announcement（经凭据/令牌正则脱敏，上限 10 条、30 秒 TTL、3 秒去重），并由 Python 侧动作间时间线闪现横幅扫描补齐后经 `computeScreenDelta` 呈现。
 - `ui_click {requestId,observationId,snapshotId,serviceSessionId,generation,nodeRef,expectedPackage,windowId,displayId,width,height,rotation,maxAgeMs,deadlineElapsedMs?}`：一条明确节点、一次 `ACTION_CLICK`，不寻祖先、不做坐标兜底、不重试。检查短生命周期 ref、会话/代次/窗口/几何、目标刷新/内容/范围、可见/可用、遮挡、锁屏和屏幕状态。调用前取消/过期证明 `NOT_DISPATCHED`；调用后 `false`/异常/超时只能 `UNKNOWN`。API `true` 只是 ACK，不是业务成功。`requestId` 重复回相同回执，冲突拒绝；队列超时必须取消未开始的主线程任务。与手势/输入/发送共享 mutation gate。
 - `ui_cancel {requestId}`：只取消尚未开始的任务；已尝试不能冒称撤销。返回 `attempted/cancelled` 状态，无输入副作用。
 - `ui_screenshot {observationId,displayId}` 与 `ui_screenshot_read {captureId,offset,count}`：API 30+ 且辅助功能已连接时的备用截图读取并及时释放；API 30 以下不声称支持，`FLAG_SECURE` 不换通道绕过。
@@ -39,7 +39,7 @@ Android 侧同时提供两条受控通道（均为 `SHELL_UID` / `INJECT_EVENTS`
 3. **`adb-screencap`**：单次 `adb exec-out screencap -p`。
 4. **`accessibility`**：Android 11+ 无障碍 `ui_screenshot` / `ui_screenshot_read` 备用通道。
 
-生产 ADB 路径下，控制器会将大图下采样至宽度 540px（`_downscale_png_if_large(png, 540)`），并在 `ScreenImage` 中显式记录裁剪/缩放/旋转与设备触控坐标的映射关系。
+生产 ADB 路径下，控制器会将大图下采样至宽度 540px（`_downscale_png_if_large(png, 540)`）；在 `freeRoam` 模式下会按需编码 JPEG（`quality=82`，仅在体积小于 PNG 时采用，`validateScreenshotDataUrl` 严格校验 PNG/JPEG 载荷），并在 `ScreenImage` 中显式记录裁剪/缩放/旋转与设备触控坐标的映射关系。`deviceSenses` 另包含非阻塞缓存探测的 `vpnActive` 状态。
 
 ## Python JSONL 扩展
 

@@ -15,8 +15,12 @@ import { executionTrace, traceStage, traced } from './execution-trace.js';
 import { ExperienceMemory, type TipContext } from './experience.js';
 import { ContinuousHearing, type HearingAsrAdapter } from './hearing.js';
 import { LivedMemory } from './lived-memory.js';
-import { MediaJournal, type TimedFrame } from './media.js';
-import { ProactiveShareHub, pickShareScreenTitle } from './proactive-share.js';
+import { MediaJournal, isVideoPackage, type TimedFrame } from './media.js';
+import {
+  ProactiveShareHub,
+  isLowValueShareMessage,
+  pickShareScreenTitle,
+} from './proactive-share.js';
 import { AppUiStateGraph } from './ui-state-graph.js';
 import { VisualMemoryVault } from './visual-memory.js';
 import { computeRuntimeTelemetry } from './telemetry-metrics.js';
@@ -214,6 +218,14 @@ export class Runtime {
     watchIntervalMs: number;
   };
   private recentChatInterrupts: number[] = [];
+  private consecutiveChatInterrupts = 0;
+  private pendingChatInterruptCheck: {
+    key: string;
+    fingerprint: string;
+    incoming: string;
+    at: number;
+  } | null = null;
+  private chatWatchNoiseCooldown = new Map<string, number>();
   private sleepingChatBaseline: {
     package: string;
     changeCount: number;
@@ -226,6 +238,10 @@ export class Runtime {
     interruptedBy: string;
     at: string;
   } | null = null;
+  private historyAnchorEventId: number | null = null;
+  private lastMaintenanceQueuedAt = 0;
+  private consecutiveEmptyAbandoned = 0;
+  private lastEmptyAbandonedPkg = '';
   private readonly localAsrConfigured: boolean;
   constructor(
     readonly store: Store,
@@ -336,6 +352,7 @@ export class Runtime {
         feedback: (value) => {
           this.pendingFeedback = value;
         },
+        lastObservation: () => this.lastObservation,
         postObservation: (observation, meta) => {
           const nowMs = Date.now();
           this.lastActionSettledAtMs = nowMs;
@@ -345,6 +362,19 @@ export class Runtime {
             this.lastActionPostObserveMs = meta.postObserveElapsedMs;
           if (meta.delta) this.lastActionDelta = meta.delta;
           this.trackScreenStability(observation, nowMs);
+          if (meta.action && meta.before) {
+            try {
+              this.agiCognition.recordActionForMacroMining({
+                action: meta.action,
+                before: meta.before,
+                after: observation,
+                uiChanged: meta.uiChanged,
+                visualChanged: meta.visualChanged,
+              });
+            } catch {
+              /* Best-effort 0-token macro miner; never blocks action loop. */
+            }
+          }
           const carryKinds: ReadonlySet<Action['kind']> = new Set([
             'swipe',
             'scroll',
@@ -373,13 +403,18 @@ export class Runtime {
             'wait',
             'text',
             'send_chat',
+            'launch',
+            'open_url',
+            'tap_and_type',
+            'scroll_until_text',
+            'relaunch',
+            'close_app',
           ]);
           if (
             carryKinds.has(meta.actionKind) &&
             observation.connected &&
             !observation.sensitive &&
-            observation.screen?.current === true &&
-            (meta.uiChanged === true || meta.visualChanged === true)
+            observation.screen?.current === true
           ) {
             this.carryOverObservation = {
               observation,
@@ -666,6 +701,9 @@ export class Runtime {
    * is still typing or a burst of short messages just landed, wait briefly on the zero-ADB
    * hardware frame timeline until the screen stays stable so she reads all messages together.
    */
+  private chatNoiseKey(o: Observation): string {
+    return `${o.package}:${o.screen?.activity ?? ''}`;
+  }
   private async settleChatBurst(
     o: Observation,
     c: Config,
@@ -675,6 +713,10 @@ export class Runtime {
   ): Promise<Observation> {
     if (!this.isForegroundChatWindow(o) || !this.device.timelineStatus) return o;
     const peerTyping = this.isPeerTypingVisible(o);
+    const noiseKey = this.chatNoiseKey(o);
+    if (!peerTyping && Date.now() < (this.chatWatchNoiseCooldown.get(noiseKey) ?? 0)) {
+      return o;
+    }
     const initial = await this.device.timelineStatus(signal).catch(() => null);
     const readContentMetrics = (st: Awaited<ReturnType<NonNullable<DevicePort['timelineStatus']>>>) => {
       if (!st?.active) return null;
@@ -700,6 +742,7 @@ export class Runtime {
     const started = Date.now();
     const baseChanges = initialMetrics.changeCount;
     let latestChanges = baseChanges;
+    let lastStableMs = stableMs;
     const typingMinWaitMs = Math.min(1200, settleStableMs);
     while (Date.now() - started < maxWaitMs) {
       await new Promise<void>((resolve, reject) => {
@@ -721,11 +764,28 @@ export class Runtime {
       if (!metrics) break;
       latestChanges = metrics.changeCount;
       const curStable = typeof metrics.stableMs === 'number' ? metrics.stableMs : settleStableMs;
+      lastStableMs = curStable;
       if (curStable >= settleStableMs && (!peerTyping || Date.now() - started >= typingMinWaitMs)) {
         break;
       }
     }
     const frameChanges = Math.max(0, latestChanges - baseChanges);
+    if (!peerTyping && lastStableMs < settleStableMs && frameChanges >= 3) {
+      // Continuous animated sticker / cursor / video thumbnail jitter never settled;
+      // suppress burst waiting & mid-think watcher briefly so we never livelock on noise.
+      this.chatWatchNoiseCooldown.set(noiseKey, Date.now() + 60_000);
+      this.store.event(
+        'chat-watcher-noise-suppressed',
+        {
+          package: o.package,
+          reason: 'continuous-chat-animation-never-settled',
+          frameChanges,
+          cooldownMs: 60_000,
+        },
+        null,
+        o.package,
+      );
+    }
     if (frameChanges > 0 || peerTyping) {
       const fresh = await this.screenObservation(
         canObserveCurrent && (canUseImage || c.perception.ocrEnabled),
@@ -751,11 +811,41 @@ export class Runtime {
   private startMidThinkChatWatcher(
     o: Observation,
     signal: AbortSignal,
+    curIncoming = '',
   ): () => Promise<void> {
     if (!this.isForegroundChatWindow(o) || !this.device.timelineStatus) return async () => {};
     const now = Date.now();
-    this.recentChatInterrupts = this.recentChatInterrupts.filter((t) => now - t < 15_000);
-    if (this.recentChatInterrupts.length >= 2) return async () => {};
+    const noiseKey = this.chatNoiseKey(o);
+    if (this.pendingChatInterruptCheck) {
+      const prev = this.pendingChatInterruptCheck;
+      this.pendingChatInterruptCheck = null;
+      if (
+        now - prev.at < 60_000 &&
+        prev.key === noiseKey &&
+        prev.fingerprint === o.fingerprint &&
+        prev.incoming === curIncoming
+      ) {
+        // Prior interrupt re-observed identical UI & chat text -> animated sticker/cursor noise.
+        this.chatWatchNoiseCooldown.set(noiseKey, now + 90_000);
+        this.consecutiveChatInterrupts = 0;
+        this.store.event(
+          'chat-watcher-noise-suppressed',
+          {
+            package: o.package,
+            reason: 'interrupt-produced-no-ui-or-chat-change',
+            cooldownMs: 90_000,
+          },
+          null,
+          o.package,
+        );
+        return async () => {};
+      }
+    }
+    if (now < (this.chatWatchNoiseCooldown.get(noiseKey) ?? 0)) return async () => {};
+    this.recentChatInterrupts = this.recentChatInterrupts.filter((t) => now - t < 120_000);
+    if (this.recentChatInterrupts.length >= 2 || this.consecutiveChatInterrupts >= 2) {
+      return async () => {};
+    }
 
     let stopped = false;
     let baseChanges: number | null = null;
@@ -785,7 +875,15 @@ export class Runtime {
           }
           const shaChanged = !baseSha || !sha || sha !== baseSha;
           if (changeCount > baseChanges && shaChanged) {
-            this.recentChatInterrupts.push(Date.now());
+            const hitAt = Date.now();
+            this.recentChatInterrupts.push(hitAt);
+            this.consecutiveChatInterrupts += 1;
+            this.pendingChatInterruptCheck = {
+              key: noiseKey,
+              fingerprint: o.fingerprint,
+              incoming: curIncoming,
+              at: hitAt,
+            };
             cancelTimer();
             this.interruptThinkingForPriority(
               'chat-new-bubble',
@@ -900,6 +998,14 @@ export class Runtime {
     this.pendingMedia = undefined;
     this.pendingFeedback = undefined;
     this.carryOverObservation = undefined;
+    this.historyAnchorEventId = null;
+    this.lastMaintenanceQueuedAt = 0;
+    this.consecutiveEmptyAbandoned = 0;
+    this.lastEmptyAbandonedPkg = '';
+    this.recentChatInterrupts = [];
+    this.consecutiveChatInterrupts = 0;
+    this.pendingChatInterruptCheck = null;
+    this.chatWatchNoiseCooldown.clear();
     this.pendingAttachment = undefined;
     this.preparedDevice = undefined;
     this.chatNavigationEpoch++;
@@ -1179,6 +1285,7 @@ export class Runtime {
       o.ui = [];
       delete o.screenshot;
       delete o.ocr;
+      delete o.transientNotices;
       if (o.screen) o.screen = { ...o.screen, image: undefined, current: false };
       o.sensitive = true;
     }
@@ -1207,6 +1314,7 @@ export class Runtime {
           ...o,
           screenshot: undefined,
           ocr: undefined,
+          transientNotices: undefined,
           ui: [],
           screen: o.screen ? { ...o.screen, image: undefined, current: false } : undefined,
           sensitive: true,
@@ -1393,7 +1501,9 @@ export class Runtime {
       recallMemory: async (query, signal) => {
         const cfg = this.store.config();
         const o = this.lastObservation;
-        const chat = o ? observeChat(this.store, o) : null;
+        const chat = o
+          ? observeChat(this.store, o, { reuseStableContactByTitle: cfg.freeRoam })
+          : null;
         const outcome = await this.memoryAgent.reviewWithBudget(
           {
             serial: cfg.serial,
@@ -1404,8 +1514,14 @@ export class Runtime {
             recentContext: o ? buildRecentContextFromObservation(o, chat) : [],
             cognitionContext: o ? this.memoryContext(o, chat) : {},
           },
-          cfg.dataConsent ? (p, sig) => this.ask(p, cfg, sig, undefined, true) : undefined,
-          { totalBudgetMs: 6000, waitMs: 6000, allowRetry: true },
+          cfg.dataConsent
+            ? (p, sig) =>
+                this.ask(p, cfg, sig, undefined, true, undefined, undefined, undefined, {
+                  lowReasoning: true,
+                  timeoutMs: 22_000,
+                })
+            : undefined,
+          { totalBudgetMs: 12000, waitMs: 6000, allowRetry: true, allowLocalFastRecall: cfg.freeRoam },
           signal,
         );
         this.pendingRecallResult = {
@@ -1445,9 +1561,10 @@ export class Runtime {
       expected?: SemanticTarget['expected'];
       ocr?: boolean;
       visionReady?: boolean;
+      flashScanSinceMs?: number;
     } = {},
   ) {
-    const { notBefore, expected } = options;
+    const { notBefore, expected, flashScanSinceMs } = options;
     const epoch = this.epoch;
     let raw: Observation;
     try {
@@ -1460,6 +1577,7 @@ export class Runtime {
           ? {
               postAction: true,
               baselineVisualSha: this.lastObservation?.visualFingerprint,
+              ...(typeof flashScanSinceMs === 'number' ? { flashScanSinceMs } : {}),
             }
           : undefined,
       );
@@ -1525,7 +1643,7 @@ export class Runtime {
     allowCoordinateFallback = false,
   ) {
     return prepareRuntimeScreenAction(
-      { store: this.store, perception: this.perception },
+      { store: this.store, perception: this.perception, device: this.device },
       action,
       o,
       signal,
@@ -1595,6 +1713,7 @@ export class Runtime {
     frames?: TimedFrame[],
     attachmentImages?: { ref: string; label: string; png: string }[],
     previewCrop?: GenerationInput['previewCrop'],
+    extra?: { lowReasoning?: boolean; timeoutMs?: number },
   ) {
     let zoomCrop: GenerationInput['zoomCrop'];
     if (!summary && !previewCrop && screenshot) {
@@ -1656,7 +1775,7 @@ export class Runtime {
       }
     }
     const conversationHistory =
-      !summary && !previewCrop ? this.buildDecisionHistory(10, 8000) : undefined;
+      !summary && !previewCrop ? this.buildDecisionHistory(12, 8000) : undefined;
     const isAutonomousExploreTurn =
       !summary &&
       !previewCrop &&
@@ -1665,6 +1784,7 @@ export class Runtime {
       !['com.tencent.mm', 'com.tencent.mobileqq'].includes(this.lastObservation?.package ?? '');
     const explorationTemperature = isAutonomousExploreTurn
       ? this.currentAttentionCue?.focusDrift ||
+        this.currentAttentionCue?.restlessBoredom ||
         computeLifeRhythm(this.store, new Date(), this.lastObservation?.package).monotonyScore >= 65
         ? 0.95
         : 0.85
@@ -1683,6 +1803,19 @@ export class Runtime {
       audioClips,
       previewCrop,
       zoomCrop,
+      ...(extra?.lowReasoning ? { lowReasoning: true } : {}),
+      ...(extra?.timeoutMs !== undefined ? { timeoutMs: extra.timeoutMs } : {}),
+      ...(!summary && !previewCrop
+        ? {
+            onEarlyAction: (action, elapsedMs) => {
+              const kind =
+                action && typeof action === 'object' && typeof (action as any).kind === 'string'
+                  ? (action as any).kind
+                  : 'unknown';
+              traceStage('model-early-action', { kind, elapsedMs });
+            },
+          }
+        : {}),
     });
   }
   /**
@@ -1690,8 +1823,9 @@ export class Runtime {
    * 让主决策模型像连续多轮对话一样自然记住刚才看过什么、说过什么、操作了什么以及结果。
    */
   private buildDecisionHistory(
-    maxTurns = 10,
+    maxTurns = 12,
     maxChars = 8000,
+    stride = 6,
   ): Array<{ role: 'user' | 'assistant'; content: string }> {
     const sinceIso = new Date(Date.now() - 24 * 3600_000).toISOString();
     const rows = (
@@ -1746,6 +1880,7 @@ export class Runtime {
     };
 
     interface TurnPair {
+      id: number;
       user: string;
       assistant: string;
     }
@@ -1753,6 +1888,7 @@ export class Runtime {
     let prevResultNote = '';
     // 折叠连续的 rest 轮次为单条汇总，避免多轮纯“休息/瘫”形成 few-shot 惯性复读
     let restStreakCount = 0;
+    let restLastId = 0;
     let restFirstStamp = '';
     let restLastStamp = '';
     let restLastPkg: string | null = null;
@@ -1761,11 +1897,13 @@ export class Runtime {
       if (restStreakCount <= 0) return;
       if (restStreakCount === 1) {
         turns.push({
+          id: restLastId,
           user: `[${restLastStamp} | ${formatPkg(restLastPkg)}] 历史画面轮次（纯文本回顾，无旧图）`,
           assistant: JSON.stringify({ outcome: 'rest', reason: restLastReason }),
         });
       } else {
         turns.push({
+          id: restLastId,
           user: `[${restFirstStamp}–${restLastStamp} | ${formatPkg(restLastPkg)}] 历史休息区间（已连续休息 ${restStreakCount} 轮，折叠为一条）`,
           assistant: JSON.stringify({
             outcome: 'rest',
@@ -1775,6 +1913,7 @@ export class Runtime {
         });
       }
       restStreakCount = 0;
+      restLastId = 0;
       restFirstStamp = '';
       restLastStamp = '';
       restLastPkg = null;
@@ -1807,6 +1946,7 @@ export class Runtime {
       if (outcome === 'rest') {
         if (restStreakCount === 0) restFirstStamp = localStamp;
         restStreakCount += 1;
+        restLastId = ev.id;
         restLastStamp = localStamp;
         restLastPkg = ev.package;
         restLastReason = reason || evaluation;
@@ -1838,10 +1978,24 @@ export class Runtime {
             deltaParts.push('画面无明显变化');
           else if (delta?.uiChanged === true || delta?.visualChanged === true)
             deltaParts.push('画面有变化');
+          const unsentDraft =
+            nd.action?.kind === 'compose_text' &&
+            (nd.action?.send === true ||
+              (Array.isArray(nd.action?.messages) && nd.action.messages.length >= 2)) &&
+            nd.result?.sent === false;
+          if (unsentDraft) {
+            deltaParts.push(
+              `草稿已留在输入框但尚未发出（sentCount=${nd.result?.sentCount ?? 0}），切勿再调用 compose_text 重复写入，请直接点截图里的发送键或用 send_chat`,
+            );
+          }
           outcomeNote = `上步动作回执：${stage}${deltaParts.length ? `（${deltaParts.join('，')}）` : ''}`;
         } else if (next.kind === 'action-error') {
           outcomeNote = `上步动作报错：${redact(String(nd.error ?? nd.code ?? 'error')).slice(0, 100)}`;
         }
+      }
+      if (!outcomeNote && outcome === 'abandoned' && !actObj) {
+        outcomeNote =
+          '上步只声明了 abandoned 且未附带动作，手机停留在原页面（切应用请附带 launch/close_app/back 动作）';
       }
 
       const userLine =
@@ -1853,21 +2007,51 @@ export class Runtime {
         ...(evaluation ? { evaluation } : {}),
         ...(actObj ? { action: actObj } : {}),
       };
-      turns.push({ user: userLine, assistant: JSON.stringify(assistantObj) });
+      turns.push({ id: ev.id, user: userLine, assistant: JSON.stringify(assistantObj) });
       prevResultNote = outcomeNote;
     }
     flushRestStreak();
 
-    const recentTurns = turns.slice(-maxTurns);
-    const selected: TurnPair[] = [];
-    let usedChars = 0;
-    for (let i = recentTurns.length - 1; i >= 0; i--) {
-      const t = recentTurns[i];
-      const len = t.user.length + t.assistant.length;
-      if (selected.length > 0 && usedChars + len > maxChars) break;
-      selected.unshift(t);
-      usedChars += len;
+    if (!turns.length) {
+      this.historyAnchorEventId = null;
+      return [];
     }
+    const turnsChars = (slice: TurnPair[]) =>
+      slice.reduce((sum, t) => sum + t.user.length + t.assistant.length, 0);
+    let startIdx =
+      this.historyAnchorEventId !== null
+        ? turns.findIndex((t) => t.id === this.historyAnchorEventId)
+        : -1;
+    if (startIdx < 0) {
+      startIdx = turns.length;
+      let usedChars = 0;
+      for (let i = turns.length - 1; i >= 0; i--) {
+        const len = turns[i].user.length + turns[i].assistant.length;
+        if (
+          startIdx < turns.length &&
+          (turns.length - startIdx >= maxTurns || usedChars + len > maxChars)
+        )
+          break;
+        startIdx = i;
+        usedChars += len;
+      }
+    } else {
+      let slice = turns.slice(startIdx);
+      if (slice.length > maxTurns || turnsChars(slice) > maxChars) {
+        const safeStride = Math.max(1, stride);
+        startIdx = Math.min(turns.length - 1, startIdx + safeStride);
+        slice = turns.slice(startIdx);
+        while (
+          startIdx < turns.length - 1 &&
+          (slice.length > maxTurns || turnsChars(slice) > maxChars)
+        ) {
+          startIdx += 1;
+          slice = turns.slice(startIdx);
+        }
+      }
+    }
+    const selected = turns.slice(startIdx);
+    this.historyAnchorEventId = selected[0]?.id ?? null;
     const messages: Array<{ role: 'user' | 'assistant'; content: string }> = [];
     for (const t of selected) {
       messages.push({ role: 'user', content: t.user }, { role: 'assistant', content: t.assistant });
@@ -1956,13 +2140,13 @@ export class Runtime {
         attentionCue: this.currentAttentionCue,
         evolvingSelf: this.selfEvolution.context(c.serial, chat?.title),
         lifeRhythm: computeLifeRhythm(this.store, new Date(), o.package),
-        curiositySeeds: this.lifeStudio.activeCuriosityContext(5),
+        curiositySeeds: this.lifeStudio.activeCuriosityContext(c.freeRoam ? 4 : 5),
         ownerNotes: this.lifeStudio.pendingOwnerNotes(6),
         feedbackForOwner: this.selfIteration.pendingOwnerFeedback(2),
         recentSurprises: this.intelligence.recentHighSurprises(3),
         coreMemory: this.agiCognition.coreMemoryContext(),
         livingSkills: livingSkills ?? this.agiCognition.skillsContextForPackage(o.package, 6, c.freeRoam),
-        activeFacts: this.agiCognition.activeFactsContext(10),
+        activeFacts: this.agiCognition.activeFactsContext(c.freeRoam ? 8 : 10),
         worldPulse: this.worldFeeds.pulseContext(4),
         verifiedRecalls: this.currentVerifiedRecalls,
         pendingRecallResult: (() => {
@@ -2029,7 +2213,7 @@ export class Runtime {
       return;
     }
     if (this.cognitionMaintenance.isRunning()) {
-      await this.cognitionMaintenance.yieldForTick(120);
+      await this.cognitionMaintenance.yieldForTick(30);
       if (this.disposed || this.mode() !== 'running') return;
     }
     // Each model/device request owns its deadline. A shared round deadline would
@@ -2154,6 +2338,7 @@ export class Runtime {
       const carriedExpires = carried?.observation.screen?.expiresAt
         ? Date.parse(carried.observation.screen.expiresAt)
         : Number.NaN;
+      const maxCarryAgeMs = Math.min(5000, Math.floor(c.perception.maxObservationAgeMs * 0.4));
       const canReuseCarried =
         fromScheduler &&
         c.freeRoam &&
@@ -2164,7 +2349,7 @@ export class Runtime {
         !carried.observation.sensitive &&
         !this.pendingMedia &&
         !this.pendingAttachment &&
-        Date.now() - carried.at <= 2500 &&
+        Date.now() - carried.at <= maxCarryAgeMs &&
         (!Number.isFinite(carriedExpires) || carriedExpires > Date.now() + 2000) &&
         (!canUseImage || Boolean(carried.observation.screenshot));
       let o: Observation;
@@ -2277,7 +2462,11 @@ export class Runtime {
             cognition: this.cognition,
             agiCognition: this.agiCognition,
             memoryAgent: this.memoryAgent,
-            askSummary: (promptText, cfg, sig) => this.ask(promptText, cfg, sig, undefined, true),
+            askSummary: (promptText, cfg, sig) =>
+              this.ask(promptText, cfg, sig, undefined, true, undefined, undefined, undefined, {
+                lowReasoning: true,
+                timeoutMs: 22_000,
+              }),
           },
           {
             config: c,
@@ -2298,7 +2487,7 @@ export class Runtime {
         attentionAtDecision = perceived.attentionAtDecision;
         // Start mid-think watcher only after local synchronous cognition search completes so
         // event-loop CPU work cannot delay timeline-status heartbeats.
-        stopChatWatcher = this.startMidThinkChatWatcher(o, ac.signal);
+        stopChatWatcher = this.startMidThinkChatWatcher(o, ac.signal, perceived.chat?.incoming ?? '');
         d = await thinkTick(
           {
             store: this.store,
@@ -2316,6 +2505,8 @@ export class Runtime {
         this.inThinkingPhase = false;
         await stopChatWatcher();
       }
+      this.consecutiveChatInterrupts = 0;
+      this.pendingChatInterruptCheck = null;
       this.lastThinkMs = performance.now() - thinkPhaseStarted;
       this.screenChangesSinceLastDecision = 0;
       this.lastActionDelta = null;
@@ -2542,6 +2733,80 @@ export class Runtime {
             screenshotBase64: o.screenshot,
             sensitive: o.sensitive,
           });
+        } else if (typeof d.diary === 'string' && d.diary.trim().length >= 12 && o.screenshot) {
+          const diaryBody = d.diary.trim();
+          const shareTitle = pickScreenTitle();
+          this.proactiveShares.propose({
+            kind: 'scrapbook',
+            package: o.package,
+            title: shareTitle,
+            message: diaryBody.slice(0, 120),
+            mood,
+            screenshotBase64: o.screenshot,
+            sensitive: o.sensitive,
+          });
+          void this.visualMemory
+            .remember({
+              kind: 'scene',
+              package: o.package,
+              title: shareTitle,
+              caption: diaryBody.slice(0, 220),
+              tags: [mood, o.package.split('.').pop() || 'scene'],
+              mood,
+              screenshotBase64: o.screenshot,
+              sensitive: o.sensitive,
+            })
+            .catch(() => {});
+        } else if (
+          c.freeRoam &&
+          mediaFrames.length > 0 &&
+          sampled &&
+          o.screenshot &&
+          (this.media.sessions().find((s) => s.id === sampled.sessionId)?.trigger === 'watch' ||
+            isVideoPackage(o.package)) &&
+          d.outcome === 'continue' &&
+          !['compose_text', 'send_chat', 'clear_text', 'replace_text'].includes(
+            d.action?.kind ?? '',
+          )
+        ) {
+          // 自由模式下部分模型省略 mediaReflection，仅写 thought/reason；过滤掉加载与纯点击碎语后兜底留存画面记忆
+          const thought = (d.life?.thought || '').replace(/\s+/g, ' ').trim();
+          const reasonText = (d.reason || '').replace(/\s+/g, ' ').trim();
+          const candidateBody =
+            thought.length >= 12 &&
+            !/\d+张保留画面|\d+个采样画面|自动转写|内部音轨|暂停|rest/.test(thought)
+              ? thought
+              : reasonText;
+          const lowValueFallback =
+            candidateBody.length < 12 ||
+            isLowValueShareMessage(candidateBody) ||
+            /没渲染出|未渲染|占位|仍是静止封面|没有新画面|画面没动|未加载出来|一片空白|登录页|白屏加载|加载圈|正在加载|点一下|再点|先退回|先关掉|弹个|弹窗|搜出来了|刚点完赞/.test(
+              candidateBody,
+            );
+          if (!lowValueFallback) {
+            const shareTitle = pickScreenTitle();
+            this.proactiveShares.propose({
+              kind: 'media-highlight',
+              package: o.package,
+              title: shareTitle,
+              message: candidateBody.slice(0, 120),
+              mood,
+              screenshotBase64: o.screenshot,
+              sensitive: o.sensitive,
+            });
+            void this.visualMemory
+              .remember({
+                kind: 'media',
+                package: o.package,
+                title: shareTitle,
+                caption: candidateBody.slice(0, 220),
+                tags: [mood, o.package.split('.').pop() || 'media'],
+                mood,
+                screenshotBase64: o.screenshot,
+                sensitive: o.sensitive,
+              })
+              .catch(() => {});
+          }
         }
       }
       const acknowledge = () => {
@@ -2549,6 +2814,8 @@ export class Runtime {
           this.store.markConversationHandled(chat.id, chat.incoming);
       };
       if (d.outcome === 'rest') {
+        this.consecutiveEmptyAbandoned = 0;
+        this.lastEmptyAbandonedPkg = '';
         acknowledge();
         const requestedSeconds = Math.min(86400, Math.max(30, d.restSeconds ?? 60));
         const manualWake = this.manualWakeContext();
@@ -2627,14 +2894,56 @@ export class Runtime {
             g.id,
             o.package,
           );
-        acknowledge();
-        if (g) {
+        if (g && !(d.outcome === 'abandoned' && d.goal)) {
           this.store.updateGoal(g.id, { status: d.outcome });
           this.attentionDynamics.recordGoalFinished(g);
           this.returnToAutonomous(g.source);
         }
-        this.nextAction = null;
-        return;
+        // Abandoning a thread while explicitly supplying a switch/exit action should run that
+        // action right away instead of dropping it and looping on the same screen.
+        if (d.outcome === 'abandoned' && d.action) {
+          this.consecutiveEmptyAbandoned = 0;
+          this.lastEmptyAbandonedPkg = '';
+          if (!d.goal) g = undefined;
+        } else if (c.freeRoam && d.outcome === 'abandoned' && !d.action) {
+          if (this.lastEmptyAbandonedPkg !== o.package) {
+            this.consecutiveEmptyAbandoned = 1;
+            this.lastEmptyAbandonedPkg = o.package;
+          } else {
+            this.consecutiveEmptyAbandoned++;
+          }
+          const isLauncher = !o.package || /launcher|home|systemui/i.test(o.package);
+          if (this.consecutiveEmptyAbandoned >= 2 && !isLauncher) {
+            this.consecutiveEmptyAbandoned = 0;
+            this.lastEmptyAbandonedPkg = '';
+            if (!d.goal) g = undefined;
+            this.store.event(
+              'abandoned-loop-escape',
+              {
+                package: o.package,
+                reason: d.reason,
+                action: 'key:home',
+              },
+              g?.id,
+              o.package,
+            );
+            d.action = { kind: 'key', key: 'home' };
+          } else {
+            acknowledge();
+            this.nextAction = null;
+            delay = Math.min(delay, 1200);
+            return;
+          }
+        } else {
+          this.consecutiveEmptyAbandoned = 0;
+          this.lastEmptyAbandonedPkg = '';
+          acknowledge();
+          this.nextAction = null;
+          return;
+        }
+      } else {
+        this.consecutiveEmptyAbandoned = 0;
+        this.lastEmptyAbandonedPkg = '';
       }
       if (!d.action) {
         acknowledge();
@@ -2880,7 +3189,6 @@ export class Runtime {
         }
         acknowledge();
         this.failures = 0;
-        if (action.kind !== 'recall') this.queueMemoryMaintenance();
         return this.store.config().freeRoam ? 200 : 1000;
       }
     }
@@ -2919,7 +3227,7 @@ export class Runtime {
     const event = this.store.event('rest', { wakeAt, reason: this.reason });
     this.livedMemory.recordRest(event, wakeAt, this.reason, this.lastObservation ?? undefined);
     // Quiet rest intervals are ideal for resuming checkpointed background reflection.
-    if (queueMaintenance) this.queueMemoryMaintenance();
+    if (queueMaintenance) this.queueMemoryMaintenance({ urgent: true });
   }
   addHumanGoal(title: string) {
     this.captureSuspendedIntent('owner-goal');
@@ -2944,6 +3252,7 @@ export class Runtime {
     this.device.abort('记忆已更新，取消旧决策');
     this.nextAction = null;
     this.inlineCognitionBatch = null;
+    this.historyAnchorEventId = null;
     this.cognitiveContext = { hits: [], mode: 'changed' };
     this.cognition.close();
     if (this.mode() === 'running') this.schedule(1000);
@@ -2951,7 +3260,16 @@ export class Runtime {
   async cognitionSearch(query: string, signal?: AbortSignal) {
     return this.cognition.search(query, {}, signal, 12, false);
   }
-  private queueMemoryMaintenance() {
+  private queueMemoryMaintenance(options?: { urgent?: boolean }) {
+    const now = Date.now();
+    const bypass =
+      options?.urgent === true ||
+      this.cognitionMaintenance.checkpointIndex() > 0 ||
+      this.cognitionMaintenance.hasPendingSlowMindWork();
+    if (!bypass && this.lastMaintenanceQueuedAt > 0 && now - this.lastMaintenanceQueuedAt < 15_000) {
+      return;
+    }
+    this.lastMaintenanceQueuedAt = now;
     this.cognitionMaintenance.queue();
   }
   async settleMemoryMaintenance() {
@@ -2991,7 +3309,9 @@ export class Runtime {
   ) {
     const c = this.store.config();
     const o = this.lastObservation;
-    const chat = o ? observeChat(this.store, o) : null;
+    const chat = o
+      ? observeChat(this.store, o, { reuseStableContactByTitle: c.freeRoam })
+      : null;
     const effectiveChat =
       options.conversationTitle && !chat
         ? ({
@@ -3016,8 +3336,14 @@ export class Runtime {
         recentContext: o ? buildRecentContextFromObservation(o, effectiveChat) : [],
         cognitionContext: o ? this.memoryContext(o, effectiveChat) : {},
       },
-      c.dataConsent ? (promptText, sig) => this.ask(promptText, c, sig, undefined, true) : undefined,
-      { totalBudgetMs: 6000, waitMs: 6000, allowRetry: true },
+      c.dataConsent
+        ? (promptText, sig) =>
+            this.ask(promptText, c, sig, undefined, true, undefined, undefined, undefined, {
+              lowReasoning: true,
+              timeoutMs: 22_000,
+            })
+        : undefined,
+      { totalBudgetMs: 12000, waitMs: 6000, allowRetry: true, allowLocalFastRecall: c.freeRoam },
       signal,
     );
   }

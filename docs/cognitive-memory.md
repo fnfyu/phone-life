@@ -27,7 +27,7 @@
 ## 运行闭环与后台维护流水线
 
 1. **来源编码**：从长期记忆、原始日记、人物账本、已验证经验、实用窍门（`tip:*`）、人工笔记和连续经历档案编码来源；按新颖性、目标、重要性、实际参与和情绪/评价文字线索安排整理优先级。文字线索不是“真实情绪体验”的证明。
-2. **混合召回与灵感火花**：本地向量、关键词/中文二元组、分类型时间衰减、重要性、当前场景和最多 2 跳（`visited < 48`）有界关联传播共同召回；同一应用 25 秒内查询词项 Jaccard 重叠 ≥0.38 时直接复用上次查询向量。另有只读跨语境联想火花 `serendipitousRecall()`，由当前屏幕文本触发、不增加激活次数。提示词按字符预算取多类记忆，不加载整个档案。
+2. **混合召回与灵感火花**：本地向量、关键词/中文二元组、分类型时间衰减、重要性、当前场景和最多 2 跳（`visited < 48`）有界关联传播共同召回；`CognitiveMemory` 维护按版本号失效的节点/向量/访问增量缓存并自动裁剪过期 `cognitive_queue` 片段；同一应用 25 秒内查询词项 Jaccard 重叠 ≥0.38 时直接复用上次查询向量。另有只读跨语境联想火花 `serendipitousRecall()`，由当前屏幕文本触发、不增加激活次数。提示词按字符预算取多类记忆，不加载整个档案。
 3. **决策引用与附带提案**：同一个决策脑看到为什么想起、来源状态、当前兴趣与可选建议，自主决定下一步。`memoryUsed` 仅记录模型声明引用并标为 `model-declared; not causal proof`。本轮回复可附带 `cognition` 提案，不额外消耗整理额度；无效提案记为 `cognitive-proposal-rejected`，不成为手机操作许可或阻碍。
 4. **10 阶段协作可让出后台流水线（`RuntimeCognitionMaintenance`）**：运行态空闲或跨日时按序推进（手动暂停时不自动运行；人工反思 `cognitionReflect` 独立运行且不改变暂停状态），涵盖：
    - 认知向量补建与巩固（默认至少 6 条待整理来源、间隔 30 分钟、每天至多 24 次额外认知整理，受全局预算约束）；
@@ -45,10 +45,10 @@
 
 除基础 E5 认知图外，现行系统还包含以下已接入 Runtime / RPC 的扩展子系统：
 
-- **三阶段只读记忆查证员（`MemoryAgent`，`src/memory-agent.ts`）**：维护独立表 `memory_agent_stats` / `memory_agent_runs`，通过本地预筛 → 轻量模型复核（支持二次改写查询）→ 原库原文水合，单轮最多注入 2 条 `verifiedRecalls`；支持异步补查交接以及模型主动发出 `{kind:'recall', query}` 动作查旧账。当 `cognition.enabled` 开启且未显式设 `memoryAgentEnabled = false` 时，配置了摘要模型或有聊天新消息时自动启用。
+- **三阶段只读记忆查证员（`MemoryAgent`，`src/memory-agent.ts`）**：维护独立表 `memory_agent_stats` / `memory_agent_runs`，通过本地预筛 → 轻量模型复核（支持二次改写查询）→ 原库原文水合，单轮最多注入 2 条 `verifiedRecalls`；支持异步补查交接、高置信线索或模型超时时的零 LLM 本地快召回（`allowLocalFastRecall` / `quickLocalRecall`），以及模型主动发出 `{kind:'recall', query}` 动作查旧账。当 `cognition.enabled` 开启且未显式设 `memoryAgentEnabled = false` 时，配置了摘要模型或有聊天新消息时自动启用。
 - **5 合 1 认知与技能演进引擎（`AgiCognitionEngine`，`src/agi-cognition.ts`）**：持久化并在「记忆星图」页展示 L1 核心记忆块（`core_memory_blocks`，4 个槽位 `about_owner`/`current_obsessions`/`active_projects`/`self_notes`）、活体技能包（`living_skills`，含 L1 软技能与 L2 肌肉记忆宏）、双时间线事实图谱（`bitemporal_facts`，`validFrom`/`validTo`/`supersededBy`）、夜间做梦与反事实复盘（`dream_logs`）及个人长期基准评测（`eval_runs`）。
-  - **L1 软技能与跨应用迁移**：自然语言攻略与探索技巧按当前应用、画面上下文与目标语义召回；支持同类应用间以假设形式迁移（`fromPackage` / `fromApp`），应用特有或手势冲突的习惯保留在具体包名下。非敏感 QQ/微信教学对话经 `asyncSlowMind` 由伙伴自主沉淀实用窍门。
-  - **L2 肌肉记忆宏（`run_skill`）**：参数化声明式语义步骤序列（`launch`、`tap_text`、`tap_and_type`、`scroll_until_text`、`scroll`、`key`、`wait`），本地执行无需逐轮往返模型；严格按应用绑定（同类应用不标为可执行）、禁止包含 `send_chat`/`voice_message`/`asset_share`/破坏性操作或固定像素坐标，每步做轻量断言（`expectPackage`/`expectText`），连续失败 2 次自动降级。
+  - **L1 软技能与跨应用迁移**：自然语言攻略与探索技巧按当前应用、画面上下文与目标语义召回；支持同类应用间以假设形式迁移（`fromPackage` / `fromApp`），应用特有或手势冲突的习惯保留在具体包名下。非敏感 QQ/微信教学对话经 `asyncSlowMind` 由伙伴自主沉淀实用窍门；历史误混入 `self_notes` 的具体 App UI 排障条目会幂等迁入 `living_skills`。
+  - **L2 肌肉记忆宏（`run_skill`）**：参数化声明式语义步骤序列（`launch`、`tap_text`、`tap_and_type`、`scroll_until_text`、`scroll`、`key`、`wait`），本地执行无需逐轮往返模型；严格按应用绑定（同类应用不标为可执行，误标为 `*` 的具体应用宏会自动自愈还原）、禁止包含 `send_chat`/`voice_message`/`asset_share`/破坏性操作或固定像素坐标，每步做轻量断言（`expectPackage`/`expectText`），连续失败 2 次自动降级；并支持从重复出现的非聊天安全动作轨迹自动挖掘可执行宏。
 - **视觉记忆相册（`VisualMemoryVault`，`src/visual-memory.ts`）**：独立表 `visual_memories`（上限 120 条 LRU，按 `imageSha256` 去重，屏蔽敏感/密码界面），复用同一本地 `multilingual-e5-small` 嵌入模型做视觉混合检索。
 - **交互式记忆星图（`cognitive-graph.ts` / `MemoryGraph`）**：基于 Cytoscape 展示上限 400 节点 / 1600 边的关联图谱（含筛选、时间范围、历史视图与 `topic` 主题节点）。
 - **App 界面状态地图（`UiStateGraph`，`src/ui-state-graph.ts`）**：记录各 App 页面状态节点（上限 260）与跳转边（上限 600）、变化率与卡点统计，并输入夜间做梦复盘。
@@ -80,7 +80,7 @@
 
 使用 [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small)，固定修订 `614241f622f53c4eeff9890bdc4f31cfecc418b3`，384 维，MIT 许可。安装器校验六个文件的 SHA-256 和大小，全部完成才发布 `memory-model.json`；470 MB 权重不放进应用安装包。
 
-运行时只从本地 safetensors 加载（`local_files_only=True`、`trust_remote_code=False`），文本经本机 JSONL 子进程传给本地模型。采用 E5 的 `query: ` / `passage: ` 前缀、掩码均值池化、L2 归一化，固定 CPU `float32`、`attn_implementation="eager"`、`torch.set_num_threads(1)`。
+运行时只从本地 safetensors 加载（`local_files_only=True`、`trust_remote_code=False`），文本经本机 JSONL 子进程传给本地模型。采用 E5 的 `query: ` / `passage: ` 前缀、掩码均值池化、L2 归一化，`attn_implementation="eager"`，默认固定单线程 CPU `float32`（`torch.set_num_threads(1)`）以保障 Windows Torch 确定性；设置环境变量 `PHONE_LIFE_EMBED_CUDA=1` 时可按需启用 CUDA FP32 加速，异常时自动回退至单线程 CPU。
 
 准备模型（不改数据库或运行配置；`setup-memory.ps1` 不读取 `PHONE_LIFE_PYTHON`，默认复用 `.venv-voice\Scripts\python.exe`）：
 

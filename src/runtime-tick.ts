@@ -144,7 +144,22 @@ export function applyTickDecisionUpdates(
   if (mediaFrames.length && sampled) {
     const to = mediaFrames.length;
     deps.media.presented(sampled.sessionId, to);
-    const screenTitle = Array.isArray(o.ui) ? pickShareScreenTitle(o.ui, '') : '';
+    const uiNodes = Array.isArray(o.ui) ? o.ui : [];
+    const screenTitle = uiNodes.length ? pickShareScreenTitle(uiNodes, '') : '';
+    const visibleLabels = uiNodes
+      .filter((n) => n.visible !== false && !n.password)
+      .map((n) => `${n.text} ${n.description}`.trim());
+    const hasSearchUi =
+      uiNodes.some((n) => n.visible !== false && n.editable && n.focused) ||
+      visibleLabels.some((t) => /搜索历史|大家都在搜|热门搜索|猜你想搜|综合\s*99\+?\s*第\s*1\s*个标签/.test(t));
+    const hasFeedNavTabs =
+      visibleLabels.some((t) => /^首页$/.test(t)) &&
+      visibleLabels.some((t) => /^(?:动态|发现|朋友|消息)$/.test(t)) &&
+      visibleLabels.some((t) => /^我的$/.test(t));
+    const hasPlayerControls = visibleLabels.some((t) =>
+      /发弹幕|倍速|全屏|进度条|暂停|清晰度|投币|小窗播放/.test(t),
+    );
+    const skipPrerollBrowse = hasSearchUi || (hasFeedNavTabs && !hasPlayerControls);
     if (d.mediaReflection?.sessionId === sampled.sessionId) {
       deps.media.reflect(
         sampled.sessionId,
@@ -161,7 +176,9 @@ export function applyTickDecisionUpdates(
           ? `${reasonGist}（${evalGist}）`
           : reasonGist || evalGist;
       if (combinedGist) {
-        deps.media.recordWatchedGist(sampled.sessionId, combinedGist, screenTitle);
+        deps.media.recordWatchedGist(sampled.sessionId, combinedGist, screenTitle, {
+          skipPrerollBrowse,
+        });
       }
     }
     deps.clearPendingMedia();
@@ -609,7 +626,13 @@ export function handleRuntimeTickError(
   }
   const failures = deps.incrementFailures();
   const reason = redact(String(e));
-  const delay = Math.min(300000, 15000 * 2 ** Math.min(failures, 5));
+  const transientUpstream =
+    /ECONNRESET|ETIMEDOUT|EPIPE|before secure TLS connection was established|模型请求超时|缺少 finish_reason|模型流提前中断|HTTP 50[0234]/i.test(
+      reason,
+    );
+  const delay = transientUpstream
+    ? Math.min(300000, 4000 * 2 ** Math.min(failures, 7))
+    : Math.min(300000, 15000 * 2 ** Math.min(failures, 5));
   deps.setPhase('error');
   deps.setReason(reason);
   deps.store.event('runtime-error', { reason, backoffMs: delay });

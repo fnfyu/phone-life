@@ -187,6 +187,69 @@ export function validateScreenshot(value: string): string {
   }
   return base64;
 }
+
+function validateJpegBytes(bytes: Buffer): void {
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+    throw new Error('jpeg-soi');
+  }
+  if (bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9) {
+    throw new Error('jpeg-eoi');
+  }
+  let offset = 2;
+  let foundSof = false;
+  while (offset + 1 < bytes.length) {
+    if (bytes[offset] !== 0xff) throw new Error('jpeg-marker');
+    while (offset < bytes.length && bytes[offset] === 0xff) offset++;
+    if (offset >= bytes.length) break;
+    const marker = bytes[offset++];
+    if (marker === 0xd9 || marker === 0xda) break; // EOI or SOS (entropy-coded scan follows)
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue; // standalone markers
+    if (offset + 2 > bytes.length) throw new Error('jpeg-len');
+    const segLen = bytes.readUInt16BE(offset);
+    if (segLen < 2 || offset + segLen > bytes.length) throw new Error('jpeg-seg');
+    if (
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf)
+    ) {
+      if (segLen < 7) throw new Error('jpeg-sof');
+      const height = bytes.readUInt16BE(offset + 3);
+      const width = bytes.readUInt16BE(offset + 5);
+      if (!width || !height || width > 16384 || height > 16384 || width * height > 40_000_000) {
+        throw new Error('jpeg-dims');
+      }
+      foundSof = true;
+    }
+    offset += segLen;
+  }
+  if (!foundSof) throw new Error('jpeg-no-sof');
+}
+
+/** Validate a screenshot (strict PNG or JPEG) and return a canonical data URL for multimodal APIs. */
+export function validateScreenshotDataUrl(value: string): string {
+  const stripped = value.startsWith('data:image/png;base64,')
+    ? value.slice(22)
+    : value.startsWith('data:image/jpeg;base64,')
+      ? value.slice(23)
+      : value;
+  if (!stripped || stripped.length > 16 * 1024 * 1024 || stripped.length % 4 !== 0) {
+    throw new ModelCallError('截屏必须是规范且不超过 12 MiB 的 PNG/JPEG base64', 'INVALID_SCREENSHOT');
+  }
+  const bytes = Buffer.from(stripped, 'base64');
+  if (bytes.toString('base64') !== stripped) {
+    throw new ModelCallError('截屏必须是规范 PNG/JPEG base64', 'INVALID_SCREENSHOT');
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    try {
+      validateJpegBytes(bytes);
+    } catch {
+      throw new ModelCallError('JPEG结构或尺寸无效', 'INVALID_SCREENSHOT');
+    }
+    return 'data:image/jpeg;base64,' + stripped;
+  }
+  return 'data:image/png;base64,' + validateScreenshot(stripped);
+}
 export class VisionModel {
   private verifiedKey: string | undefined;
   private observedConfigKey: string | undefined;

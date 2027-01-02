@@ -107,6 +107,8 @@ export interface ChatIdentityOptions {
   inspection?: { conversationId: string; fromFingerprint: string };
   /** Runtime-owned receipt for the ordinary Back navigation from that verified profile. */
   inspectionReturn?: { conversationId: string; fromFingerprint: string };
+  /** Dedicated-device freeRoam opt-in: reuse existing same-channel contact thread by exact UI title instead of minting duplicate provisional IDs on empty-tree QQ/WeChat re-entry. */
+  reuseStableContactByTitle?: boolean;
 }
 export interface IdentityLinkProposal {
   personId: string;
@@ -339,6 +341,40 @@ export function resolveConversationIdentity(
           (overlap(x.lastVisible) ||
             (!visible && !x.lastVisible && x.lastFingerprint === o.fingerprint)),
       );
+  if (!identity && options.reuseStableContactByTitle && !perception && !accountId && kind === 'contact') {
+    const normalizedTitle = title.replace(/\s+/g, ' ').trim();
+    const plausibleTitle =
+      normalizedTitle.length >= 1 &&
+      normalizedTitle.length <= 40 &&
+      !noise.test(normalizedTitle) &&
+      !/^(?:微信|QQ|消息|联系人|聊天|搜索|通讯录)$/i.test(normalizedTitle);
+    if (plausibleTitle) {
+      const sameTitle = all.filter(
+        (x) =>
+          x.scope === scope &&
+          x.channel === channel &&
+          x.kind === 'contact' &&
+          x.title.replace(/\s+/g, ' ').trim() === normalizedTitle &&
+          !x.evidence.some((e) => e.source === 'same-brain-vision'),
+      );
+      if (sameTitle.length > 0) {
+        const peopleById = new Map(store.companionPeople(200).map((p) => [p.id, p] as const));
+        const convById = new Map(store.conversations().map((c) => [c.id, c] as const));
+        const rank = (x: ConversationIdentity) => {
+          const confScore = x.identityConfidence === 'verified' ? 3 : x.identityConfidence === 'manual' ? 2 : 1;
+          const interactions = x.personId ? (peopleById.get(x.personId)?.interactions ?? 0) : 0;
+          const observedMs = Date.parse(convById.get(x.id)?.observedAt ?? '') || 0;
+          return [confScore, interactions, observedMs] as const;
+        };
+        sameTitle.sort((a, b) => {
+          const ra = rank(a);
+          const rb = rank(b);
+          return rb[0] - ra[0] || rb[1] - ra[1] || rb[2] - ra[2];
+        });
+        identity = sameTitle[0];
+      }
+    }
+  }
   if (!identity) {
     // Compatibility is intentionally weaker than account proof, and requires transcript overlap.
     const legacyId =

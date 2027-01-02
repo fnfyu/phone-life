@@ -15,6 +15,7 @@ import type { ConversationIdentity } from './conversation-identity.js';
 import { createHash } from 'node:crypto';
 import {
   classifyChatBubble,
+  computeChatBodyVisualHash,
   createBubbleColorSampler,
   detectAvatarSide,
   refineVisualMessages,
@@ -51,6 +52,70 @@ interface VisualSession {
   visible: string;
 }
 const visualSessionKey = 'visualConversationSessionV1';
+const chatBodySnapshotsKey = 'chatBodySnapshotsV1';
+const MAX_CHAT_BODY_SNAPSHOTS = 40;
+
+interface ChatBodySnapshot {
+  key: string;
+  bodyHash: string;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  seenCount: number;
+}
+
+function trackChatBodySnapshot(
+  store: Store,
+  channel: 'qq' | 'wechat',
+  title: string,
+  o: Observation,
+  visible: string,
+): { screenUnchangedSince?: string; screenUnchangedCount?: number } {
+  const normTitle = title.trim().toLowerCase();
+  if (!normTitle) return {};
+  const trimmedVisible = visible.trim();
+  const bodyHash = trimmedVisible
+    ? 'txt:' + createHash('sha256').update(trimmedVisible).digest('hex').slice(0, 24)
+    : (() => {
+        const visualHash = computeChatBodyVisualHash(o.screenshot);
+        return visualHash ? 'vis:' + visualHash : '';
+      })();
+  if (!bodyHash) return {};
+
+  const key = `${channel}:${normTitle}`;
+  const raw = store.get<ChatBodySnapshot[]>(chatBodySnapshotsKey);
+  const list = Array.isArray(raw) ? raw : [];
+  const prev = list.find((item) => item.key === key);
+  const nowIso = o.observedAt || new Date().toISOString();
+  if (prev && prev.bodyHash === bodyHash) {
+    const next: ChatBodySnapshot = {
+      key,
+      bodyHash,
+      firstSeenAt: prev.firstSeenAt,
+      lastSeenAt: nowIso,
+      seenCount: prev.seenCount + 1,
+    };
+    store.set(
+      chatBodySnapshotsKey,
+      [next, ...list.filter((item) => item.key !== key)].slice(0, MAX_CHAT_BODY_SNAPSHOTS),
+    );
+    return {
+      screenUnchangedSince: prev.firstSeenAt,
+      screenUnchangedCount: next.seenCount,
+    };
+  }
+  const fresh: ChatBodySnapshot = {
+    key,
+    bodyHash,
+    firstSeenAt: nowIso,
+    lastSeenAt: nowIso,
+    seenCount: 1,
+  };
+  store.set(
+    chatBodySnapshotsKey,
+    [fresh, ...list.filter((item) => item.key !== key)].slice(0, MAX_CHAT_BODY_SNAPSHOTS),
+  );
+  return {};
+}
 
 const CHAT_TIMESTAMP_RE =
   /^(?:(?:\d{2,4}[年/-]\d{1,2}[月/-]\d{1,2}日?|\d{1,2}月\d{1,2}日|今天|昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天])\s*)?(?:凌晨|早上|上午|中午|下午|傍晚|晚上|深夜)?\s*\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM))?$/i;
@@ -498,12 +563,14 @@ function recordObservedConversation(
   identity.personId = update.conversation.personId;
   saveConversationIdentity(store, identity);
   const linkProposals = conversationLinkProposals(store, identity);
+  const screenContinuity = trackChatBodySnapshot(store, channel, title, o, visible);
   const result = Object.assign(update.conversation, {
     identityConfidence: identity.identityConfidence,
     needsInspection: identity.needsInspection || linkProposals.length > 0,
     kind: identity.kind,
     identityEvidence: identity.evidence,
     linkProposals,
+    ...screenContinuity,
   });
   store.set(
     'conversations',

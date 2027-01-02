@@ -1,4 +1,4 @@
-import type { Action, Observation } from './types.js';
+import type { Action, Observation, TransientNotice } from './types.js';
 import type { UiVerification } from './screen-verification.js';
 
 export interface ScreenDeltaSummary {
@@ -17,6 +17,7 @@ export interface ScreenDeltaSummary {
   addedTexts: string[];
   removedTexts: string[];
   focusChanged: boolean;
+  transientNotices?: TransientNotice[];
   expectedMatched?: boolean;
   expectedDetail?: string;
   expectedScope?: UiVerification['scope'];
@@ -79,6 +80,8 @@ export function computeScreenDelta(params: {
   visualChanged: boolean | null;
   dispatchElapsedMs?: number;
   postObserveElapsedMs?: number;
+  dispatchStartedWallMs?: number;
+  foregroundNotifications?: TransientNotice[];
   verification?: UiVerification;
 }): ScreenDeltaSummary {
   const {
@@ -89,6 +92,8 @@ export function computeScreenDelta(params: {
     visualChanged,
     dispatchElapsedMs,
     postObserveElapsedMs,
+    dispatchStartedWallMs,
+    foregroundNotifications,
     verification,
   } = params;
   const packageChanged = before.package !== after.package;
@@ -104,6 +109,44 @@ export function computeScreenDelta(params: {
   const addedTexts = afterTexts.filter((t) => !beforeSet.has(t.toLowerCase())).slice(0, 8);
   const removedTexts = beforeTexts.filter((t) => !afterSet.has(t.toLowerCase())).slice(0, 6);
   const focusChanged = focusedSignature(before) !== focusedSignature(after);
+
+  // 汇总动作期间一闪而过的 Toast/Snackbar/横幅/前台自撤通知，过滤掉动作前就已存在的旧提示或原有草稿文本
+  const beforeNoticeKeys = new Set(
+    (before.transientNotices ?? []).map((n) => `${n.package}|${cleanText(n.text).toLowerCase()}`),
+  );
+  const beforeCompactTexts = new Set(
+    beforeTexts.map((t) => t.replace(/\s+/g, '').toLowerCase()).filter((t) => t.length >= 2),
+  );
+  const freshNotices: TransientNotice[] = [];
+  const seenFreshNotice = new Set<string>();
+  const combinedCandidates: TransientNotice[] = [
+    ...(after.transientNotices ?? []),
+    ...(foregroundNotifications ?? []),
+  ];
+  for (const notice of combinedCandidates) {
+    const cleaned = cleanText(notice.text).slice(0, 160);
+    if (cleaned.length < 2) continue;
+    const key = `${notice.package}|${cleaned.toLowerCase()}`;
+    if (seenFreshNotice.has(key)) continue;
+    const noticeMs = Date.parse(notice.at);
+    const happenedDuringAction =
+      typeof dispatchStartedWallMs === 'number' &&
+      Number.isFinite(noticeMs) &&
+      noticeMs >= dispatchStartedWallMs - 600;
+    if (beforeNoticeKeys.has(key) && !happenedDuringAction) continue;
+    if (notice.source === 'timeline-flash-ocr') {
+      const compact = cleaned.replace(/\s+/g, '').toLowerCase();
+      if (
+        beforeCompactTexts.has(compact) ||
+        [...beforeCompactTexts].some((b) => b.length >= 3 && (b.includes(compact) || compact.includes(b)))
+      ) {
+        continue;
+      }
+    }
+    seenFreshNotice.add(key);
+    freshNotices.push({ ...notice, text: cleaned });
+    if (freshNotices.length >= 4) break;
+  }
 
   const expectedRequested =
     action.kind === 'tap' && Boolean(action.target?.expected)
@@ -126,6 +169,8 @@ export function computeScreenDelta(params: {
       : undefined);
 
   const parts: string[] = [];
+  if (freshNotices.length)
+    parts.push(`闪现提示：${freshNotices.slice(0, 2).map((n) => n.text).join(' / ')}`);
   if (packageChanged) parts.push(`应用从 ${before.package} 切到 ${after.package}`);
   else if (activityChanged) parts.push(`页面从 ${fromActivity} 切到 ${toActivity}`);
   if (addedTexts.length) parts.push(`新出现：${addedTexts.slice(0, 4).join(' / ')}`);
@@ -161,6 +206,7 @@ export function computeScreenDelta(params: {
     addedTexts,
     removedTexts,
     focusChanged,
+    ...(freshNotices.length ? { transientNotices: freshNotices } : {}),
     ...(expectedMatched !== undefined ? { expectedMatched } : {}),
     ...(expectedDetail ? { expectedDetail } : {}),
     ...(verification?.scope ? { expectedScope: verification.scope } : {}),

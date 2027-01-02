@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { inflateSync } from 'node:zlib';
 import type { Observation, UiNode, VisualChatMessage } from './types.js';
 
@@ -570,4 +571,33 @@ export function refineVisualMessages(
       background,
     };
   });
+}
+
+/**
+ * Computes a deterministic visual hash of the central chat message viewport (y: 15%..84%),
+ * excluding top status/title bars (clock, battery, network) and bottom composer/gesture strips
+ * so reopening an unchanged canvas chat hours or days later produces the exact same hash.
+ */
+export function computeChatBodyVisualHash(screenshotBase64: string | undefined): string | null {
+  const img = decodePngBase64(screenshotBase64);
+  if (!img || img.width < 16 || img.height < 16) return null;
+  const cols = 32;
+  const rows = 48;
+  const x0 = Math.floor(img.width * 0.04);
+  const x1 = Math.max(x0 + 1, Math.floor(img.width * 0.96));
+  const y0 = Math.floor(img.height * 0.15);
+  const y1 = Math.max(y0 + 1, Math.floor(img.height * 0.84));
+  const grid = new Uint8Array(cols * rows);
+  let out = 0;
+  for (let r = 0; r < rows; r++) {
+    const py = Math.min(img.height - 1, y0 + Math.floor(((r + 0.5) * (y1 - y0)) / rows));
+    const rowOff = py * img.width;
+    for (let c = 0; c < cols; c++) {
+      const px = Math.min(img.width - 1, x0 + Math.floor(((c + 0.5) * (x1 - x0)) / cols));
+      const idx = (rowOff + px) * 4;
+      const luma = img.rgba[idx] * 77 + img.rgba[idx + 1] * 150 + img.rgba[idx + 2] * 29;
+      grid[out++] = (luma >> 12) & 0x0f;
+    }
+  }
+  return createHash('sha256').update(grid).digest('hex').slice(0, 24);
 }

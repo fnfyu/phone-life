@@ -45,6 +45,7 @@ export interface InputHintFact {
   kind: 'send' | 'focus';
   code?: string;
   status?: string;
+  draftText?: string;
   // 兼容旧版本直接持久化的文本提示。
   text?: string;
 }
@@ -66,7 +67,9 @@ export function renderInputHint(
   const text =
     raw.kind === 'send'
       ? raw.status === 'needs-send-target'
-        ? '没有自动定位到发送按钮；你可以按当前截图给 send_chat 的 focus 坐标或直接 tap，无需会话ID、标题或草稿证明'
+        ? raw.draftText
+          ? `草稿「${raw.draftText}」已写入输入框但没有自动定位到发送按钮；请直接按当前截图给 send_chat 的 focus 坐标或直接 tap 发送键，不要再调用 compose_text 重复写同一句话`
+          : '没有自动定位到发送按钮；你可以按当前截图给 send_chat 的 focus 坐标或直接 tap，无需会话ID、标题或草稿证明'
         : raw.status
           ? '这次发送没有派发，按当前画面选择实际可点的位置；不是发送结果未知'
           : raw.code || !raw.text
@@ -79,6 +82,7 @@ export function renderInputHint(
     kind: raw.kind,
     ...(raw.code ? { code: raw.code } : {}),
     ...(raw.status ? { status: raw.status } : {}),
+    ...(raw.draftText ? { draftText: raw.draftText } : {}),
     text,
   };
 }
@@ -315,7 +319,10 @@ export function buildDecisionPrompt(
   const executionContext = c.freeRoam
     ? deps.executionProgress.freeContext()
     : deps.executionProgress.context();
-  const shownActions = new Set(executionContext.attempts.map((a) => a.event));
+  const displayedAttempts = c.freeRoam
+    ? executionContext.attempts.slice(-4)
+    : executionContext.attempts;
+  const shownActions = new Set(displayedAttempts.map((a) => a.event));
   const shownResults = new Set(
     deps.store
       .events(100)
@@ -331,8 +338,14 @@ export function buildDecisionPrompt(
       title: chat?.title,
     }) ?? { tips: [], evidenceIds: [] };
   const shownTipIds = new Set(tipContext.tips.map((t) => t.id));
+  const displayedRecent = c.freeRoam
+    ? workingMemory.recent.slice(-5)
+    : workingMemory.recent;
+  const displayedRecalled = c.freeRoam
+    ? workingMemory.recalled.slice(0, 6)
+    : workingMemory.recalled;
   const shownMoments = new Set(
-    [...workingMemory.recent, ...workingMemory.recalled].map((m) => m.id),
+    [...displayedRecent, ...displayedRecalled].map((m) => m.id),
   );
   const cognitiveHits = deps.cognitiveContext.hits.filter(
     (h) =>
@@ -343,7 +356,7 @@ export function buildDecisionPrompt(
   const shownGoalTitles = new Map<string, string>();
   const promptExecution = {
     ...executionContext,
-    attempts: executionContext.attempts.map((a) => {
+    attempts: displayedAttempts.map((a) => {
       const key = JSON.stringify([a.goalId, a.goalTitle]);
       const reference = shownGoalTitles.get(key);
       if (!reference) {
@@ -357,7 +370,7 @@ export function buildDecisionPrompt(
       };
     }),
   };
-  const COGNITIVE_HITS_CHAR_BUDGET = 4000;
+  const COGNITIVE_HITS_CHAR_BUDGET = c.freeRoam ? 1600 : 4000;
   let cognitiveHitsChars = 0;
   const promptCognitiveHits: Array<Record<string, unknown>> = [];
   for (const h of cognitiveHits) {
@@ -394,32 +407,52 @@ export function buildDecisionPrompt(
         : h.meta;
     const sameEvidence =
       p && JSON.stringify(evidence) === JSON.stringify(p.evidenceSummary ?? []);
-    const item: Record<string, unknown> = {
-      id: h.id,
-      kind: h.kind,
-      ...(sameText
-        ? { contentReference: { procedureId: p.id, source: 'experience.procedures' } }
-        : { text: hitText }),
-      sourceKind: h.sourceKind,
-      grounding: h.grounding,
-      confidence: h.confidence,
-      status: h.status,
-      revision: h.revision,
-      at: h.at,
-      updatedAt: h.updatedAt,
-      meta: sameEvidence
-        ? {
-            ...meta,
-            evidenceReference: {
-              procedureId: p.id,
-              source: 'experience.procedures.evidenceSummary',
-            },
-          }
-        : hitMeta,
-      score: h.score,
-      reasons: h.reasons,
-      sourceIds: h.sourceIds,
-    };
+    const item: Record<string, unknown> = c.freeRoam
+      ? {
+          id: h.id,
+          kind: h.kind,
+          ...(sameText
+            ? { contentReference: { procedureId: p.id, source: 'experience.procedures' } }
+            : { text: hitText }),
+          at: h.at,
+          meta: sameEvidence
+            ? {
+                ...meta,
+                evidenceReference: {
+                  procedureId: p.id,
+                  source: 'experience.procedures.evidenceSummary',
+                },
+              }
+            : hitMeta,
+          score: h.score,
+          ...(h.reasons?.length ? { reasons: h.reasons } : {}),
+        }
+      : {
+          id: h.id,
+          kind: h.kind,
+          ...(sameText
+            ? { contentReference: { procedureId: p.id, source: 'experience.procedures' } }
+            : { text: hitText }),
+          sourceKind: h.sourceKind,
+          grounding: h.grounding,
+          confidence: h.confidence,
+          status: h.status,
+          revision: h.revision,
+          at: h.at,
+          updatedAt: h.updatedAt,
+          meta: sameEvidence
+            ? {
+                ...meta,
+                evidenceReference: {
+                  procedureId: p.id,
+                  source: 'experience.procedures.evidenceSummary',
+                },
+              }
+            : hitMeta,
+          score: h.score,
+          reasons: h.reasons,
+          sourceIds: h.sourceIds,
+        };
     const itemChars = JSON.stringify(item).length;
     if (promptCognitiveHits.length >= 2 && cognitiveHitsChars + itemChars > COGNITIVE_HITS_CHAR_BUDGET) {
       break;
@@ -479,10 +512,35 @@ export function buildDecisionPrompt(
     ? deps.attention.pending(c.notificationPackages).slice(-10)
     : [];
   const phoneJournalPending = deps.store.get('phoneJournalPending') ?? null;
-  const hearingContext =
+  const rawHearingContext =
     c.allowContinuousHearing && c.allowInternalAudio && c.dataConsent
       ? (deps.hearing?.context() ?? null)
       : null;
+  const hearingContext = (() => {
+    if (!rawHearingContext || !c.freeRoam) return rawHearingContext;
+    const rawStr = JSON.stringify(rawHearingContext);
+    if (rawStr.length <= 1500) return rawHearingContext;
+    const compact = JSON.parse(rawStr) as Record<string, any>;
+    for (const key of ['transcript', 'partial', 'text', 'summary']) {
+      if (typeof compact[key] === 'string' && compact[key].length > 500) {
+        compact[key] = '…' + compact[key].slice(-500);
+      }
+    }
+    for (const key of ['segments', 'utterances', 'entries', 'recent', 'events', 'items']) {
+      if (Array.isArray(compact[key])) {
+        while (compact[key].length > 1 && JSON.stringify(compact).length > 1500) {
+          compact[key].shift();
+        }
+        if (JSON.stringify(compact).length > 1500) {
+          compact[key] = compact[key].slice(-1);
+        }
+      }
+    }
+    if (JSON.stringify(compact).length > 1500 && compact.recentTranscript && typeof compact.recentTranscript === 'string') {
+      compact.recentTranscript = '…' + compact.recentTranscript.slice(-400);
+    }
+    return compact;
+  })();
   const attachmentReadPending = deps.pendingAttachment
     ? {
         assetId: deps.pendingAttachment.assetId,
@@ -516,21 +574,34 @@ export function buildDecisionPrompt(
       `${chat?.incoming ?? ''} ${deps.store.activeGoal()?.title ?? ''}`,
     );
   const assetCandidates =
-    rawAssetCandidates.items.length > 0 && !mediaIntentInScreen
-      ? {
-          ...rawAssetCandidates,
-          items: rawAssetCandidates.items.slice(0, 3),
-          omitted: Math.max(0, rawAssetCandidates.items.length - 3),
-          note: '非发图/发素材场景仅保留3条候选；需要完整图库列表请调用 asset_scan。',
-        }
-      : (hasRecordedScan || c.freeRoam) && rawAssetCandidates.items.length > 10
+    c.freeRoam && !mediaIntentInScreen
+      ? { origin: rawAssetCandidates.origin, items: [] as typeof rawAssetCandidates.items }
+      : hasRecordedScan && rawAssetCandidates.items.length > 0 && !mediaIntentInScreen
         ? {
             ...rawAssetCandidates,
-            items: rawAssetCandidates.items.slice(0, 10),
-            omitted: rawAssetCandidates.items.length - 10,
-            note: '仅展示最新10条候选；需要刷新请重新 asset_scan。',
+            items: rawAssetCandidates.items.slice(0, 3),
+            omitted: Math.max(0, rawAssetCandidates.items.length - 3),
+            note: '非发图/发素材场景仅保留3条候选；需要完整图库列表请调用 asset_scan。',
           }
-        : rawAssetCandidates;
+        : (hasRecordedScan || c.freeRoam) && rawAssetCandidates.items.length > 10
+          ? {
+              ...rawAssetCandidates,
+              items: rawAssetCandidates.items.slice(0, 10),
+              omitted: rawAssetCandidates.items.length - 10,
+              note: '仅展示最新10条候选；需要刷新请重新 asset_scan。',
+            }
+          : rawAssetCandidates;
+  const isVoiceOrChatScene =
+    !c.freeRoam ||
+    Boolean(chat) ||
+    ['com.tencent.mm', 'com.tencent.mobileqq'].includes(o.package) ||
+    /music|kugou|netease|qqmusic|spotify|sing|karaoke|voice/i.test(o.package) ||
+    recentAssetAction ||
+    /唱歌|语音|听歌|点歌|音色/.test(`${chat?.incoming ?? ''} ${deps.store.activeGoal()?.title ?? ''}`);
+  const isAttachmentScene =
+    !c.freeRoam ||
+    Boolean(deps.pendingAttachment) ||
+    /文件|pdf|文档|原件|导入|附件/.test(`${chat?.incoming ?? ''} ${deps.store.activeGoal()?.title ?? ''}`);
   const lastMediaAudio = c.allowInternalAudio ? (deps.store.get('lastMediaAudio') ?? null) : null;
   const allAssets = deps.assets.context();
   const promptAssets =
@@ -669,19 +740,27 @@ export function buildDecisionPrompt(
       incoming: chat?.incoming ?? '',
       handledIncoming: chat?.handledIncoming ?? '',
       outgoing: chat?.outgoing ?? '',
+      ...(chat?.screenUnchangedSince && (chat.screenUnchangedCount ?? 0) >= 2
+        ? {
+            chatScreenUnchanged: true,
+            chatScreenUnchangedSince: chat.screenUnchangedSince,
+            chatScreenHint:
+              '当前聊天消息区与上次查看一致，没有新消息；别对着旧记录突然接话，不想开新话题就直接退出来逛别的。',
+          }
+        : {}),
     },
     life: deps.store.life(),
     ...(deps.lifeRhythm ? { lifeRhythm: deps.lifeRhythm } : {}),
     ...(deps.curiositySeeds?.length
       ? {
           curiositySeeds: c.freeRoam
-            ? deps.curiositySeeds.map((s) => ({
+            ? deps.curiositySeeds.slice(0, 4).map((s) => ({
                 id: s.id,
                 topic: s.topic,
-                sparkReason: s.sparkReason,
+                sparkReason: s.sparkReason.slice(0, 80),
                 status: s.status,
                 ...(s.angles.length
-                  ? { recentAngles: s.angles.slice(-3).map((a) => a.note) }
+                  ? { recentAngles: s.angles.slice(-3).map((a) => a.note.slice(0, 80)) }
                   : {}),
               }))
             : deps.curiositySeeds,
@@ -733,7 +812,7 @@ export function buildDecisionPrompt(
             }
           : {}),
       },
-      recent: workingMemory.recent.map((m) => {
+      recent: displayedRecent.map((m) => {
         if (m.kind === 'action' && m.eventId !== undefined && shownActions.has(m.eventId)) {
           return {
             id: m.id,
@@ -758,7 +837,7 @@ export function buildDecisionPrompt(
         const { note: _redundantNote, ...compact } = m;
         return compact;
       }),
-      recalled: workingMemory.recalled.map(({ note: _redundantNote, ...compact }) => compact),
+      recalled: displayedRecalled.map(({ note: _redundantNote, ...compact }) => compact),
     },
     cognitiveMemory: c.cognition.enabled
       ? (() => {
@@ -775,37 +854,35 @@ export function buildDecisionPrompt(
               ? topInterests.map(({ sourceIds: _ids, ...rest }) => rest)
               : topInterests,
             suggestions: deps.cognition.suggestions(memoryContext).slice(0, 3),
-          proposalSources:
-            deps.inlineCognitionBatch?.sources.slice(0, c.freeRoam ? 2 : 4).map((s) =>
-              cognitiveHits.some((h) => h.id === s.id)
-                ? {
-                    id: s.id,
-                    kind: s.kind,
-                    grounding: s.grounding,
-                    confidence: s.confidence,
-                    meta:
-                      c.freeRoam && s.meta?.actionKind
-                        ? { ...s.meta, stage: commandReceipt(s.meta).stage }
-                        : s.meta,
-                    at: s.at,
-                    contentReference: 'cognitiveMemory.hits',
-                  }
-                : s.id.startsWith('moment:') && shownMoments.has(s.id.slice(7))
-                  ? {
-                      id: s.id,
-                      kind: s.kind,
-                      grounding: s.grounding,
-                      confidence: s.confidence,
-                      meta:
-                        c.freeRoam && s.meta?.actionKind
-                          ? { ...s.meta, stage: commandReceipt(s.meta).stage }
-                          : s.meta,
-                      at: s.at,
-                      sourceMomentId: s.id.slice(7),
-                      contentReference: 'workingMemory',
-                    }
-                  : { ...s, text: s.text.slice(0, c.freeRoam ? 120 : 200) },
-            ) ?? [],
+            ...(c.freeRoam
+              ? {}
+              : {
+                  proposalSources:
+                    deps.inlineCognitionBatch?.sources.slice(0, 4).map((s) =>
+                      cognitiveHits.some((h) => h.id === s.id)
+                        ? {
+                            id: s.id,
+                            kind: s.kind,
+                            grounding: s.grounding,
+                            confidence: s.confidence,
+                            meta: s.meta,
+                            at: s.at,
+                            contentReference: 'cognitiveMemory.hits',
+                          }
+                        : s.id.startsWith('moment:') && shownMoments.has(s.id.slice(7))
+                          ? {
+                              id: s.id,
+                              kind: s.kind,
+                              grounding: s.grounding,
+                              confidence: s.confidence,
+                              meta: s.meta,
+                              at: s.at,
+                              sourceMomentId: s.id.slice(7),
+                              contentReference: 'workingMemory',
+                            }
+                          : { ...s, text: s.text.slice(0, 200) },
+                    ) ?? [],
+                }),
             localOnly: true,
           };
         })()
@@ -822,19 +899,37 @@ export function buildDecisionPrompt(
     ...(deps.attentionCue ? { attentionCue: deps.attentionCue } : {}),
     ...(manualWake ? { manualWake } : {}),
     ...(attentionPending.length ? { attention: attentionPending } : {}),
-    assets: promptAssets,
+    ...(!c.freeRoam || allAssets.length > 0 || mediaIntentInScreen ? { assets: promptAssets } : {}),
     ...(phoneJournalPending ? { phoneJournalPending } : {}),
-    ...(c.allowAttachmentReading ? { attachmentReading: deps.content.readingStatus() } : {}),
-    ...(c.allowVoice || c.allowCloudVoice ? { voiceStudio: deps.content.voiceStatus() } : {}),
-    ...(c.allowCharacterVoice ? { characterVoice: deps.content.characterVoiceStatus() } : {}),
+    ...(c.allowAttachmentReading && isAttachmentScene
+      ? { attachmentReading: deps.content.readingStatus() }
+      : {}),
+    ...((c.allowVoice || c.allowCloudVoice) && isVoiceOrChatScene
+      ? { voiceStudio: deps.content.voiceStatus() }
+      : {}),
+    ...(c.allowCharacterVoice && isVoiceOrChatScene
+      ? {
+          characterVoice: (() => {
+            const cv = deps.content.characterVoiceStatus() as Record<string, any> | null;
+            if (!cv || !Array.isArray(cv.cachedSongs)) return cv;
+            return {
+              ...cv,
+              cachedSongs: cv.cachedSongs.slice(0, 8).map((s: any) =>
+                s && typeof s === 'object' ? { title: s.title, assetId: s.assetId } : s,
+              ),
+            };
+          })(),
+        }
+      : {}),
     ...(hearingContext ? { hearing: hearingContext } : {}),
     ...(attachmentReadPending ? { attachmentReadPending } : {}),
     ...(assetCandidates.items.length ? { assetCandidates } : {}),
     ...(lastMediaAudio ? { lastMediaAudio } : {}),
     ...(c.freeRoam &&
-    !experience.procedures.length &&
-    !experience.recentTrials.length &&
-    !tipContext.tips.length
+    ((deps.livingSkills?.length ?? 0) > 0 ||
+      (!experience.procedures.length &&
+        !experience.recentTrials.length &&
+        !tipContext.tips.length))
       ? {}
       : {
           experience: {
@@ -896,12 +991,37 @@ export function buildDecisionPrompt(
       const { interpretation: _interp, ...compactRef } = ref as any;
       return compactRef;
     })(),
-    lifePlans: deps.continuity.context(),
+    lifePlans: (() => {
+      const plans = deps.continuity.context();
+      if (!c.freeRoam) return plans;
+      const active = plans.filter((p) => p.status === 'active').slice(0, 6);
+      const paused = plans.filter((p) => p.status !== 'active').slice(0, 3);
+      return [...active, ...paused].map((p) => ({
+        id: p.id,
+        title: p.title,
+        nextStep: p.nextStep,
+        status: p.status,
+        ...(p.dueAt ? { dueAt: p.dueAt } : {}),
+      }));
+    })(),
     activityOverview: (() => {
       const ov = deps.livedMemory.activityOverview(o.serial);
       if (!c.freeRoam) return ov;
-      const { source: _src, ...compactOv } = ov as any;
-      return compactOv;
+      const activities = Array.isArray(ov.activities)
+        ? ov.activities.slice(0, 3).map((g) => ({
+            package: g.package,
+            lastRecordedAt: g.lastRecordedAt,
+            recordCount: g.recordCount,
+            moments: (g.moments ?? []).slice(0, 2).map((m) => ({
+              at: m.at,
+              kind: m.kind,
+              ...(m.actionKind ? { actionKind: m.actionKind } : {}),
+              ...(m.reason ? { reason: m.reason.slice(0, 80) } : {}),
+              ...(m.text ? { text: m.text.slice(0, 80) } : {}),
+            })),
+          }))
+        : [];
+      return { activities };
     })(),
     ...(recalled.length ? { recalledNotebook: recalled } : {}),
     ...(deps.pendingMedia
@@ -917,6 +1037,18 @@ export function buildDecisionPrompt(
     ...(watchedVideos ? { watchedVideos } : {}),
     ...(videoGapRecap ? { videoGapRecap } : {}),
     goal: deps.store.activeGoal() ?? null,
+    ...(() => {
+      const quickMacros = (deps.livingSkills ?? [])
+        .filter((s) => s.runnable === true)
+        .slice(0, 3)
+        .map((s) => ({
+          id: s.id,
+          name: s.name,
+          trigger: s.trigger.slice(0, 60),
+          ...(s.params?.length ? { params: s.params } : {}),
+        }));
+      return quickMacros.length ? { quickMacros } : {};
+    })(),
     observation: {
       serial: o.serial,
       package: o.package,
@@ -930,9 +1062,11 @@ export function buildDecisionPrompt(
     ...(chat ? { currentChat: chat } : {}),
     ...(personId ? { personContext: deps.store.companionContext(personId) } : {}),
     people: deps.store
-      .companionPeople(memoryContext.conversationId === undefined ? 12 : 30)
+      .companionPeople(
+        c.freeRoam ? 6 : memoryContext.conversationId === undefined ? 12 : 30,
+      )
       .map((p) =>
-        memoryContext.conversationId !== undefined
+        !c.freeRoam && memoryContext.conversationId !== undefined
           ? p.id === personId
             ? p
             : { id: p.id, name: p.name }
@@ -944,7 +1078,7 @@ export function buildDecisionPrompt(
               ...(p.topics?.length ? { topics: p.topics.slice(-3) } : {}),
               ...(p.pending?.length ? { pending: p.pending.slice(-3) } : {}),
               interactions: p.interactions,
-              lastSeenAt: p.lastSeenAt,
+              lastSeenAt: c.freeRoam && typeof p.lastSeenAt === 'string' ? p.lastSeenAt.slice(0, 10) : p.lastSeenAt,
             },
       ),
     recentDiary: deps.store.journalEntries(4).map((d) => ({
@@ -973,7 +1107,7 @@ export function buildDecisionPrompt(
           break;
         }
       }
-      return rawHistory
+      const filteredHistory = rawHistory
         .filter((e, idx) => {
           // Host pause/resume switches are UI lifecycle logs; exposing old 'paused' entries tricks models into resting.
           if (e.kind === 'runtime-control') return false;
@@ -987,7 +1121,8 @@ export function buildDecisionPrompt(
             return false;
           }
           return true;
-        })
+        });
+      return (c.freeRoam ? filteredHistory.slice(-6) : filteredHistory)
         .map((e) => ({
           id: e.id,
           at: e.at,
@@ -1016,6 +1151,40 @@ export function buildDecisionPrompt(
     ...(humanGoals.length ? { humanGoals } : {}),
     ...(deps.timingContext ? { timingContext: deps.timingContext } : {}),
     ...(deps.lastActionDelta ? { lastActionDelta: deps.lastActionDelta } : {}),
+    ...(() => {
+      const rawNotices = o.transientNotices ?? [];
+      if (!rawNotices.length || o.sensitive) return {};
+      const nowMs = Date.now();
+      const deltaKeys = new Set(
+        (deps.lastActionDelta?.transientNotices ?? []).map(
+          (n) => `${n.package}|${n.text.trim().toLowerCase()}`,
+        ),
+      );
+      const recent = rawNotices
+        .filter((n) => {
+          const ms = Date.parse(n.at);
+          if (Number.isFinite(ms) && nowMs - ms > 25_000) return false;
+          if (typeof n.ageMs === 'number' && n.ageMs > 25_000) return false;
+          return !deltaKeys.has(`${n.package}|${n.text.trim().toLowerCase()}`);
+        })
+        .slice(-5)
+        .map((n) => {
+          const ms = Date.parse(n.at);
+          const secondsAgo =
+            typeof n.ageMs === 'number'
+              ? Math.round(n.ageMs / 100) / 10
+              : Number.isFinite(ms)
+                ? Math.max(0, Math.round((nowMs - ms) / 100) / 10)
+                : undefined;
+          return {
+            package: n.package,
+            kind: n.kind,
+            text: n.text,
+            ...(secondsAgo !== undefined ? { secondsAgo } : {}),
+          };
+        });
+      return recent.length ? { recentTransientNotices: recent } : {};
+    })(),
     ...(deps.suspendedIntent ? { suspendedIntent: deps.suspendedIntent } : {}),
     ...(deps.uiStateGraph &&
     (!c.freeRoam ||

@@ -3,6 +3,7 @@ import { humanAppName } from './client-format.js';
 import type { MemoryEmbeddingPort } from './memory-embedding.js';
 import { parseDecisionJson } from './model-response.js';
 import { redact, type Store } from './store.js';
+import type { Action, Observation } from './types.js';
 
 // ==================== 1. 活体技能包系统 (Living Skill Packages / EvoSkill) ====================
 
@@ -307,6 +308,56 @@ const DEFAULT_CORE_BLOCKS: Array<{ slot: CoreMemorySlot; title: string; maxChars
   { slot: 'self_notes', title: '自己的随身备忘与感悟', maxChars: 800 },
 ];
 
+/** 识别误塞进 self_notes 的具体 App UI 排障/操作核对条目（这类规则应归入 living_skills 按包名按需召回）。 */
+export function isAppUiWorkaroundNote(line: string): boolean {
+  const text = String(line ?? '').trim();
+  if (!text) return false;
+  if (/\b(?:compose_text|send_chat|tap_and_type|run_skill|nodeId|ocrId|resourceId)\b|launch\s*包名/i.test(text)) {
+    return true;
+  }
+  if (
+    /(?:输入框|搜索框|评论区底部输入框).*(?:聚焦|先点|落字|清空|不等于已发送|再写|再点|绿键)/.test(
+      text,
+    )
+  ) {
+    return true;
+  }
+  if (
+    /(?:按|点).*(?:绿键|发送|回复|滚动到顶部|放大镜|下拉刷新).*(?:核对|回看|无效|进会话|进楼|对话记录|是否)/.test(
+      text,
+    )
+  ) {
+    return true;
+  }
+  if (/(?:下拉刷新|滚动到顶部|重新聚焦|连续退出[、,，]?重开).*(?:核对|无效|绕回)/.test(text)) {
+    return true;
+  }
+  if (/(?:外放静音|听不到声音).*(?:进度条|起播|播起来)/.test(text)) {
+    return true;
+  }
+  if (/(?:反复启动|实际又启动).*(?:绕回|旧帖|旧片)/.test(text)) {
+    return true;
+  }
+  return false;
+}
+
+function inferPackageFromUiNote(line: string): string {
+  const t = line.toLowerCase();
+  if (/微信|wechat/.test(t)) return 'com.tencent.mm';
+  if (/\bqq\b|企鹅/.test(t)) return 'com.tencent.mobileqq';
+  if (/whale\s*world|溟月/.test(t)) return 'world.whale.mingyue';
+  if (/piliplus|b站|哔哩/.test(t)) return 'com.example.piliplus';
+  if (/lx\s*music|洛雪/.test(t)) return 'cn.toside.music.mobile';
+  if (/抖音|douyin/.test(t)) return 'com.ss.android.ugc.aweme';
+  if (/快手|kuaishou/.test(t)) return 'com.smile.gifmaker';
+  if (/高德/.test(t)) return 'com.autonavi.minimap';
+  if (/小黑盒/.test(t)) return 'com.max.xiaoheihe';
+  if (/夸克/.test(t)) return 'com.quark.browser';
+  if (/木函/.test(t)) return 'com.One.WoodenLetter';
+  if (/(?:^|[\s，,。；;])x(?:\s|时间线|里|旧帖|推文)|推特|twitter/.test(t)) return 'com.twitter.android';
+  return '*';
+}
+
 // ==================== 4. 夜间做梦与反事实重放 (Dreaming & Counterfactual Replay) ====================
 
 export interface DreamRecord {
@@ -365,6 +416,18 @@ export interface EvalRunRecord {
 export class AgiCognitionEngine {
   private embeddingInstance?: MemoryEmbeddingPort;
   private embeddingFactory?: () => MemoryEmbeddingPort | undefined;
+  private skillQueryCache = new Map<
+    string,
+    { at: number; modelKey: string; terms: Set<string>; vec: number[] }
+  >();
+  private macroTrailByPkg = new Map<
+    string,
+    Array<{ at: number; step: SkillMacroStep; label: string; sig: string }>
+  >();
+  private macroSeqCounts = new Map<
+    string,
+    { count: number; lastAt: number }
+  >();
 
   constructor(
     private readonly store: Store,
@@ -485,6 +548,39 @@ export class AgiCognitionEngine {
         this.store.db.exec(`ALTER TABLE living_skills ADD COLUMN ${col} ${def}`);
       }
     }
+    this.repairWildcardMacroPackages();
+  }
+
+  private inferMacroPackage(macro: SkillMacro | null | undefined): string | null {
+    if (!macro || !Array.isArray(macro.steps)) return null;
+    const pkgs = new Set<string>();
+    for (const step of macro.steps) {
+      if (step.kind === 'launch' && MACRO_PKG_RE.test(step.package)) {
+        pkgs.add(step.package);
+      }
+      if ('expectPackage' in step && typeof step.expectPackage === 'string' && MACRO_PKG_RE.test(step.expectPackage)) {
+        pkgs.add(step.expectPackage);
+      }
+    }
+    return pkgs.size === 1 ? [...pkgs][0] : null;
+  }
+
+  /** 自愈此前因梦境/缺省更新被误写成 '*' 的具体应用宏包名（幂等）。 */
+  repairWildcardMacroPackages(): number {
+    const rows = this.store.db
+      .prepare("SELECT id, macro FROM living_skills WHERE package='*' AND macro IS NOT NULL AND macro != ''")
+      .all() as Array<{ id: string; macro: string }>;
+    if (!rows.length) return 0;
+    let repaired = 0;
+    const stmt = this.store.db.prepare('UPDATE living_skills SET package=? WHERE id=?');
+    for (const row of rows) {
+      const parsed = validateSkillMacro(safeJson<unknown>(row.macro, null));
+      const inferred = this.inferMacroPackage(parsed);
+      if (!inferred) continue;
+      stmt.run(inferred, row.id);
+      repaired++;
+    }
+    return repaired;
   }
 
   private ensureDefaultCoreBlocks() {
@@ -500,6 +596,61 @@ export class AgiCognitionEngine {
         .prepare('UPDATE core_memory_blocks SET maxChars=? WHERE slot=? AND maxChars<?')
         .run(def.maxChars, def.slot, def.maxChars);
     }
+    this.sanitizeSelfNotesUiRules();
+  }
+
+  /** 将历史误混入 self_notes 的纯 App UI 排障条目迁入 living_skills，保持核心记忆只承载人格与感悟（幂等）。 */
+  sanitizeSelfNotesUiRules(force = false): { moved: number; kept: number } {
+    if (!force && this.store.get<boolean>('selfNotesUiHygieneV1')) {
+      return { moved: 0, kept: 0 };
+    }
+    const row = this.store.db
+      .prepare("SELECT content, maxChars FROM core_memory_blocks WHERE slot='self_notes'")
+      .get() as { content?: string; maxChars?: number } | undefined;
+    const raw = String(row?.content ?? '').trim();
+    if (!raw) {
+      this.store.set('selfNotesUiHygieneV1', true);
+      return { moved: 0, kept: 0 };
+    }
+    const lines = raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const kept: string[] = [];
+    const uiRules: string[] = [];
+    for (const line of lines) {
+      if (isAppUiWorkaroundNote(line)) uiRules.push(line);
+      else kept.push(line);
+    }
+    if (uiRules.length > 0) {
+      for (const rule of uiRules) {
+        const pkg = inferPackageFromUiNote(rule);
+        const existing = this.findSimilarActiveSkill(pkg, rule, '', 0.22);
+        if (!existing) {
+          this.applySkillProposal(
+            {
+              package: pkg,
+              domain: 'app-play',
+              name: rule.slice(0, 32),
+              triggerCondition: rule.slice(0, 80),
+              steps: [rule.slice(0, 140)],
+              recoveryRules: [rule.slice(0, 140)],
+            },
+            pkg === '*' ? null : pkg,
+          );
+        }
+      }
+      const nextContent = kept.join('\n').slice(0, Number(row?.maxChars ?? 800));
+      this.store.db
+        .prepare("UPDATE core_memory_blocks SET content=?, updatedAt=?, updatedBy='system' WHERE slot='self_notes'")
+        .run(nextContent, new Date().toISOString());
+      this.store.event('self-notes-ui-hygiene', {
+        moved: uiRules.length,
+        kept: kept.length,
+      });
+    }
+    this.store.set('selfNotesUiHygieneV1', true);
+    return { moved: uiRules.length, kept: kept.length };
   }
 
   // ==================== 1. 活体技能包 ====================
@@ -590,12 +741,19 @@ export class AgiCognitionEngine {
       (s) => s.package === pkg || s.package === '*' || isSameRecallCategory(pkg, s.package),
     );
     const rankScope = (s: LivingSkill) => (s.package === pkg ? 0 : s.package === '*' ? 1 : 2);
+    const rankRunnable = (s: LivingSkill) => {
+      const isOtherConcrete = Boolean(pkg && s.package !== pkg && s.package !== '*');
+      const isPeer = Boolean(pkg && isSameRecallCategory(pkg, s.package));
+      const isCrossUi = Boolean(isOtherConcrete && s.macro?.steps[0]?.kind !== 'launch');
+      return !isPeer && !isCrossUi && this.isMacroRunnable(s, freeRoam) ? 0 : 1;
+    };
     const rankStatus = (s: LivingSkill) =>
       s.status === 'proven' ? 0 : s.status === 'active' ? 1 : 2;
     return candidates
       .sort(
         (a, b) =>
           rankScope(a) - rankScope(b) ||
+          rankRunnable(a) - rankRunnable(b) ||
           rankStatus(a) - rankStatus(b) ||
           b.successCount - a.successCount ||
           b.updatedAt.localeCompare(a.updatedAt),
@@ -647,6 +805,12 @@ export class AgiCognitionEngine {
       goalTitle?: string;
       limit?: number;
       freeRoam?: boolean;
+      sharedQuery?: {
+        package: string;
+        terms: ReadonlySet<string>;
+        vector: readonly number[];
+        at: number;
+      } | null;
     },
     signal?: AbortSignal,
   ) {
@@ -662,7 +826,70 @@ export class AgiCognitionEngine {
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 320);
-    const queryVec = queryText ? await this.tryEmbed(queryText, 'query', signal) : null;
+    const hasSkillVectors = rows.some((r) => Boolean(r.vector) && typeof r.modelKey === 'string' && r.modelKey.length > 0);
+    let queryVec: { modelKey: string; vec: readonly number[] } | null = null;
+    if (queryText && hasSkillVectors) {
+      const emb = this.embedding;
+      const embModelKey = emb?.status().state === 'ready' ? emb.modelKey : '';
+      const qTerms = skillTokenSet(queryText);
+      const nowMs = Date.now();
+      const jaccard = (a: ReadonlySet<string>, b: ReadonlySet<string>) => {
+        if (!a.size || !b.size) return 0;
+        let overlap = 0;
+        for (const t of a) if (b.has(t)) overlap++;
+        const union = a.size + b.size - overlap;
+        return union > 0 ? overlap / union : 0;
+      };
+      const shared = input.sharedQuery;
+      if (
+        shared &&
+        embModelKey &&
+        nowMs - shared.at < 25_000 &&
+        shared.package === input.package &&
+        shared.vector.length === emb!.dimensions &&
+        (qTerms.size === 0 || jaccard(qTerms, shared.terms) >= 0.35)
+      ) {
+        queryVec = { modelKey: embModelKey, vec: shared.vector };
+      } else if (embModelKey) {
+        const cacheKey = `${embModelKey}:${queryText}`;
+        const exact = this.skillQueryCache.get(cacheKey);
+        if (exact && nowMs - exact.at < 25_000) {
+          this.skillQueryCache.delete(cacheKey);
+          this.skillQueryCache.set(cacheKey, exact);
+          queryVec = { modelKey: exact.modelKey, vec: exact.vec };
+        } else if (qTerms.size > 0) {
+          for (const [k, entry] of this.skillQueryCache) {
+            if (
+              entry.modelKey === embModelKey &&
+              nowMs - entry.at < 25_000 &&
+              jaccard(qTerms, entry.terms) >= 0.4
+            ) {
+              this.skillQueryCache.delete(k);
+              this.skillQueryCache.set(k, entry);
+              queryVec = { modelKey: entry.modelKey, vec: entry.vec };
+              break;
+            }
+          }
+        }
+        if (!queryVec) {
+          const fresh = await this.tryEmbed(queryText, 'query', signal);
+          if (fresh) {
+            this.skillQueryCache.set(cacheKey, {
+              at: nowMs,
+              modelKey: fresh.modelKey,
+              terms: qTerms,
+              vec: fresh.vec,
+            });
+            while (this.skillQueryCache.size > 64) {
+              const oldest = this.skillQueryCache.keys().next().value;
+              if (oldest === undefined) break;
+              this.skillQueryCache.delete(oldest);
+            }
+            queryVec = fresh;
+          }
+        }
+      }
+    }
 
     const scored: Array<{ skill: LivingSkill; score: number }> = [];
     for (const r of rows) {
@@ -689,9 +916,15 @@ export class AgiCognitionEngine {
         simScore = skillTextSimilarity(skillText, queryText) * 0.45;
       }
       if (pkgAffinity === 0 && simScore <= 0.12) continue;
+      const isPeer = Boolean(input.package && isSameRecallCategory(input.package, skill.package));
+      const isOtherConcrete = Boolean(
+        input.package && skill.package !== input.package && skill.package !== '*',
+      );
+      const isCrossUi = Boolean(isOtherConcrete && skill.macro?.steps[0]?.kind !== 'launch');
+      const runnableHere = !isPeer && !isCrossUi && this.isMacroRunnable(skill, freeRoam);
       const bonus =
         (skill.status === 'proven' ? 0.12 : 0) +
-        (this.isMacroRunnable(skill, freeRoam) ? 0.08 : 0) +
+        (runnableHere ? 0.18 : 0) +
         (skill.status === 'draft' ? -0.05 : 0);
       scored.push({ skill, score: pkgAffinity + simScore + bonus });
     }
@@ -779,6 +1012,12 @@ export class AgiCognitionEngine {
         if (!scopeCompatible) continue;
         if (
           keeper.package !== dup.package &&
+          (keeper.macro || dup.macro)
+        ) {
+          continue;
+        }
+        if (
+          keeper.package !== dup.package &&
           keeper.package !== '*' &&
           dup.package !== '*' &&
           hasConflictingInteractionMode(keeper.steps.join(' '), dup.steps.join(' '))
@@ -846,7 +1085,15 @@ export class AgiCognitionEngine {
   applySkillProposal(proposal: SkillProposal, currentPkg: string | null): LivingSkill | null {
     if (!proposal || typeof proposal !== 'object') return null;
     const now = new Date().toISOString();
-    const pkg = (proposal.package || currentPkg || '*').trim().slice(0, 120);
+    const explicitPkg =
+      typeof proposal.package === 'string' && proposal.package.trim()
+        ? proposal.package.trim().slice(0, 120)
+        : undefined;
+    const contextPkg =
+      typeof currentPkg === 'string' && currentPkg.trim()
+        ? currentPkg.trim().slice(0, 120)
+        : undefined;
+    const pkg = explicitPkg || contextPkg || '*';
     const proposalName =
       typeof proposal.name === 'string' ? redact(proposal.name).trim().slice(0, 80) : '';
     const proposalSteps = Array.isArray(proposal.steps) ? cleanLines(proposal.steps, 8, 120) : [];
@@ -865,7 +1112,7 @@ export class AgiCognitionEngine {
       .filter(Boolean)
       .join(' ');
 
-      const existing = proposal.id
+    const existing = proposal.id
       ? this.getSkill(proposal.id)
       : proposalBody
         ? this.findSimilarActiveSkill(pkg, proposalBody, proposalName, 0.26, proposalSteps.join(' '))
@@ -882,18 +1129,37 @@ export class AgiCognitionEngine {
           : undefined;
 
     if (existing) {
-      // 仅在同族聊天软件且手势不冲突时合并泛化为 '*'，其余应用保留各自差异习惯
-      const canGeneralizeWildcard =
-        existing.package === '*' ||
-        pkg === '*' ||
-        (peerMergePackages(existing.package).includes(pkg) &&
-          !hasConflictingInteractionMode(existing.steps.join(' '), proposalSteps.join(' ')));
-      const mergedPkg =
-        existing.package === pkg
-          ? existing.package
-          : canGeneralizeWildcard
-            ? '*'
-            : existing.package;
+      const nextMacro =
+        validatedMacro === null
+          ? null
+          : validatedMacro !== undefined
+            ? { ...validatedMacro, consecutiveMacroFails: 0 }
+            : existing.macro;
+      const macroPkg = this.inferMacroPackage(nextMacro);
+      const incomingPkg = explicitPkg ?? contextPkg;
+      let mergedPkg = existing.package;
+      if (proposal.id && !explicitPkg) {
+        // 按 ID 更新（如梦境编译宏或退役技能）未显式改包名时，严禁把具体包名覆写成 '*'
+        mergedPkg =
+          existing.package === '*' && macroPkg ? macroPkg : existing.package;
+      } else if (incomingPkg && incomingPkg !== existing.package) {
+        if (nextMacro && (macroPkg || existing.package !== '*')) {
+          mergedPkg = macroPkg ?? existing.package;
+        } else if (explicitPkg === '*') {
+          mergedPkg = '*';
+        } else if (
+          existing.package !== '*' &&
+          incomingPkg !== '*' &&
+          peerMergePackages(existing.package).includes(incomingPkg) &&
+          !hasConflictingInteractionMode(existing.steps.join(' '), proposalSteps.join(' '))
+        ) {
+          mergedPkg = '*';
+        } else if (existing.package === '*' && macroPkg) {
+          mergedPkg = macroPkg;
+        }
+      } else if (existing.package === '*' && macroPkg) {
+        mergedPkg = macroPkg;
+      }
       const steps = proposalSteps.length
         ? proposal.id
           ? proposalSteps
@@ -909,12 +1175,6 @@ export class AgiCognitionEngine {
             ? redact(proposal.triggerCondition).trim().slice(0, 160)
             : existing.triggerCondition
           : existing.triggerCondition;
-      const nextMacro =
-        validatedMacro === null
-          ? null
-          : validatedMacro !== undefined
-            ? { ...validatedMacro, consecutiveMacroFails: 0 }
-            : existing.macro;
       const textChanged =
         nextName !== existing.name ||
         nextTrigger !== existing.triggerCondition ||
@@ -976,15 +1236,16 @@ export class AgiCognitionEngine {
     if (name.length < 2 || steps.length === 0) return null;
     const recovery = mergeUniqueLines([], proposalRecovery, 6, 140);
     const createdMacro = validatedMacro ? { ...validatedMacro, consecutiveMacroFails: 0 } : null;
+    const resolvedCreatePkg = pkg === '*' ? (this.inferMacroPackage(createdMacro) ?? '*') : pkg;
     const created: LivingSkill = {
       id: 'skill:' + randomUUID().slice(0, 10),
-      package: pkg,
+      package: resolvedCreatePkg,
       domain: proposalDomain ?? (createdMacro ? 'app-macro' : 'app-play'),
       name,
       triggerCondition:
         typeof proposal.triggerCondition === 'string' && proposal.triggerCondition.trim()
           ? redact(proposal.triggerCondition).trim().slice(0, 160)
-          : `在 ${pkg} 中需要完成「${name}」时`,
+          : `在 ${resolvedCreatePkg} 中需要完成「${name}」时`,
       preconditions: Array.isArray(proposal.preconditions)
         ? cleanLines(proposal.preconditions, 5, 100)
         : [],
@@ -1034,6 +1295,278 @@ export class AgiCognitionEngine {
       created.package,
     );
     return created;
+  }
+
+  /**
+   * 0-token 本地频繁动作序列宏挖掘：
+   * 监听已生效的非聊天确定性语义步（launch / 唯一可见标签 tap -> tap_text / tap_and_type / 安全按键），
+   * 当同一应用下相同的 2–3 步安全序列连续出现 2 次且库内无重复宏时，自动编译为 active 技能宏。
+   * 严格拒绝坐标、聊天发送、破坏性/支付/密码类按钮。
+   */
+  recordActionForMacroMining(input: {
+    action: Action;
+    before: Observation;
+    after: Observation;
+    uiChanged: boolean | null;
+    visualChanged: boolean | null;
+    nowMs?: number;
+  }): LivingSkill | null {
+    const { action, before, after, uiChanged, visualChanged } = input;
+    if (!before?.connected || !after?.connected || before.sensitive || after.sensitive) return null;
+    const targetPkg = action.kind === 'launch' ? action.package : before.package;
+    if (
+      !targetPkg ||
+      !MACRO_PKG_RE.test(targetPkg) ||
+      targetPkg === 'com.tencent.mm' ||
+      targetPkg === 'com.tencent.mobileqq' ||
+      targetPkg === 'com.android.systemui' ||
+      targetPkg === 'android' ||
+      /launcher|home|systemui|phonelife\.voice|mobilerun\.portal/i.test(targetPkg)
+    ) {
+      return null;
+    }
+
+    const effective =
+      uiChanged === true || visualChanged === true || after.package !== before.package;
+    if (!effective) {
+      this.macroTrailByPkg.delete(targetPkg);
+      return null;
+    }
+
+    const RISKY_LABEL_RE =
+      /发送|支付|付款|转账|删除|卸载|注销|清空|退出登录|确认购买|立即购买|红包|密码|验证码|充值|打赏|send|pay|delete|uninstall/i;
+    const pickUniqueLabel = (opts: {
+      nodeId?: string;
+      ocrId?: string;
+      x?: number;
+      y?: number;
+      preferEditable?: boolean;
+      targetHint?: { text?: string; resourceId?: string };
+    }): { text: string; resourceId?: string } | null => {
+      const validateUiNode = (node: Observation['ui'][number] | undefined) => {
+        if (!node || node.visible === false || node.password) return null;
+        const text = redact(node.text || node.description || '').trim();
+        if (!text || text.length > 18 || RISKY_LABEL_RE.test(text)) return null;
+        const sameTextCount = before.ui.filter(
+          (n) => n.visible !== false && redact(n.text || n.description || '').trim() === text,
+        ).length;
+        if (sameTextCount !== 1) return null;
+        return { text, ...(node.resourceId ? { resourceId: node.resourceId.slice(0, 120) } : {}) };
+      };
+      if (opts.nodeId) {
+        return validateUiNode(before.ui.find((n) => n.id === opts.nodeId));
+      }
+      const ocrTargets = before.ocr?.status === 'ok' ? before.ocr.textTargets : [];
+      if (opts.ocrId && /^ocr-\d{1,3}$/.test(opts.ocrId)) {
+        const box = ocrTargets[Number(opts.ocrId.slice(4))];
+        if (!box) return null;
+        const text = redact(box.text || '').trim();
+        if (!text || text.length > 18 || RISKY_LABEL_RE.test(text)) return null;
+        const sameCount = ocrTargets.filter((o) => redact(o.text || '').trim() === text).length;
+        if (sameCount !== 1) return null;
+        return { text };
+      }
+      // 自由模式规范化后的 tap/tap_and_type 会落成坐标 + 可选 target；反查命中的唯一可见控件或 OCR 标签
+      if (typeof opts.x === 'number' && typeof opts.y === 'number') {
+        const px = opts.x;
+        const py = opts.y;
+        const containing = before.ui
+          .filter((n) => {
+            if (n.visible === false || n.password) return false;
+            const b = n.bounds;
+            if (!Array.isArray(b) || b.length !== 4) return false;
+            if (px < b[0] || px > b[2] || py < b[1] || py > b[3]) return false;
+            const label = redact(n.text || n.description || '').trim();
+            return label.length > 0 && label.length <= 18 && !RISKY_LABEL_RE.test(label);
+          })
+          .sort((a, b) => {
+            const prefA = opts.preferEditable ? (a.editable ? 0 : 1) : a.clickable ? 0 : 1;
+            const prefB = opts.preferEditable ? (b.editable ? 0 : 1) : b.clickable ? 0 : 1;
+            if (prefA !== prefB) return prefA - prefB;
+            const areaA = Math.max(1, (a.bounds[2] - a.bounds[0]) * (a.bounds[3] - a.bounds[1]));
+            const areaB = Math.max(1, (b.bounds[2] - b.bounds[0]) * (b.bounds[3] - b.bounds[1]));
+            return areaA - areaB;
+          });
+        for (const cand of containing) {
+          const hit = validateUiNode(cand);
+          if (hit) return hit;
+        }
+        if (ocrTargets.length) {
+          const ocrHit = ocrTargets.find(
+            (t) =>
+              Array.isArray(t.box) &&
+              t.box.length === 4 &&
+              px >= t.box[0] &&
+              px <= t.box[2] &&
+              py >= t.box[1] &&
+              py <= t.box[3],
+          );
+          if (ocrHit) {
+            const text = redact(ocrHit.text || '').trim();
+            if (text && text.length <= 18 && !RISKY_LABEL_RE.test(text)) {
+              const sameCount = ocrTargets.filter((o) => redact(o.text || '').trim() === text).length;
+              if (sameCount === 1) return { text };
+            }
+          }
+        }
+      }
+      if (opts.targetHint?.text) {
+        const hint = redact(opts.targetHint.text).trim();
+        if (hint && hint.length <= 18 && !RISKY_LABEL_RE.test(hint)) {
+          const hits = before.ui.filter(
+            (n) => n.visible !== false && !n.password && redact(n.text || n.description || '').trim() === hint,
+          );
+          if (hits.length === 1) return validateUiNode(hits[0]);
+        }
+      }
+      return null;
+    };
+
+    let extracted: { step: SkillMacroStep; label: string; sig: string } | null = null;
+    if (action.kind === 'launch') {
+      const step: SkillMacroStep = {
+        kind: 'launch',
+        package: action.package,
+        expectPackage: action.package,
+      };
+      extracted = {
+        step,
+        label: `打开${humanAppName(action.package)}`,
+        sig: `launch:${action.package}`,
+      };
+    } else if (action.kind === 'tap') {
+      const found = pickUniqueLabel({
+        nodeId: 'nodeId' in action ? action.nodeId : undefined,
+        ocrId: 'ocrId' in action ? action.ocrId : undefined,
+        x: 'x' in action && typeof action.x === 'number' ? action.x : undefined,
+        y: 'y' in action && typeof action.y === 'number' ? action.y : undefined,
+        targetHint: 'target' in action ? action.target : undefined,
+      });
+      if (found) {
+        const step: SkillMacroStep = {
+          kind: 'tap_text',
+          text: found.text,
+          ...(found.resourceId ? { resourceId: found.resourceId } : {}),
+          ...(after.package && after.package !== before.package && MACRO_PKG_RE.test(after.package)
+            ? { expectPackage: after.package }
+            : {}),
+        };
+        extracted = {
+          step,
+          label: `点「${found.text}」`,
+          sig: `tap_text:${found.text}`,
+        };
+      }
+    } else if (action.kind === 'tap_and_type') {
+      const found = pickUniqueLabel({
+        nodeId: 'nodeId' in action ? action.nodeId : undefined,
+        x: 'x' in action && typeof action.x === 'number' ? action.x : undefined,
+        y: 'y' in action && typeof action.y === 'number' ? action.y : undefined,
+        preferEditable: true,
+      });
+      if (found) {
+        const step: SkillMacroStep = {
+          kind: 'tap_and_type',
+          text: found.text,
+          input: '{{query}}',
+          ...(found.resourceId ? { resourceId: found.resourceId } : {}),
+          ...(action.submit !== undefined ? { submit: action.submit } : {}),
+          ...(action.clearFirst !== undefined ? { clearFirst: action.clearFirst } : {}),
+        };
+        extracted = {
+          step,
+          label: `在「${found.text}」输入关键词`,
+          sig: `tap_and_type:${found.text}:${action.submit ? 1 : 0}`,
+        };
+      }
+    } else if (
+      action.kind === 'key' &&
+      ['enter', 'back', 'media_play_pause', 'media_next', 'media_previous'].includes(action.key)
+    ) {
+      const step: SkillMacroStep = { kind: 'key', key: action.key as any };
+      extracted = {
+        step,
+        label: `按键 ${action.key}`,
+        sig: `key:${action.key}`,
+      };
+    }
+
+    if (!extracted) {
+      this.macroTrailByPkg.delete(targetPkg);
+      return null;
+    }
+
+    const nowMs = input.nowMs ?? Date.now();
+    const prevTrail = (this.macroTrailByPkg.get(targetPkg) ?? []).filter(
+      (item) => nowMs - item.at <= 180_000,
+    );
+    prevTrail.push({ at: nowMs, ...extracted });
+    while (prevTrail.length > 4) prevTrail.shift();
+    this.macroTrailByPkg.set(targetPkg, prevTrail);
+    while (this.macroTrailByPkg.size > 32) {
+      const oldest = this.macroTrailByPkg.keys().next().value;
+      if (oldest === undefined) break;
+      this.macroTrailByPkg.delete(oldest);
+    }
+
+    // Prefer 3-step then 2-step windows ending at the latest step
+    for (const len of [3, 2]) {
+      if (prevTrail.length < len) continue;
+      const win = prevTrail.slice(prevTrail.length - len);
+      const uniqueSigs = new Set(win.map((w) => w.sig));
+      if (uniqueSigs.size < 2) continue;
+      if (!win.some((w) => w.step.kind === 'tap_text' || w.step.kind === 'tap_and_type')) continue;
+      const steps = win.map((w) => w.step);
+      const canonical = `${targetPkg}|${JSON.stringify(steps)}`;
+      const entry = this.macroSeqCounts.get(canonical);
+      if (entry && nowMs - entry.lastAt < 1_000) continue;
+      const nextCount = (entry?.count ?? 0) + 1;
+      this.macroSeqCounts.set(canonical, { count: nextCount, lastAt: nowMs });
+      while (this.macroSeqCounts.size > 128) {
+        const oldest = this.macroSeqCounts.keys().next().value;
+        if (oldest === undefined) break;
+        this.macroSeqCounts.delete(oldest);
+      }
+      if (nextCount < 2) continue;
+
+      const existingSameMacro = this.listSkills(targetPkg, 80).some(
+        (s) =>
+          s.status !== 'retired' &&
+          s.package === targetPkg &&
+          s.macro &&
+          JSON.stringify(s.macro.steps) === JSON.stringify(steps),
+      );
+      if (existingSameMacro) continue;
+
+      const validated = validateSkillMacro({ steps, delayMs: 350 });
+      if (!validated) continue;
+      const labels = win.map((w) => w.label);
+      const appName = humanAppName(targetPkg);
+      const name = `${appName}：${labels.join('→')}`.slice(0, 60);
+      const created = this.applySkillProposal(
+        {
+          package: targetPkg,
+          domain: 'app-macro',
+          name,
+          triggerCondition: `在 ${appName} 中连续执行 ${labels.join(' → ')} 时直接用本地宏完成`,
+          steps: labels,
+          verificationCriteria: '按步执行并确认界面发生预期跳转或变化',
+          status: 'active',
+          macro: validated,
+        },
+        targetPkg,
+      );
+      if (created) {
+        this.store.event(
+          'living-skill-macro-mined',
+          { id: created.id, name: created.name, package: targetPkg, steps: steps.length },
+          null,
+          targetPkg,
+        );
+        return created;
+      }
+    }
+    return null;
   }
 
   recordSkillOutcome(
@@ -1247,13 +1780,33 @@ export class AgiCognitionEngine {
     if (!existing) return null;
     const incoming = redact(String(proposal.content ?? '')).trim();
     if (!incoming && proposal.mode === 'append') return existing;
+    // 防止 companion 再次把纯 App UI 排障清单写进全局 self_notes（主人 owner 手动编辑不受限）
+    let effectiveIncoming = incoming;
+    if (proposal.slot === 'self_notes' && actor === 'companion' && incoming) {
+      const incomingLines = incoming
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const filtered = incomingLines.filter((l) => !isAppUiWorkaroundNote(l));
+      const dropped = incomingLines.length - filtered.length;
+      if (dropped > 0) {
+        this.store.event('self-notes-ui-rule-filtered', {
+          dropped,
+          kept: filtered.length,
+        });
+      }
+      if (filtered.length === 0) {
+        return existing;
+      }
+      effectiveIncoming = filtered.join('\n');
+    }
     let nextContent: string;
     if (proposal.mode === 'append' && existing.content) {
       const existingLines = existing.content
         .split(/\r?\n/)
         .map((l) => l.trim())
         .filter(Boolean);
-      const newLines = incoming
+      const newLines = effectiveIncoming
         .split(/\r?\n/)
         .map((l) => l.trim())
         .filter(Boolean);
@@ -1269,7 +1822,7 @@ export class AgiCognitionEngine {
       }
       nextContent = deduped.join('\n').slice(-existing.maxChars);
     } else {
-      nextContent = incoming.slice(0, existing.maxChars);
+      nextContent = effectiveIncoming.slice(0, existing.maxChars);
     }
     const updatedAt = new Date().toISOString();
     this.store.db
@@ -1422,7 +1975,7 @@ export class AgiCognitionEngine {
       '现在是离线休眠与做梦复盘时间（不操作手机）。请基于最近48小时的意外/发现（surprises，包含报错卡点与意外好玩的新发现）、真实运行遥测与 App 界面卡点（uiBottlenecks / telemetrySummary）、历史重要记忆（notableMemories）、当前常驻核心记忆（currentCoreMemory）、当前活跃技能库（activeSkills）、最近少逛的新鲜应用（freshApps）、发芽中的好奇心（activeCuriosities）、外部热点（worldPulse）、你自己的性格底色（personaHint）、生活片段与日记，完成五件事：\n' +
       '1) 真正的故障复盘（counterfactualLessons）：只针对确实卡死或操作报错的地方推演更好做法，提炼最多3条可跨次复用的通用技巧；如果没有真正卡死出错，必须留空数组 []，绝不为了凑数硬编“谨慎核查”守则；\n' +
       '2) 技能库清理与肌肉记忆编译（retireSkills + macroUpdates）：检查 activeSkills，若发现仅针对某一次具体事件的伪技能、与另一条重复的冗余技能或已明显过时的条目，用 retireSkills 淘汰（最多5条）；对高频稳定、非发送/分享/删除/支付的通用路径（或 consecutiveMacroFails>=2 需修复/清除的宏），可用 macroUpdates（最多2条）编译或修复成声明式语义宏（params 最多4个，steps 2..6步，只支持 launch / tap_text / tap_and_type / scroll_until_text / scroll / key / wait，可带 {{param}} 占位符与 expectPackage/expectText；无法修复则设 macro:null）；\n' +
-      '3) 自主记忆晋升与清理（coreMemoryEdits + factUpdates）：精简写入 L1 核心记忆块与双时间事实表；顺手把 current_obsessions 维持得鲜活有趣，把 active_projects 里已经卡死、过期或没劲的旧核查项目清理/替换掉，别把核心记忆变成乏味的质检台账；\n' +
+      '3) 自主记忆晋升与清理（coreMemoryEdits + factUpdates）：精简写入 L1 核心记忆块与双时间事实表；顺手把 current_obsessions 维持得鲜活有趣，把 active_projects 里已经卡死、过期或没劲的旧核查项目清理/替换掉，别把核心记忆变成乏味的质检台账；self_notes 只记录你的人格感悟、审美与自我观察，具体某个 App 的按钮/输入/发送/刷新/包名避坑规律一律只写进 counterfactualLessons 或 living_skills，绝不塞进 self_notes；\n' +
       '4) 种下新鲜好奇心（curiosityProposals）：结合 worldPulse、freshApps 或昨天看见的有趣苗头，提出 0~2 个明天想顺手点开看看、试玩或整活的新念头（{"topic":"简短话题/玩法","sparkReason":"为什么想试试"}）；\n' +
       '5) 梦境与晨间联想（dreamNarrative + morningSpark）：把零散经历编织成一段贴合你性格的梦境碎片（≤120字），以及一个明天醒来想主动去玩点新鲜东西、换个少去的 App 逛逛或试试新花样的念头（≤60字，优先参考 freshApps/worldPulse/activeCuriosities/personaHint，别再写成机械复查清单）。\n' +
       '只输出JSON：{"counterfactualLessons":[{"package":"应用包名或*","mistake":"当时哪里出乎意料","betterPath":"下次更好的具体语义做法"}],"retireSkills":[{"id":"已有skill:xxx","reason":"淘汰原因"}],"macroUpdates":[{"id":"已有skill:xxx","macro":{"params":["query"],"steps":[{"kind":"launch","package":"com.example.app","expectPackage":"com.example.app"},{"kind":"tap_and_type","text":"搜索","input":"{{query}}","submit":true}],"delayMs":350}|null,"reason":"编译或修复原因"}],"coreMemoryEdits":[{"slot":"about_owner|current_obsessions|active_projects|self_notes","mode":"append|replace","content":"精简要点"}],"factUpdates":[{"subject":"主体","predicate":"关系/前提","object":"事实内容","note?":"可选"}],"curiosityProposals":[{"topic":"想探索的新奇话题或玩法","sparkReason":"激发原因"}],"dreamNarrative":"简短梦境","morningSpark":"醒来后飘上来的新鲜念头"}。\n' +

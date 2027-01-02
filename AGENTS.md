@@ -26,7 +26,7 @@
 
 - **Safe App Closing (`close_app` & `launch.closePrevious`)**: Allow closing unused apps (`am force-stop`) when switching away to free spare-phone RAM and stop background audio leaks while keeping QQ/WeChat/VPNs alive unless needed, and strictly blocking `com.android.systemui`, `android`, launchers/home, `com.dsh.phonelife.voice`, and `com.mobilerun.portal`.
 - **Zero-Token Owner Feedback Over Blind Self-Patching**: Unless `cognition.autonomousSelfIteration` is explicitly enabled, never invoke background LLMs to generate blind code-patch proposals. Cluster recurring mobile friction locally (0 LLM cost, 14-day cooldown dedup) alongside companion wishes into `feedbackForOwner` so she casually mentions real pain points to the owner in QQ/WeChat (`ownerFeedbackReported`).
-- **Context, Cache & Input Invariants**: Preserve KV prefix cache ordering (`STABLE_PREFIX_FACT_KEYS` + `SubscriptionModel` `developerInstructions`), bounded hot context lists, SQLite secondary indexes + `SAVEPOINT` batching in `cognitive-memory.ts`, and strict `nodeId` vs `focus` mutual exclusion before Python `semantic_input.py`.
+- **Context, Cache & Input Invariants**: Preserve KV prefix cache ordering (`STABLE_PREFIX_FACT_KEYS` + `SubscriptionModel` `developerInstructions`), bounded hot context lists, SQLite secondary indexes + `SAVEPOINT` batching in `cognitive-memory.ts`, and strict `nodeId` vs `focus` mutual exclusion before Python `semantic_input.py` (prefer **`focus` in `freeRoam`** so `_compose_free` taps to focus instead of skipping the tap, and `nodeId` in standard mode).
 
 ## 5. Engineering Hygiene
 

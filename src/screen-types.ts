@@ -159,7 +159,7 @@ export interface PerceptionConfig {
   mediaCaptureMaxFrames: number;
   mediaCaptureBitRate: number;
   tapPreviewEnabled: boolean;
-  tapPreviewPolicy: 'smart' | 'always';
+  tapPreviewPolicy: 'smart' | 'risk-only' | 'always';
   tapPreviewFamiliarHits: number;
   tapPreviewMaxRounds: number;
   ocrEnabled: boolean;

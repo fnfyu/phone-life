@@ -12,6 +12,7 @@ export interface JsonPostResult {
 
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_ERROR_BYTES = 8 * 1024;
+const PRE_TLS_DISCONNECT_RE = /before secure TLS connection was established/i;
 
 export function isLoopbackHost(hostname: string): boolean {
   const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
@@ -296,6 +297,7 @@ function postDirectNode(
       target,
       {
         method: 'POST',
+        agent: false,
         headers: {
           ...headers,
           'Content-Length': String(payload.length),
@@ -341,8 +343,33 @@ export async function postJson(
   explicitProxyUrl?: string,
   onChunk?: (text: string) => void,
 ): Promise<JsonPostResult> {
-  const startedAt = performance.now();
   const proxy = resolveProxyUrl(target, explicitProxyUrl);
-  if (proxy) return postViaProxy(target, proxy, headers, body, signal, startedAt, onChunk);
-  return postDirectNode(target, headers, body, signal, startedAt, onChunk);
+  const attempt = () => {
+    const startedAt = performance.now();
+    return proxy
+      ? postViaProxy(target, proxy, headers, body, signal, startedAt, onChunk)
+      : postDirectNode(target, headers, body, signal, startedAt, onChunk);
+  };
+  try {
+    return await attempt();
+  } catch (err) {
+    // TLS handshake failure occurs before any HTTP request bytes are sent, so one fresh-socket retry is safe.
+    if (signal.aborted || !PRE_TLS_DISCONNECT_RE.test(String((err as Error)?.message ?? err))) {
+      throw err;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(resolve, 200);
+      const onAbort = () => {
+        clearTimeout(t);
+        reject(signal.reason ?? new Error('aborted'));
+      };
+      if (signal.aborted) {
+        clearTimeout(t);
+        reject(signal.reason ?? new Error('aborted'));
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    return attempt();
+  }
 }

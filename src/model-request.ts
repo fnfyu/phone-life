@@ -1,10 +1,68 @@
 import { traceStage } from './execution-trace.js';
 import type { TimedFrame } from './media.js';
 import { memoryMetric } from './memory-records.js';
-import type { GenerationInput } from './model.js';
+import { ModelCallError, type GenerationInput } from './model.js';
 import type { ModelPort } from './runtime-ports.js';
 import type { Store } from './store.js';
-import type { Config } from './types.js';
+import type { Config, Selection } from './types.js';
+
+const FALLBACK_TIMEOUT_THRESHOLD = 2;
+const FALLBACK_COOLDOWN_MS = 5 * 60_000;
+
+interface ModelTimeoutHealth {
+  consecutiveTimeouts: number;
+  cooldownUntil: number;
+}
+
+const modelHealthByStore = new WeakMap<Store, Map<string, ModelTimeoutHealth>>();
+
+function getHealthMap(store: Store): Map<string, ModelTimeoutHealth> {
+  let map = modelHealthByStore.get(store);
+  if (!map) {
+    map = new Map();
+    modelHealthByStore.set(store, map);
+  }
+  return map;
+}
+
+function selectionKey(sel: Selection): string {
+  return `${sel.provider}::${sel.model}`;
+}
+
+function isTransientTimeoutError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = err instanceof ModelCallError ? err.code : String((err as any).code ?? '');
+  if (code === 'QUOTA_EXCEEDED' || code === 'ABORTED') return false;
+  if (code === 'MODEL_TIMEOUT') return true;
+  const msg = String((err as any).message ?? '');
+  return (
+    (code === 'MODEL_CONNECTION_ERROR' || code === 'SUBSCRIPTION_REQUEST_FAILED') &&
+    /超时|timeout|500|502|503|504|upstream error/i.test(msg)
+  );
+}
+
+async function resolveFallbackSelection(
+  primary: Selection,
+  c: Config,
+  model: ModelPort,
+  needsVision: boolean,
+): Promise<Selection | null> {
+  const candidates: Selection[] = [];
+  for (const cand of [c.models.planning, c.models.vision, c.models.summary]) {
+    if (!cand) continue;
+    if (cand.provider === primary.provider && cand.model === primary.model) continue;
+    if (candidates.some((x) => x.provider === cand.provider && x.model === cand.model)) continue;
+    candidates.push(cand);
+  }
+  for (const cand of candidates) {
+    if (!needsVision) return cand;
+    try {
+      const ok = await model.visionReady?.(cand);
+      if (ok) return cand;
+    } catch {}
+  }
+  return null;
+}
 
 export interface DecisionModelRequest {
   prompt: string;
@@ -20,6 +78,9 @@ export interface DecisionModelRequest {
   audioClips?: GenerationInput['audioClips'];
   previewCrop?: GenerationInput['previewCrop'];
   zoomCrop?: GenerationInput['zoomCrop'];
+  onEarlyAction?: GenerationInput['onEarlyAction'];
+  lowReasoning?: boolean;
+  timeoutMs?: number;
 }
 
 export async function requestDecisionModel(
@@ -39,14 +100,36 @@ export async function requestDecisionModel(
     audioClips,
     previewCrop,
     zoomCrop,
+    onEarlyAction,
+    lowReasoning,
+    timeoutMs,
   }: DecisionModelRequest,
 ) {
-  const selection = summary
+  const primarySelection = summary
     ? (c.models.summary ?? c.models.planning)
     : screenshot || frames?.length || attachmentImages?.length
       ? (c.models.vision ?? c.models.planning)
       : c.models.planning;
-  if (!selection) throw new Error('未选择模型');
+  if (!primarySelection) throw new Error('未选择模型');
+  const needsVision = Boolean(screenshot || frames?.length || attachmentImages?.length);
+  const healthMap = getHealthMap(store);
+  const primaryKey = selectionKey(primarySelection);
+  const primaryHealth = healthMap.get(primaryKey);
+  let selection = primarySelection;
+  let usingFallback = false;
+  if (
+    !summary &&
+    !previewCrop &&
+    c.freeRoam &&
+    primaryHealth &&
+    primaryHealth.cooldownUntil > Date.now()
+  ) {
+    const alt = await resolveFallbackSelection(primarySelection, c, model, needsVision);
+    if (alt) {
+      selection = alt;
+      usingFallback = true;
+    }
+  }
   const modelStarted = performance.now();
   const actualPrompt =
     !summary && formatCorrection
@@ -88,6 +171,14 @@ export async function requestDecisionModel(
     summary,
   });
   try {
+    const effectiveTimeoutMs =
+      typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs >= 5000
+        ? Math.round(timeoutMs)
+        : !summary && !previewCrop && c.freeRoam
+          ? frames?.length || attachmentImages?.length
+            ? 120_000
+            : 75_000
+          : undefined;
     const r = await model.generate({
       selection,
       prompt: actualPrompt,
@@ -103,9 +194,18 @@ export async function requestDecisionModel(
       signal,
       jsonOnly: !summary,
       ...(!summary && !previewCrop ? { stream: true } : {}),
-      ...(previewCrop ? { lowReasoning: true } : {}),
+      ...(!summary && !previewCrop && onEarlyAction ? { onEarlyAction } : {}),
+      ...(previewCrop || lowReasoning ? { lowReasoning: true } : {}),
+      ...(effectiveTimeoutMs !== undefined ? { timeoutMs: effectiveTimeoutMs } : {}),
     });
     store.settle(reservation, r.inputTokens, r.outputTokens, r.usageKnown, c, r);
+    if (!summary && !previewCrop) {
+      const cur = healthMap.get(selectionKey(selection));
+      if (cur) {
+        cur.consecutiveTimeouts = 0;
+        if (!usingFallback) cur.cooldownUntil = 0;
+      }
+    }
     memoryMetric(
       store,
       summary ? 'maintenance-model' : 'decision-model',
@@ -148,6 +248,24 @@ export async function requestDecisionModel(
         reasoningOutputTokens: usage?.reasoningOutputTokens,
       },
     );
+    if (!summary && !previewCrop && c.freeRoam && isTransientTimeoutError(e)) {
+      const key = selectionKey(selection);
+      const entry = healthMap.get(key) ?? { consecutiveTimeouts: 0, cooldownUntil: 0 };
+      entry.consecutiveTimeouts += 1;
+      if (!usingFallback && entry.consecutiveTimeouts >= FALLBACK_TIMEOUT_THRESHOLD) {
+        const alt = await resolveFallbackSelection(primarySelection, c, model, needsVision);
+        if (alt) {
+          entry.cooldownUntil = Date.now() + FALLBACK_COOLDOWN_MS;
+          store.event('model-timeout-fallback', {
+            from: primarySelection,
+            to: alt,
+            consecutiveTimeouts: entry.consecutiveTimeouts,
+            cooldownMs: FALLBACK_COOLDOWN_MS,
+          });
+        }
+      }
+      healthMap.set(key, entry);
+    }
     memoryMetric(
       store,
       summary ? 'maintenance-model-failed' : 'decision-model-failed',

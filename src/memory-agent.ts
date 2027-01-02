@@ -10,13 +10,13 @@ import type { Conversation, ConversationKind, Observation } from './types.js';
 const MINUTE = 60_000;
 const DEFAULT_MIN_AGE_MS = 10 * MINUTE;
 const EXPLICIT_RECALL_MIN_AGE_MS = 60_000;
-const ASYNC_RECALL_TTL_MS = 90_000;
+const ASYNC_RECALL_TTL_MS = 180_000;
 const MAX_CANDIDATES = 10;
 const MAX_RECENT_CONTEXT = 6;
 const MAX_DELIVERED = 2;
 const DEFAULT_NORMAL_WAIT_MS = 300;
 const DEFAULT_STRONG_WAIT_MS = 1200;
-const DEFAULT_TOTAL_BUDGET_MS = 12000;
+const DEFAULT_TOTAL_BUDGET_MS = 25000;
 const AUTO_REVIEW_COOLDOWN_MS = 20_000;
 
 const FILLER_PHRASES = new Set([
@@ -174,6 +174,8 @@ export interface MemoryAgentBudget {
   waitMs?: number;
   totalBudgetMs?: number;
   allowRetry?: boolean;
+  /** Allow immediate local high-confidence fallback on strong cues when LLM review exceeds waitMs. */
+  allowLocalFastRecall?: boolean;
 }
 
 export interface MemoryAgentReviewOutcome {
@@ -918,6 +920,46 @@ export class MemoryAgent {
     }
 
     if (race.kind === 'timeout') {
+      if (budget.allowLocalFastRecall && strongCue) {
+        const strongLocal = candidates
+          .filter(
+            (cand) =>
+              cand.score >= 3.2 &&
+              (cand.matchedTerms.length >= 2 || (cand.semanticScore ?? 0) >= 0.72),
+          )
+          .slice(0, MAX_DELIVERED);
+        if (strongLocal.length) {
+          const recalls = this.hydrateFromSource(
+            strongLocal.map((c) => ({
+              id: c.id,
+              reason: `本地高置信命中：${c.matchedTerms.slice(0, 3).join('、') || '相关历史'}`,
+            })),
+            candidates,
+            input,
+          );
+          if (recalls.length) {
+            this.markDelivered(recalls);
+            this.logRun(
+              trigger,
+              'fallback',
+              candidates.length,
+              recalls.length,
+              false,
+              performance.now() - started,
+              `细读超过(${effectiveWaitMs}ms)，先返回本地高置信原文并继续后台细读`,
+            );
+            return {
+              status: 'fallback',
+              strongCue,
+              candidateCount: candidates.length,
+              retried: false,
+              recalls,
+              elapsedMs: Math.round(performance.now() - started),
+              asyncPending: true,
+            };
+          }
+        }
+      }
       this.logRun(
         trigger,
         'deferred-in-flight',
@@ -991,6 +1033,59 @@ export class MemoryAgent {
       recalls: pending.recalls,
       reason: 'verified-async-recall-ready',
     };
+  }
+
+  /**
+   * Zero-LLM lightweight local recall for active QQ/WeChat turns without explicit "上次/记得吗" cues.
+   * Only surfaces high-confidence matches to naturally connect past jokes/facts at near-zero latency.
+   */
+  async quickLocalRecall(
+    input: MemoryAgentInput,
+    signal?: AbortSignal,
+  ): Promise<VerifiedRecallItem[]> {
+    const started = performance.now();
+    const cueText = (input.incomingText || input.screenText || '').trim();
+    if (cueText.length < 4) return [];
+    const key = createHash('sha256')
+      .update(`local|${this.conversationKey(input.package, input.conversation)}|${cueText.slice(0, 180)}`)
+      .digest('hex')
+      .slice(0, 16);
+    if (key === this.lastAutoReviewKey && this.now() - this.lastAutoReviewAt < AUTO_REVIEW_COOLDOWN_MS) {
+      return [];
+    }
+    this.lastAutoReviewKey = key;
+    this.lastAutoReviewAt = this.now();
+
+    const candidates = await this.prefilter(input, { signal, limit: 6 });
+    const strong = candidates
+      .filter(
+        (cand) =>
+          cand.score >= 3.0 &&
+          (cand.matchedTerms.length >= 2 || (cand.semanticScore ?? 0) >= 0.72),
+      )
+      .slice(0, MAX_DELIVERED);
+    if (!strong.length) return [];
+
+    const recalls = this.hydrateFromSource(
+      strong.map((c) => ({
+        id: c.id,
+        reason: `聊到相关旧梗（命中：${c.matchedTerms.slice(0, 3).join('、') || '语义相似'}）`,
+      })),
+      candidates,
+      input,
+    );
+    if (!recalls.length) return [];
+    this.markDelivered(recalls);
+    this.logRun(
+      'auto',
+      'fallback',
+      candidates.length,
+      recalls.length,
+      false,
+      performance.now() - started,
+      `零LLM本地高置信轻召回：${recalls.map((r) => r.id).join('、')}`,
+    );
+    return recalls;
   }
 
   /** Wait for any background review tasks (useful in tests and graceful shutdown). */

@@ -322,6 +322,223 @@ class HardwareEyeTests(unittest.TestCase):
         self.assertEqual(len(windows), 1)
         self.assertTrue(windows[0]['focused'])
 
+    def test_vpn_active_parsing_and_package_scoped_cache(self):
+        from screen_observation import _parse_vpn_active, _cached_vpn_active
+        vivo_off = (
+            "Inter-| Receive | Transmit\n"
+            "  ip6tnl0: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
+            "  ip6_vti0: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
+            "  ip_vti0: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
+            "  sit0: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
+            "  ccmni0: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
+            "  lo: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n"
+            "  wlan0: 5000 10 0 0 0 0 0 0 2000 8 0 0 0 0 0 0\n"
+        )
+        self.assertFalse(_parse_vpn_active(vivo_off))
+        self.assertTrue(_parse_vpn_active(vivo_off + "  tun0: 123 4 0 0 0 0 0 0 456 5 0 0 0 0 0 0\n"))
+        self.assertTrue(_parse_vpn_active(vivo_off + "  wg0: 10 1 0 0 0 0 0 0 10 1 0 0 0 0 0 0\n"))
+
+        responses = iter([
+            vivo_off,
+            vivo_off + "  tun0: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n",
+        ])
+        calls = []
+
+        def fake_text(serial, args, timeout=1.5):
+            calls.append(args)
+            return next(responses)
+
+        ctrl = SimpleNamespace(adb=SimpleNamespace(text=fake_text))
+        self.assertIsNone(_cached_vpn_active(ctrl, 'FIXTURE', 'com.twitter.android', False))
+        self.assertEqual(len(calls), 0)
+
+        self.assertFalse(_cached_vpn_active(ctrl, 'FIXTURE', 'com.github.metacubex.clash.meta', True))
+        self.assertEqual(len(calls), 1)
+        # Same package within 10s hits cache
+        self.assertFalse(_cached_vpn_active(ctrl, 'FIXTURE', 'com.github.metacubex.clash.meta', True))
+        self.assertEqual(len(calls), 1)
+        # Switching foreground package invalidates cache immediately
+        self.assertTrue(_cached_vpn_active(ctrl, 'FIXTURE', 'com.twitter.android', True))
+        self.assertEqual(len(calls), 2)
+
+    def test_observe_skips_second_system_protection_for_free_roam_hw_stream_post_action(self):
+        import screen_observation
+        from unittest.mock import patch
+
+        png = b'\x89PNG\r\n\x1a\n' + b'\x00' * 16 + (1080).to_bytes(4, 'big') + (2400).to_bytes(4, 'big')
+        fake_node = {
+            'nodeRef': 'n1',
+            'parentRef': None,
+            'package': 'com.example.app',
+            'className': 'android.widget.TextView',
+            'resourceId': 'title',
+            'text': 'Hello',
+            'description': '',
+            'bounds': [0, 0, 100, 100],
+            'windowId': 1,
+            'visible': True,
+            'enabled': True,
+            'clickable': False,
+            'editable': False,
+            'password': False,
+            'focused': False,
+        }
+
+        def make_ctrl():
+            def fake_bridge(serial, method, params, timeout):
+                obs_id = params.get('observationId', '')
+                return {
+                    'uiProtocolVersion': 1,
+                    'status': 'completed',
+                    'observationId': obs_id,
+                    'foregroundPackage': 'com.example.app',
+                    'activeWindowId': 1,
+                    'width': 1080,
+                    'height': 2400,
+                    'rotation': 0,
+                    'displayId': 0,
+                    'generation': 1,
+                    'eventSequence': 1,
+                    'snapshotId': 'snap-1',
+                    'serviceSessionId': 'sess-1',
+                    'windowFingerprint': 'wf-1',
+                    'complete': True,
+                    'truncated': False,
+                    'passwordEvidence': 'negative',
+                    'secureWindow': False,
+                    'windows': [],
+                    'nodes': [fake_node],
+                }
+
+            return SimpleNamespace(
+                adb=SimpleNamespace(runner=None, text=lambda *a, **k: ''),
+                sensitive=set(),
+                _screen_cache={},
+                _uia_cooldown={},
+                _foreground_activity={'FIXTURE': 'com.example.app/.Main'},
+                _frame_stream=SimpleNamespace(stopped=False, latest=(png, 1.0, '2026-12-29T00:00:00+00:00'), stats=lambda: {}),
+                ensure=lambda serial: None,
+                _allowed_foreground=lambda serial, add, perm: 'com.example.app',
+                _device_bridge=fake_bridge,
+                stop_frames=lambda: None,
+                status=lambda serial: {
+                    'serial': serial, 'connected': True, 'package': 'com.example.app',
+                    'battery': 90, 'temperature': 25.0, 'width': 1080, 'height': 2400, 'rotation': 0,
+                },
+            )
+
+        perf_ticks = iter([0.0, 0.0, 0.0, 0.15, 0.16, 0.2, 0.21])
+        def fake_capture(*args, **kwargs):
+            return png, 'adb-hw-stream'
+
+        # free_roam=True with live hw stream and capture_ms=150ms (<1200ms) skips 2nd system_protection
+        prot_calls_free = 0
+        def fake_prot_free(*args, **kwargs):
+            nonlocal prot_calls_free
+            prot_calls_free += 1
+            return False, True, 'fp-1'
+
+        ctrl_free = make_ctrl()
+        with patch.object(screen_observation, 'system_protection', side_effect=fake_prot_free), \
+             patch.object(screen_observation, 'capture_png', side_effect=fake_capture), \
+             patch.object(screen_observation.time, 'perf_counter', side_effect=lambda: next(perf_ticks, 0.25)):
+            screen_observation.observe(ctrl_free, 'FIXTURE', include_screenshot=True, free_roam=True, post_action=True)
+        self.assertEqual(prot_calls_free, 1)
+
+        # free_roam=False MUST still perform the second system_protection check
+        perf_ticks_std = iter([0.0, 0.0, 0.0, 0.15, 0.16, 0.2, 0.21])
+        prot_calls_std = 0
+        def fake_prot_std(*args, **kwargs):
+            nonlocal prot_calls_std
+            prot_calls_std += 1
+            return False, True, 'fp-1'
+
+        ctrl_std = make_ctrl()
+        with patch.object(screen_observation, 'system_protection', side_effect=fake_prot_std), \
+             patch.object(screen_observation, 'capture_png', side_effect=fake_capture), \
+             patch.object(screen_observation.time, 'perf_counter', side_effect=lambda: next(perf_ticks_std, 0.25)):
+            screen_observation.observe(ctrl_std, 'FIXTURE', include_screenshot=True, free_roam=False, post_action=True)
+        self.assertEqual(prot_calls_std, 2)
+
+    def test_device_senses_and_vpn_refresh_are_non_blocking_background_caches(self):
+        import screen_observation
+
+        senses_done = threading.Event()
+        vpn_done = threading.Event()
+
+        def slow_bridge(serial, op, params, timeout):
+            time.sleep(0.15)
+            senses_done.set()
+            return {
+                'status': 'completed',
+                'mediaVolume': 5,
+                'mediaMaxVolume': 15,
+                'mediaMuted': False,
+                'musicActive': False,
+                'battery': 88,
+                'temperature': 27.5,
+            }
+
+        def slow_adb_text(serial, args, timeout=1.5):
+            time.sleep(0.15)
+            vpn_done.set()
+            return 'Inter-|\n tun0: 123 0 0 0 0 0 0 0 456 0 0 0 0 0 0 0\n'
+
+        ctrl = SimpleNamespace(
+            adb=SimpleNamespace(text=slow_adb_text),
+            _device_bridge=slow_bridge,
+        )
+
+        t0 = time.perf_counter()
+        vpn_val = screen_observation._cached_vpn_active(
+            ctrl, 'DEV1', 'com.example.app', True, non_blocking=True
+        )
+        screen_observation._schedule_device_senses_refresh(ctrl, 'DEV1')
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        self.assertIsNone(vpn_val)
+        self.assertLess(elapsed_ms, 80.0, 'background refresh must not block observe()')
+
+        self.assertTrue(senses_done.wait(1.5))
+        self.assertTrue(vpn_done.wait(1.5))
+        # Give worker thread a moment to commit caches after signaling
+        deadline = time.monotonic() + 1.0
+        while (not getattr(ctrl, '_senses_cache', {}).get('DEV1') or not getattr(ctrl, '_vpn_cache', {}).get('DEV1')) and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        self.assertEqual(
+            screen_observation._cached_vpn_active(
+                ctrl, 'DEV1', 'com.example.app', True, non_blocking=True
+            ),
+            True,
+        )
+        self.assertEqual(ctrl._senses_cache['DEV1'][1]['battery'], 88)
+        self.assertEqual(ctrl._battery_cache['DEV1'][1], 88)
+
+    def test_downscale_png_if_large_jpeg_mode_produces_smaller_valid_jpeg(self):
+        import random
+        import screen_observation
+        from PIL import Image
+
+        # Build a realistic photo-like textured 1080x2400 image (smooth blocks + texture)
+        rng = random.Random(42)
+        small = Image.frombytes('RGB', (270, 600), bytes(rng.getrandbits(8) for _ in range(270 * 600 * 3)))
+        img = small.resize((1080, 2400), Image.Resampling.BILINEAR)
+        buf = io.BytesIO()
+        img.save(buf, format='PNG')
+        full_png = buf.getvalue()
+
+        wire_jpeg = screen_observation._downscale_png_if_large(full_png, max_width=540, as_jpeg=True)
+        wire_png = screen_observation._downscale_png_if_large(full_png, max_width=540, as_jpeg=False)
+        self.assertTrue(wire_jpeg.startswith(b'\xff\xd8'), 'JPEG must start with SOI')
+        self.assertTrue(wire_jpeg.endswith(b'\xff\xd9'), 'JPEG must end with EOI')
+        self.assertLess(len(wire_jpeg), len(wire_png), 'JPEG wire image must be much smaller than downscaled PNG')
+        with Image.open(io.BytesIO(wire_jpeg)) as jimg:
+            self.assertEqual(jimg.size, (540, 1200))
+
+        self.assertTrue(wire_png.startswith(b'\x89PNG\r\n\x1a\n'))
+        with Image.open(io.BytesIO(wire_png)) as pimg:
+            self.assertEqual(pimg.size, (540, 1200))
+
 
 if __name__ == '__main__':
     unittest.main()

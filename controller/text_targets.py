@@ -117,7 +117,7 @@ def dependency_status(executable: str, tessdata: str) -> dict:
 _UNPATCHED_DEPENDENCY_STATUS = dependency_status
 
 
-def run_tesseract(executable: str, tessdata: str, png: bytes, timeout: float) -> str:
+def run_tesseract(executable: str, tessdata: str, png: bytes, timeout: float, psm: int = 6) -> str:
     cache_key = _real_stat_key(executable, tessdata) if dependency_status is _UNPATCHED_DEPENDENCY_STATUS else None
     readiness = _DEPENDENCY_CACHE.get(cache_key) if cache_key is not None else None
     if readiness is None:
@@ -132,7 +132,7 @@ def run_tesseract(executable: str, tessdata: str, png: bytes, timeout: float) ->
         environment = {**os.environ, "TESSDATA_PREFIX": tessdata}
         # Keep screenshot bytes off disk even if the host force-terminates Python.
         completed = subprocess.run(
-            [executable, "--tessdata-dir", tessdata, "-l", "chi_sim+eng", "--psm", "6", "stdin", "stdout", "tsv"],
+            [executable, "--tessdata-dir", tessdata, "-l", "chi_sim+eng", "--psm", str(psm), "stdin", "stdout", "tsv"],
             input=png, capture_output=True, timeout=timeout, env=environment, check=False)
         if completed.returncode != 0:
             raise InspectError("OCR_FAILED", "Tesseract exited with an error; the screen was not read")
@@ -141,6 +141,62 @@ def run_tesseract(executable: str, tessdata: str, png: bytes, timeout: float) ->
         raise InspectError("OCR_TIMEOUT", "Tesseract did not finish in time; the screen was not read") from None
     except OSError:
         raise InspectError('OCR_UNAVAILABLE', 'Tesseract executable could not be launched') from None
+
+
+def _extract_colored_button_ocr_crop(png: bytes):
+    """Detect white text sitting on saturated green/blue button pills (e.g. WeChat #07C160 发送).
+
+    Returns (high_contrast_png, box_left, box_top, upscale_factor, pad_px) in the input PNG's pixel
+    coordinates, or None when no colored pill with white glyphs is present.
+    """
+    try:
+        from PIL import Image, ImageChops, ImageFilter, ImageOps
+    except ImportError:
+        return None
+    try:
+        rgb = Image.open(io.BytesIO(png)).convert('RGB')
+        w, h = rgb.size
+        if w < 12 or h < 12:
+            return None
+        r, g, b = rgb.split()
+        # WeChat green (#07C160) pill mask
+        g_hi = g.point(lambda v: 255 if v >= 120 else 0)
+        g_mr = ImageChops.subtract(g, r).point(lambda v: 255 if v >= 38 else 0)
+        g_mb = ImageChops.subtract(g, b).point(lambda v: 255 if v >= 22 else 0)
+        green_mask = ImageChops.darker(ImageChops.darker(g_hi, g_mr), g_mb)
+        # QQ/Twitter saturated blue pill mask
+        b_hi = b.point(lambda v: 255 if v >= 130 else 0)
+        b_mr = ImageChops.subtract(b, r).point(lambda v: 255 if v >= 45 else 0)
+        b_mg = ImageChops.subtract(b, g).point(lambda v: 255 if v >= 10 else 0)
+        blue_mask = ImageChops.darker(ImageChops.darker(b_hi, b_mr), b_mg)
+        pill_mask = ImageChops.lighter(green_mask, blue_mask)
+        pill_bbox = pill_mask.getbbox()
+        if not pill_bbox:
+            return None
+        # Fill white text strokes enclosed inside the colored pill via morphological dilation
+        pill_filled = pill_mask.filter(ImageFilter.MaxFilter(7)).filter(ImageFilter.MaxFilter(7))
+        min_rgb = ImageChops.darker(ImageChops.darker(r, g), b)
+        white_glyphs = min_rgb.point(lambda v: 255 if v >= 175 else 0)
+        button_glyphs = ImageChops.darker(pill_filled, white_glyphs)
+        glyph_bbox = button_glyphs.getbbox()
+        if not glyph_bbox:
+            return None
+        x0 = max(0, pill_bbox[0] - 6)
+        y0 = max(0, pill_bbox[1] - 6)
+        x1 = min(w, pill_bbox[2] + 6)
+        y1 = min(h, pill_bbox[3] + 6)
+        cropped = ImageChops.invert(button_glyphs.crop((x0, y0, x1, y1)))
+        pad = 12
+        padded = ImageOps.expand(cropped, border=pad, fill=255)
+        scale = 2 if (x1 - x0) < 260 else 1
+        if scale > 1:
+            padded = padded.resize((padded.width * scale, padded.height * scale), Image.Resampling.BICUBIC)
+            padded = padded.point(lambda v: 0 if v < 180 else 255)
+        out = io.BytesIO()
+        padded.save(out, format='PNG')
+        return (out.getvalue(), x0, y0, scale, pad)
+    except Exception:
+        return None
 
 def text_targets(png: bytes, device_width: int, device_height: int, executable: str, tessdata: str, timeout: float = 25.0, *, region=None, transform=None) -> dict:
     """Return screen words with device-space tap boxes for one screenshot."""
@@ -188,6 +244,39 @@ def text_targets(png: bytes, device_width: int, device_height: int, executable: 
                 raise InspectError('SCREENSHOT_FAILED', 'Screenshot pixels could not be decoded') from None
     scale_x, scale_y = (crop[2]-crop[0])/pixels_w, (crop[3]-crop[1])/pixels_h
     parsed = parse_tsv(run_tesseract(executable, tessdata, png, timeout))
+    # Regional button OCR: white text on saturated green/blue pills (e.g. WeChat 发送) washes out
+    # under standard global binarization; run one high-contrast inverted button pass when present.
+    if region is not None:
+        btn_crop = _extract_colored_button_ocr_crop(png)
+        if btn_crop is not None:
+            btn_png, bx0, by0, bscale, bpad = btn_crop
+            try:
+                btn_tsv = run_tesseract(executable, tessdata, btn_png, min(timeout, 8.0), 11)
+            except TypeError:
+                btn_tsv = run_tesseract(executable, tessdata, btn_png, min(timeout, 8.0))
+            except InspectError:
+                btn_tsv = ''
+            for item in parse_tsv(btn_tsv):
+                mapped_left = bx0 + max(0.0, (item["left"] / bscale) - bpad)
+                mapped_top = by0 + max(0.0, (item["top"] / bscale) - bpad)
+                mapped_right = bx0 + max(0.0, (item["right"] / bscale) - bpad)
+                mapped_bottom = by0 + max(0.0, (item["bottom"] / bscale) - bpad)
+                if mapped_right - mapped_left < 4 or mapped_bottom - mapped_top < 4:
+                    continue
+                duplicate = any(
+                    abs(p["left"] - mapped_left) <= 20 and abs(p["top"] - mapped_top) <= 20
+                    and re.sub(r"\s+", "", p["text"]).lower() == re.sub(r"\s+", "", item["text"]).lower()
+                    for p in parsed
+                )
+                if not duplicate:
+                    parsed.append({
+                        "text": item["text"],
+                        "left": mapped_left,
+                        "top": mapped_top,
+                        "right": mapped_right,
+                        "bottom": mapped_bottom,
+                        "confidence": item["confidence"],
+                    })
     targets = []
     for line in sorted(parsed, key=lambda item: (item["top"], item["left"])):
         left = round(crop[0] + line["left"] * scale_x)

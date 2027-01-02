@@ -466,11 +466,12 @@ class Controller:
     def install_voice_bridge(self, serial: str) -> dict:
         return self.install_phone_bridge(serial)
 
-    def observe(self, serial: str, include_screenshot: bool = False, additional: set[str] | None = None, allowed_sensitive: set[str] | None = None, *, perception=None, free_roam=False, data_consent=None, post_action=False, baseline_visual_sha=None) -> dict:
+    def observe(self, serial: str, include_screenshot: bool = False, additional: set[str] | None = None, allowed_sensitive: set[str] | None = None, *, perception=None, free_roam=False, data_consent=None, post_action=False, baseline_visual_sha=None, flash_scan_since_ms=None) -> dict:
         from screen_observation import observe
         return observe(self, serial, include_screenshot, additional, allowed_sensitive,
                        perception=perception, free_roam=free_roam, data_consent=data_consent,
-                       post_action=post_action, baseline_visual_sha=baseline_visual_sha)
+                       post_action=post_action, baseline_visual_sha=baseline_visual_sha,
+                       flash_scan_since_ms=flash_scan_since_ms)
 
     def _portal_input(self, serial: str, text: str, *, clear: bool = False) -> bool:
         # Anonymous transport recovery cannot safely pin an HTTP forward to the
@@ -1227,7 +1228,8 @@ class Controller:
             return self.observe(serial, screenshot, {package_name(x) for x in extra}, allowed_sensitive,
                                 perception=params.get('perception'), free_roam=params.get('freeRoam', False), data_consent=params.get('dataConsent'),
                                 post_action=bool(params.get('postAction', False)),
-                                baseline_visual_sha=params.get('baselineVisualSha') if isinstance(params.get('baselineVisualSha'), str) else None)
+                                baseline_visual_sha=params.get('baselineVisualSha') if isinstance(params.get('baselineVisualSha'), str) else None,
+                                flash_scan_since_ms=float(params['flashScanSinceMs']) if isinstance(params.get('flashScanSinceMs'), (int, float)) and not isinstance(params.get('flashScanSinceMs'), bool) else None)
         if method in {"install-voice-bridge", "install-phone-bridge"}:
             return self.install_phone_bridge(serial)
         return self.execute(serial, params.get("action"), allowed_sensitive)

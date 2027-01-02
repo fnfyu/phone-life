@@ -213,3 +213,94 @@ test('generationAudioClips validates bounded base64 WAV clips', () => {
     /内存音轨片段格式或长度无效/,
   );
 });
+
+test('local ASR continuous hearing does not fall back to on-device captureAudio when projection is missing', async () => {
+  const { dir, store } = setupStore();
+  store.saveConfig({ ...store.config(), hearingAsr: 'local' });
+  try {
+    let captureAudioCalled = 0;
+    const hearing = new ContinuousHearing({
+      hostProcessing: () => true,
+      windowMs: 6000,
+      overlapMs: 1500,
+      clock: { now: () => Date.now(), setTimeout: () => 0, clearTimeout: () => {} },
+      device: {
+        async hearing() {
+          return {
+            ...evidence,
+            status: 'projection_permission_required',
+            active: false,
+            state: 'stopped',
+            reason: 'projection_permission_required',
+          };
+        },
+      },
+    });
+    const media = new MediaJournal(store);
+    const deps: PerformActionDeps = {
+      store,
+      media,
+      hearing,
+      safety: new Safety(store),
+      assets: {} as any,
+      content: {} as any,
+      perception: {} as any,
+      mode: () => 'running',
+      isDisposed: () => false,
+      lastObservation: () => ({ package: 'com.smile.gifmaker', serial: 'dev-1' }) as any,
+      lastVisualTitle: () => undefined,
+      setReason: () => {},
+      getPreRoll: () => undefined,
+      setPreRoll: () => {},
+      getPendingMedia: () => undefined,
+      setPendingMedia: () => {},
+      setPendingAttachment: () => {},
+      setPendingTextTargets: () => {},
+      sanitize: (o) => o,
+      screenObservation: async () => ({}) as any,
+      model: {
+        visionReady: async () => true,
+        generate: async () => ({ text: '', inputTokens: 0, outputTokens: 0, usageKnown: true }),
+        resolve: () => ({}),
+        catalog: () => [],
+      },
+      device: {
+        captureAudio: async () => {
+          captureAudioCalled++;
+          return { ...evidence, status: 'completed', completed: true };
+        },
+        captureVideo: async () => ({
+          source: 'adb-hw-timeline',
+          package: 'com.smile.gifmaker',
+          startedAt: new Date(Date.now() - 2000).toISOString(),
+          endedAt: new Date().toISOString(),
+          timeBasis: 'host-hardware-timeline',
+          decodedFrames: 1,
+          duplicateFrames: 0,
+          droppedFrames: 0,
+          encodedBytes: 50,
+          maxDecodeGapMs: 0,
+          samples: [{ at: new Date().toISOString(), text: '', index: 0, offsetMs: 0 }],
+          frames: [{ at: new Date().toISOString(), screenshot: 'AAAA', sampleCount: 1 }],
+        }),
+        status: async () => ({}) as any,
+        observe: async () => ({}) as any,
+        execute: async () => ({}),
+        abort: () => {},
+      },
+    };
+    const res: any = await performRuntimeAction(
+      deps,
+      { kind: 'watch', duration: 6000 },
+      new AbortController().signal,
+    );
+    assert.equal(captureAudioCalled, 0);
+    assert.equal(res.audio.status, 'projection_permission_required');
+    assert.equal(res.audio.completed, false);
+    assert.equal(res.audio.mode, 'continuous-hearing');
+    await hearing.dispose();
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -112,7 +112,7 @@ export interface DevicePort {
     sensitive: string[],
     signal?: AbortSignal,
     allowedSensitive?: string[],
-    options?: { postAction?: boolean; baselineVisualSha?: string },
+    options?: { postAction?: boolean; baselineVisualSha?: string; flashScanSinceMs?: number },
   ): Promise<Observation>;
   execute(a: Action, signal?: AbortSignal): Promise<unknown>;
   abort(reason?: string): void;

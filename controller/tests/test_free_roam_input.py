@@ -134,5 +134,15 @@ class FreeRoamInputTests(unittest.TestCase):
         self.assertEqual(r3['status'], 'focus-context-changed')
         c3._portal_input.assert_not_called()
 
+    def test_portal_rejected_without_focus_attempt_returns_focus_hint(self):
+        c = Fixture()
+        c.current = frame([node(editable=False, focused=False, text='Switch')])
+        c._portal_input = Mock(side_effect=ControllerError('PORTAL_INPUT_FAILED', 'no input connection'))
+        r = self.call(c, expectedPackage=PKG)
+        self.assertEqual(r['status'], 'input-outcome-unverified')
+        self.assertEqual(r['errorCode'], 'PORTAL_INPUT_FAILED')
+        self.assertFalse(r['execution']['focusAttempted'])
+        self.assertIn('focus', r['keyboardHint'])
+
 
 if __name__=='__main__':unittest.main()

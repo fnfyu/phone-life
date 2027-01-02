@@ -3,14 +3,20 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { deflateSync } from 'node:zlib';
 import { Runtime, type DevicePort, type ModelPort } from '../src/runtime.js';
+import { computeChatBodyVisualHash } from '../src/chat-bubble.js';
+import { observeChat } from '../src/conversation.js';
+import { decisionPrompt } from '../src/decision-prompt.js';
 import { Store } from '../src/store.js';
 import { resolveExecuteTimeoutMs } from '../src/controller.js';
 import {
   ProactiveShareHub,
+  cleanShareTitle,
   isChromeUiTitle,
   pickShareScreenTitle,
 } from '../src/proactive-share.js';
+import { handleRuntimeTickError } from '../src/runtime-tick.js';
 import { parseAction, Safety } from '../src/safety.js';
 import { TapPractice } from '../src/tap-practice.js';
 import { performRuntimeAction } from '../src/runtime-perform.js';
@@ -366,6 +372,24 @@ test('pickShareScreenTitle and ProactiveShareHub filter browser/player chrome ti
   try {
     assert.equal(isChromeUiTitle('11.7万本场点赞'), true);
     assert.equal(isChromeUiTitle('17.2万 人气'), true);
+    assert.equal(isChromeUiTitle('评论117，按钮'), true);
+    assert.equal(isChromeUiTitle('播放量1673万'), true);
+    assert.equal(isChromeUiTitle('作者声明：含AI生成内容'), true);
+    assert.equal(isChromeUiTitle('该内容属于AI生成'), true);
+    assert.equal(isChromeUiTitle('相关搜索：重庆最繁华的地方'), true);
+    assert.equal(isChromeUiTitle('新人专属红包得8.8元'), true);
+    assert.equal(isChromeUiTitle('11-28·山东'), true);
+    assert.equal(isChromeUiTitle('ol.woobx.cn'), true);
+    assert.equal(isChromeUiTitle('夸克-新生代智能搜索'), true);
+    assert.equal(isChromeUiTitle('未点赞，点赞9.4万'), true);
+    assert.equal(isChromeUiTitle('默认排序'), true);
+    assert.equal(isChromeUiTitle('\u200ealice 推荐'), true);
+    assert.equal(
+      cleanShareTitle('36:54:00 Python高级编程 播放 3162 弹幕 0 UP：工控圈'),
+      'Python高级编程',
+    );
+    assert.equal(isChromeUiTitle('令人惊叹的高山植物（全球最壮观植物第6集，共14集）'), false);
+    assert.equal(isChromeUiTitle('田间地头常见的痔疮草，竟然是苏格兰的国花'), false);
 
     const hub = new ProactiveShareHub(store, { cooldownMs: 0 });
     const item = hub.propose({
@@ -749,6 +773,302 @@ test('compose_text messages burst sends 2-4 short bubbles in one turn in freeRoa
     assert.equal(partialRes.sent, true);
     assert.equal(partialRes.sentCount, 1);
     assert.deepEqual(partialRes.sentMessages, ['哈哈真的假的']);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WeChat canvas compose_text burst locates bottom-right 发送 via OCR once and refuses ambiguous/empty hits', async () => {
+  const { dir, store } = makeStore();
+  try {
+    const baseObs = makeChatObs([], { typing: false, sha: 'sha-wx-canvas' });
+    const canvasObs: any = {
+      ...baseObs,
+      ui: [],
+      screen: {
+        ...baseObs.screen,
+        tree: { ...baseObs.screen.tree, status: 'unavailable' },
+        image: {
+          id: 'img-wx-1',
+          observationId: baseObs.screen.observationId,
+          capturedAt: baseObs.capturedAt,
+          source: 'adb-hw-stream',
+          width: 1080,
+          height: 2400,
+          sha256: 'abc',
+          phoneActionable: true,
+          transform: { crop: [0, 0, 1080, 2400], rotation: 0, scaleX: 1, scaleY: 1 },
+        },
+      },
+    };
+    const sendCalls: any[] = [];
+    let ocrCalls = 0;
+    let ocrTargets: any[] = [];
+
+    const makeDeps = () => {
+      const device: DevicePort = {
+        status: async () => canvasObs,
+        observe: async () => canvasObs,
+        execute: async () => ({ performed: true, acknowledged: true }),
+        semanticInput: async () => ({ dispatched: true, acknowledged: true, verified: false, sent: false }),
+        semanticSend: async (req) => {
+          sendCalls.push(req);
+          if (!req.focus) {
+            return { status: 'needs-send-target', dispatched: false, acknowledged: false, verified: false, sent: false };
+          }
+          return { status: 'send-acknowledged', dispatched: true, acknowledged: true, verified: false, sent: true };
+        },
+        screenOcr: async (_obs, region) => {
+          ocrCalls++;
+          assert.deepEqual(region, [Math.floor(1080 * 0.68), Math.floor(2400 * 0.28), 1080, 2400]);
+          return {
+            observationId: canvasObs.screen.observationId,
+            screenshotId: canvasObs.screen.image.id,
+            capturedAt: canvasObs.capturedAt,
+            elapsedMs: 12,
+            engine: 'tesseract-chi_sim+eng',
+            status: 'ok',
+            textTargets: ocrTargets,
+          };
+        },
+        apps: async () => [],
+        abort: () => {},
+      };
+      return {
+        store,
+        device,
+        model: {
+          generate: async () => ({ text: '{}', inputTokens: 0, outputTokens: 0, usageKnown: true }),
+          resolve: () => ({}),
+          catalog: () => ({}),
+        },
+        safety: new Safety(store),
+        media: new MediaJournal(store),
+        assets: {} as any,
+        content: {} as any,
+        perception: {} as any,
+        mode: () => 'running' as const,
+        isDisposed: () => false,
+        lastObservation: () => canvasObs,
+        lastVisualTitle: () => undefined,
+        setReason: () => {},
+        getPreRoll: () => undefined,
+        setPreRoll: () => {},
+        getPendingMedia: () => undefined,
+        setPendingMedia: () => {},
+        setPendingAttachment: () => {},
+        setPendingTextTargets: () => {},
+        sanitize: (o: any) => o,
+        screenObservation: async () => canvasObs,
+      };
+    };
+
+    // 1. Single OCR hit "发 送" retries with focus and caches it for bubble 2 (only 1 OCR call)
+    ocrTargets = [{ text: '发 送', tap: [984, 2147], confidence: 92, box: [930, 2110, 1040, 2184] }];
+    const okRes: any = await performRuntimeAction(
+      makeDeps(),
+      { kind: 'compose_text', text: '第一句', messages: ['第一句', '第二句'], send: true },
+      new AbortController().signal,
+    );
+    assert.equal(okRes.sent, true);
+    assert.equal(okRes.sentCount, 2);
+    assert.equal(ocrCalls, 1);
+    assert.equal(sendCalls.length, 3);
+    assert.equal(sendCalls[0].focus, undefined);
+    assert.deepEqual(sendCalls[1].focus, { x: 984, y: 2147 });
+    assert.deepEqual(sendCalls[2].focus, { x: 984, y: 2147 });
+
+    // 2. Ambiguous (2 matches) never guesses a tap
+    sendCalls.length = 0;
+    ocrCalls = 0;
+    ocrTargets = [
+      { text: '发送', tap: [960, 1900], confidence: 90, box: [910, 1870, 1010, 1930] },
+      { text: '发送', tap: [984, 2147], confidence: 90, box: [930, 2110, 1040, 2184] },
+    ];
+    const ambRes: any = await performRuntimeAction(
+      makeDeps(),
+      { kind: 'compose_text', text: '单条', send: true },
+      new AbortController().signal,
+    );
+    assert.equal(ambRes.sent, false);
+    assert.equal(ocrCalls, 1);
+    assert.equal(sendCalls.length, 1);
+
+    // 3. Empty OCR result never guesses a tap
+    sendCalls.length = 0;
+    ocrCalls = 0;
+    ocrTargets = [];
+    const emptyRes: any = await performRuntimeAction(
+      makeDeps(),
+      { kind: 'compose_text', text: '单条', send: true },
+      new AbortController().signal,
+    );
+    assert.equal(emptyRes.sent, false);
+    assert.equal(ocrCalls, 1);
+    assert.equal(sendCalls.length, 1);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function encodeTestPng(
+  width: number,
+  height: number,
+  pixelAt: (x: number, y: number) => [number, number, number],
+): string {
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf: Buffer) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type: string, data: Buffer) => {
+    const out = Buffer.alloc(12 + data.length);
+    out.writeUInt32BE(data.length, 0);
+    out.write(type, 4, 4, 'ascii');
+    data.copy(out, 8);
+    out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length);
+    return out;
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  const raw = Buffer.alloc(height * (1 + width * 3));
+  for (let y = 0; y < height; y++) {
+    const row = y * (1 + width * 3);
+    raw[row] = 0;
+    for (let x = 0; x < width; x++) {
+      const [r, g, b] = pixelAt(x, y);
+      const off = row + 1 + x * 3;
+      raw[off] = r;
+      raw[off + 1] = g;
+      raw[off + 2] = b;
+    }
+  }
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0)),
+  ]).toString('base64');
+}
+
+test('observeChat tracks canvas chat body visual hash ignoring status-bar clock changes and resets on new bubbles', () => {
+  const { dir, store } = makeStore();
+  try {
+    // Two PNGs with identical chat message body (y: 15%..84%) but different status bar (top) & cursor (bottom)
+    const pngVisit1 = encodeTestPng(64, 128, (x, y) => {
+      if (y < 14) return [10, 10, 10]; // clock 16:19
+      if (y > 110) return [240, 240, 240]; // composer state A
+      if (y >= 40 && y <= 60 && x >= 10 && x <= 40) return [255, 255, 255]; // old bubble
+      return [220, 225, 230];
+    });
+    const pngVisit2SameBody = encodeTestPng(64, 128, (x, y) => {
+      if (y < 14) return [200, 30, 30]; // clock 21:12 + battery icon changed
+      if (y > 110) return [40, 40, 40]; // composer state B
+      if (y >= 40 && y <= 60 && x >= 10 && x <= 40) return [255, 255, 255]; // exact same old bubble
+      return [220, 225, 230];
+    });
+    const pngVisit3NewBubble = encodeTestPng(64, 128, (x, y) => {
+      if (y < 14) return [200, 30, 30];
+      if (y >= 40 && y <= 60 && x >= 10 && x <= 40) return [255, 255, 255];
+      if (y >= 72 && y <= 92 && x >= 12 && x <= 52) return [30, 150, 250]; // brand new bubble
+      return [220, 225, 230];
+    });
+
+    const h1 = computeChatBodyVisualHash(pngVisit1);
+    const h2 = computeChatBodyVisualHash(pngVisit2SameBody);
+    const h3 = computeChatBodyVisualHash(pngVisit3NewBubble);
+    assert.ok(h1);
+    assert.equal(h1, h2);
+    assert.notEqual(h1, h3);
+
+    const makeQqObs = (screenshot: string, observedAt: string): any => ({
+      serial: 'dev-1',
+      connected: true,
+      package: 'com.tencent.mobileqq',
+      activity: 'com.tencent.mobileqq.activity.SplashActivity',
+      width: 1080,
+      height: 2400,
+      observedAt,
+      fingerprint: 'qq-canvas-fp',
+      screenshot,
+      ui: [
+        { id: 'ui-1', text: '主人', description: '', resourceId: 'title', className: 'android.widget.TextView', package: 'com.tencent.mobileqq', bounds: [440, 110, 640, 180], clickable: false, editable: false, visible: true, enabled: true },
+        { id: 'ui-2', text: '', description: '', resourceId: 'input', className: 'android.widget.EditText', package: 'com.tencent.mobileqq', bounds: [120, 2200, 880, 2350], clickable: true, editable: true, visible: true, enabled: true },
+      ],
+    });
+
+    const first = observeChat(store, makeQqObs(pngVisit1, '2026-12-29T08:19:00.000Z'));
+    assert.ok(first);
+    assert.equal(first!.screenUnchangedSince, undefined);
+
+    const second = observeChat(store, makeQqObs(pngVisit2SameBody, '2026-12-29T13:12:00.000Z'));
+    assert.ok(second);
+    assert.equal(second!.screenUnchangedSince, '2026-12-29T08:19:00.000Z');
+    assert.equal(second!.screenUnchangedCount, 2);
+
+    const third = observeChat(store, makeQqObs(pngVisit3NewBubble, '2026-12-29T13:15:00.000Z'));
+    assert.ok(third);
+    assert.equal(third!.screenUnchangedSince, undefined);
+
+    const freePrompt = decisionPrompt(store.config(), { now: '2026-12-29T13:12:00.000Z' });
+    assert.match(freePrompt, /chatScreenUnchanged/);
+    assert.match(freePrompt, /时间分隔条/);
+    assert.match(freePrompt, /顶部悬浮横幅/);
+    const stdPrompt = decisionPrompt(
+      { ...store.config(), freeRoam: false },
+      { now: '2026-12-29T13:12:00.000Z' },
+    );
+    assert.match(stdPrompt, /chatScreenUnchanged/);
+    assert.match(stdPrompt, /时间分隔条/);
+    assert.match(stdPrompt, /顶部悬浮横幅/);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handleRuntimeTickError uses gentler initial backoff for transient upstream network errors while escalating to 300s cap', () => {
+  const { dir, store } = makeStore();
+  try {
+    let failures = 0;
+    const makeDeps = () => ({
+      store,
+      control: () => {},
+      setPhase: () => {},
+      setReason: () => {},
+      clearActionState: () => {},
+      clearNextActionOnly: () => {},
+      incrementModelFormatFailures: () => 0,
+      incrementObservationChanges: () => 0,
+      incrementFailures: () => ++failures,
+    });
+
+    const firstTransient = handleRuntimeTickError(
+      makeDeps(),
+      new Error('ModelCallError: 无法连接模型 API（read ECONNRESET）'),
+    );
+    assert.equal(firstTransient.delay, 8000);
+
+    const secondTransient = handleRuntimeTickError(
+      makeDeps(),
+      new Error('ModelCallError: 模型请求超时'),
+    );
+    assert.equal(secondTransient.delay, 16000);
+
+    failures = 0;
+    const ordinary = handleRuntimeTickError(makeDeps(), new Error('unexpected internal failure'));
+    assert.equal(ordinary.delay, 30000);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

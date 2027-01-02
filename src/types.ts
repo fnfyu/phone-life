@@ -73,6 +73,15 @@ export interface DeviceSenses {
   charging?: boolean;
   plugType?: 'none' | 'ac' | 'usb' | 'wireless' | string;
   activeMediaPackages?: string[];
+  vpnActive?: boolean;
+}
+export interface TransientNotice {
+  at: string;
+  package: string;
+  kind: 'toast' | 'announcement' | 'window-toast' | 'flash-banner' | 'notification';
+  text: string;
+  source: 'accessibility' | 'timeline-flash-ocr' | 'notification';
+  ageMs?: number;
 }
 export interface Observation {
   traceId?: string;
@@ -105,6 +114,7 @@ export interface Observation {
   uiSource?: string;
   sensitive?: boolean;
   gestureControl?: { installed: boolean; enabled: boolean };
+  transientNotices?: TransientNotice[];
 }
 export const VOICE_BRIDGE_PACKAGE = 'com.dsh.phonelife.voice';
 export const FIXED_KEYS = [
@@ -575,6 +585,8 @@ export interface Conversation {
   identityConfidence?: ConversationIdentityConfidence;
   needsInspection?: boolean;
   identityEvidence?: ConversationIdentityEvidence[];
+  screenUnchangedSince?: string;
+  screenUnchangedCount?: number;
   linkProposals?: ConversationLinkProposal[];
 }
 export interface VisualChatMessage {
@@ -1107,7 +1119,7 @@ export function validateConfig(value: unknown): Config {
     'mediaAutoCaptureEnabled',
   ] as const)
     if (typeof perception[k] !== 'boolean') throw new Error('屏幕辅助开关无效');
-  if (!['smart', 'always'].includes(perception.tapPreviewPolicy))
+  if (!['smart', 'risk-only', 'always'].includes(perception.tapPreviewPolicy))
     throw new Error('落点复看策略无效');
   for (const [k, min, max] of [
     ['mediaAutoCaptureMs', 5000, 20000],

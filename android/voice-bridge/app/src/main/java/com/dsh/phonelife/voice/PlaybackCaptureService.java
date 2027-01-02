@@ -66,8 +66,6 @@ public final class PlaybackCaptureService extends Service {
         packages.addAction(Intent.ACTION_PACKAGE_REPLACED); packages.addAction(Intent.ACTION_PACKAGE_CHANGED); packages.addDataScheme("package");
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(safetyReceiver, packages, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(safetyReceiver, packages);
-        OfflineMandarinAsr asr = OfflineMandarinAsr.get(this);
-        if (asr.getModelState() == OfflineMandarinAsr.ModelState.NOT_STARTED) asr.initialize(null);
     }
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null || REVOKE.equals(intent.getAction())) { revoke(); return START_NOT_STICKY; }
@@ -142,6 +140,12 @@ public final class PlaybackCaptureService extends Service {
             try { old.stop(); } catch (RuntimeException ignored) { }
         }
         stopForeground(STOP_FOREGROUND_REMOVE); stopSelf();
+    }
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            OfflineMandarinAsr.get(this).releaseModelIfIdle();
+        }
     }
     @Override public void onDestroy() {
         destroyed = true; stopContinuous("service_destroyed"); revoke();
@@ -350,7 +354,11 @@ public final class PlaybackCaptureService extends Service {
         try {
             if (!session.active()) return;
             if (session.hostProcessing) playbackGate = OfflineMandarinAsr.get(context).acquirePlaybackGate();
-            else recognition = OfflineMandarinAsr.get(context).openPlaybackRecognition();
+            else {
+                OfflineMandarinAsr asr = OfflineMandarinAsr.get(context);
+                if (asr.getModelState() == OfflineMandarinAsr.ModelState.NOT_STARTED) asr.initialize(null);
+                recognition = asr.openPlaybackRecognition();
+            }
             if (!session.active()) return;
             int uid = session.uid;
             AudioPlaybackCaptureConfiguration configuration = new AudioPlaybackCaptureConfiguration.Builder(grant)
@@ -473,7 +481,9 @@ public final class PlaybackCaptureService extends Service {
         result.put("requestStartedAt", requestedAt).put("startedAt", requestedAt).put("sampleRate", RATE).put("channels", 1).put("encoding", "pcm-s16le")
             .put("mediaVolumeIndexAtStart", volume.getStreamVolume(AudioManager.STREAM_MUSIC)).put("mediaMutedAtStart", volume.isStreamMute(AudioManager.STREAM_MUSIC));
         try {
-            recognition = OfflineMandarinAsr.get(context).openPlaybackRecognition();
+            OfflineMandarinAsr asr = OfflineMandarinAsr.get(context);
+            if (asr.getModelState() == OfflineMandarinAsr.ModelState.NOT_STARTED) asr.initialize(null);
+            recognition = asr.openPlaybackRecognition();
             int uid = context.getPackageManager().getApplicationInfo(targetPackage, 0).uid;
             result.put("uid", uid);
             session = service.projection;

@@ -70,4 +70,9 @@ class FreeRoamSendTests(unittest.TestCase):
         c=ready()
         with self.assertRaises(ControllerError) as e:self.call(c,freeRoam=False,expectedConversationTitle='')
         self.assertEqual(e.exception.code,'INVALID_PARAMS');c.execute.assert_not_called();c.observe.assert_not_called()
+    def test_keyboard_raised_send_button_above_midscreen_is_located(self):
+        c=ready();c.current=frame([node('ui-8',text='发送',editable=False,focused=False,bounds=[900,920,1040,1010])])
+        r=self.call(c)
+        self.assertTrue(r['execution']['sendAcknowledged'])
+        self.assertEqual(c.execute.call_args.args[1],dict(kind='tap',x=970,y=965))
 if __name__=='__main__':unittest.main()

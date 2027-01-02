@@ -21,10 +21,19 @@ export class ModelResponseFormatError extends Error {
 export function parseDecisionJson(value:unknown,relaxed=false):Record<string,unknown> {
  if(typeof value!=='string'||value.length>256000)throw new ModelResponseFormatError();
  let body=value.trim();
+ if(relaxed){
+  if(UNTRUSTED_PROTOCOL_OR_UPSTREAM_WARNING.test(body.normalize('NFKC')))throw new ModelResponseFormatError();
+  body=stripLeadingThinkBlocks(body).trim();
+ }
  if(body.startsWith('```')){
   const fence=/^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(body);
   if(!fence&&!relaxed)throw new ModelResponseFormatError();
   if(fence)body=fence[1].trim();
+ }else if(relaxed&&body.includes('```')){
+  const fences=[...body.matchAll(/```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```/gi)];
+  if(fences.length===1&&fences[0][1]){
+   body=fences[0][1].trim();
+  }
  }
  try{
   const result:unknown=JSON.parse(relaxed?singleDecisionBody(body):body);
@@ -66,7 +75,7 @@ export function validateMemorySummary(value:unknown):string {
  return value.trim();
 }
 
-/** 剥离部分 OpenAI 兼容网关混入正文开头、成对闭合的 <think>...</think> 思考块。 */
+/** 剥离部分 OpenAI 兼容网关混入正文开头、成对闭合的 <think>...</think> 思考块（含缺失开头标签仅留闭合 </think> 的情形）。 */
 export function stripLeadingThinkBlocks(value: string): string {
   let rest = value;
   let stripped = false;
@@ -77,6 +86,16 @@ export function stripLeadingThinkBlocks(value: string): string {
     if (close < 0) break;
     rest = trimmed.slice(close + '</think>'.length);
     stripped = true;
+  }
+  if (!stripped) {
+    const trimmed = rest.trimStart();
+    if (!/<think>/i.test(trimmed)) {
+      const strayClose = trimmed.search(/<\/think>/i);
+      if (strayClose >= 0) {
+        const after = trimmed.slice(strayClose + '</think>'.length).trimStart();
+        if (after) return after;
+      }
+    }
   }
   return stripped ? rest.trimStart() : value;
 }

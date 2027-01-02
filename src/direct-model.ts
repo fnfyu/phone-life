@@ -17,7 +17,7 @@ import {
   type GenerationResult,
   type ModelEntry,
 } from './model.js';
-import { validateScreenshot } from './vision-model.js';
+import { validateScreenshotDataUrl } from './vision-model.js';
 import type { Selection } from './types.js';
 
 export interface ProviderConfig {
@@ -82,10 +82,11 @@ function buildChatMessages(
       : input.jsonOnly
         ? JSON_DECISION_SYSTEM
         : '';
-  const systemText =
-    input.lowReasoning && baseSystemText
-      ? baseSystemText + '\n本请求为快速视觉判定，请极简直接输出最终 JSON，不做长篇思考与推导。'
-      : baseSystemText;
+  const systemText = input.lowReasoning
+    ? baseSystemText
+      ? baseSystemText + '\n本请求为快速判定，请极简直接输出最终 JSON，不做长篇思考与推导。'
+      : '本请求为轻量查证，请直接输出最终结果，不做长篇思考与推导。'
+    : baseSystemText;
   const rawUserText = splitAt > 0 ? input.prompt.slice(splitAt + 1) : input.prompt;
   const historyMessages =
     !input.lowReasoning && Array.isArray(input.conversationHistory)
@@ -99,8 +100,7 @@ function buildChatMessages(
           )
           .map((m) => ({ role: m.role, content: m.content }))
       : [];
-  const cacheSplit =
-    splitAt > 0 && historyMessages.length > 0 ? splitStableFactsForCache(rawUserText) : null;
+  const cacheSplit = splitAt > 0 ? splitStableFactsForCache(rawUserText) : null;
   const effectiveSystemText = cacheSplit ? systemText + cacheSplit.stableBlock : systemText;
   const userText = cacheSplit ? cacheSplit.volatileUserText : rawUserText;
   const content: any[] = [{ type: 'text', text: userText }];
@@ -109,7 +109,7 @@ function buildChatMessages(
       { type: 'text', text: image.label },
       {
         type: 'image_url',
-        image_url: { url: 'data:image/png;base64,' + validateScreenshot(image.png) },
+        image_url: { url: validateScreenshotDataUrl(image.png) },
       },
     );
   for (const clip of audioClips)
@@ -156,6 +156,50 @@ function extractErrorPayload(parsed: unknown, forceError = false): ParsedErrorPa
     );
   const clean = redact(detail.replace(/\s+/g, ' ').trim()).slice(0, 240);
   return { detail: clean, quota: quota || isQuotaExhaustedText(detail) };
+}
+
+/**
+ * Incrementally extract a completed top-level `"action":{...}` object from a partial
+ * streamed JSON decision so callers can pre-prepare or log early action readiness.
+ */
+export function extractCompletedActionJson(partial: string): unknown | null {
+  const keyIdx = partial.indexOf('"action"');
+  if (keyIdx < 0) return null;
+  let i = keyIdx + 8;
+  while (i < partial.length && /\s/.test(partial[i])) i++;
+  if (partial[i] !== ':') return null;
+  i++;
+  while (i < partial.length && /\s/.test(partial[i])) i++;
+  if (partial[i] !== '{') return null;
+  const start = i;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (; i < partial.length; i++) {
+    const ch = partial[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        try {
+          const parsed = JSON.parse(partial.slice(start, i + 1));
+          return parsed && typeof parsed === 'object' && typeof (parsed as any).kind === 'string'
+            ? parsed
+            : null;
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
 }
 
 function parseSseChatBody(body: string): {
@@ -469,16 +513,49 @@ export class DirectModel {
         '请在模型连接中填写 API 密钥，或设置对应环境变量',
         'MISSING_CREDENTIAL',
       );
-    const signal = AbortSignal.any([input.signal, AbortSignal.timeout(p.timeoutMs)]);
+    const effectiveTimeoutMs =
+      typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs)
+        ? Math.min(p.timeoutMs, Math.max(5000, Math.round(input.timeoutMs)))
+        : p.timeoutMs;
+    const signal = AbortSignal.any([input.signal, AbortSignal.timeout(effectiveTimeoutMs)]);
     const wantStream = input.stream === true;
     const startedAt = performance.now();
     let firstTokenMs: number | undefined;
-    let sseBuf = '';
+    let earlyActionMs: number | undefined;
+    let sseRemainder = '';
+    let streamedContent = '';
     const onChunk = wantStream
       ? (chunk: string) => {
-          if (firstTokenMs !== undefined) return;
-          sseBuf += chunk;
-          if (sseBuf.includes('"content"')) firstTokenMs = Math.round(performance.now() - startedAt);
+          sseRemainder += chunk;
+          let nl: number;
+          while ((nl = sseRemainder.indexOf('\n')) >= 0) {
+            const line = sseRemainder.slice(0, nl).trim();
+            sseRemainder = sseRemainder.slice(nl + 1);
+            if (!line.startsWith('data:')) continue;
+            const data = line.slice(5).trim();
+            if (!data || data === '[DONE]') continue;
+            try {
+              const evt = JSON.parse(data);
+              const piece = evt?.choices?.[0]?.delta?.content;
+              if (typeof piece === 'string' && piece.length > 0) {
+                if (firstTokenMs === undefined) {
+                  firstTokenMs = Math.round(performance.now() - startedAt);
+                }
+                if (earlyActionMs === undefined && input.jsonOnly) {
+                  streamedContent += piece;
+                  if (streamedContent.includes('"action"')) {
+                    const early = extractCompletedActionJson(streamedContent);
+                    if (early) {
+                      earlyActionMs = Math.round(performance.now() - startedAt);
+                      try {
+                        input.onEarlyAction?.(early, earlyActionMs);
+                      } catch {}
+                    }
+                  }
+                }
+              }
+            } catch {}
+          }
         }
       : undefined;
     const tempKey = `${p.endpoint}::${p.model}`;
@@ -522,7 +599,9 @@ export class DirectModel {
       ) {
         this.temperatureUnsupported.add(tempKey);
         firstTokenMs = undefined;
-        sseBuf = '';
+        earlyActionMs = undefined;
+        sseRemainder = '';
+        streamedContent = '';
         response = await sendChat(false);
       }
     } catch (error) {
@@ -622,6 +701,7 @@ export class DirectModel {
         : wantStream && response.firstChunkMs !== undefined
           ? { firstTokenMs: Math.round(response.firstChunkMs) }
           : {}),
+      ...(earlyActionMs !== undefined ? { earlyActionMs } : {}),
     };
     if (responseError) {
       if (responseError.quota)

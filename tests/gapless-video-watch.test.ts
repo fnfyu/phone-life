@@ -260,8 +260,8 @@ test('performRuntimeAction tap_and_type does not send both nodeId and focus to s
       new AbortController().signal,
     );
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].nodeId, 'ui-32');
-    assert.equal(calls[0].focus, undefined);
+    assert.equal(calls[0].nodeId, undefined);
+    assert.deepEqual(calls[0].focus, { x: 489, y: 673 });
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
@@ -350,6 +350,77 @@ test('MediaJournal records human-like watched video memory, merges multi-part wa
     assert.equal(feedMatch!.recent.length, 1);
 
     assert.equal(media.watchedContext('com.tencent.mm', ['晚上吃啥']), null);
+
+    // 5. Non-video apps do not pollute watchedVideosV1, and legacy non-video / chrome-title entries are sanitized on read.
+    const browserClip = {
+      ...clip1,
+      package: 'com.quark.browser',
+      startedAt: new Date(t1 + 30_000).toISOString(),
+      endedAt: new Date(t1 + 40_000).toISOString(),
+    };
+    const resBrowser = await media.sample(
+      10_000,
+      async () => makeObs('com.quark.browser'),
+      new AbortController().signal,
+      async () => {},
+      async () => browserClip,
+      'preroll',
+      '夸克-新生代智能搜索',
+    );
+    media.recordWatchedGist(resBrowser.session.id, '翻完了《游戏风云》停播公告', '夸克-新生代智能搜索');
+    assert.equal(media.watchedEntries().length, 1);
+
+    const existing = store.get<any[]>('watchedVideosV1') ?? [];
+    store.set('watchedVideosV1', [
+      ...existing,
+      {
+        id: 'wvid:legacy-browser',
+        package: 'com.quark.browser',
+        appName: '夸克',
+        title: '夸克-新生代智能搜索',
+        hasScreenTitle: true,
+        gist: '看了搜索结果页',
+        watchedSeconds: 12,
+        watchCount: 1,
+        firstWatchedAt: new Date(t0).toISOString(),
+        lastWatchedAt: new Date(t0).toISOString(),
+      },
+      {
+        id: 'wvid:legacy-chrome',
+        package: 'com.ss.android.ugc.aweme',
+        appName: '抖音',
+        title: '评论117，按钮',
+        hasScreenTitle: true,
+        gist: '蓝蝴蝶结小猫在镜头前卖萌',
+        watchedSeconds: 15,
+        watchCount: 1,
+        firstWatchedAt: new Date(t0).toISOString(),
+        lastWatchedAt: new Date(t0).toISOString(),
+      },
+      {
+        id: 'wvid:legacy-card',
+        package: 'com.example.piliplus',
+        appName: 'PiliPlus',
+        title: '36:54:00 Python高级编程 播放 3162 弹幕 0 UP：工控圈',
+        hasScreenTitle: true,
+        gist: '推荐页滑过一条长教程',
+        watchedSeconds: 5,
+        watchCount: 1,
+        firstWatchedAt: new Date(t0).toISOString(),
+        lastWatchedAt: new Date(t0).toISOString(),
+      },
+    ]);
+    const sanitized = media.watchedEntries();
+    assert.equal(sanitized.some((e) => e.package === 'com.quark.browser'), false);
+    const douyin = sanitized.find((e) => e.id === 'wvid:legacy-chrome');
+    assert.ok(douyin);
+    assert.equal(douyin!.hasScreenTitle, false);
+    assert.equal(douyin!.title, '蓝蝴蝶结小猫在镜头前卖萌');
+    const card = sanitized.find((e) => e.id === 'wvid:legacy-card');
+    assert.ok(card);
+    assert.equal(card!.hasScreenTitle, true);
+    assert.equal(card!.title, 'Python高级编程');
+    assert.equal(media.watchedContext('com.ss.android.ugc.aweme', ['评论117，按钮'])?.matchedOnScreen, undefined);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

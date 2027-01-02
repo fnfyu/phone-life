@@ -26,9 +26,16 @@ const MAX_DETOUR_STACK = 3;
 // 只在聊天真正冷下来一阵后才提一次，且提过后隔一段时间再提，避免把想念变成催促。
 const OWNER_CONTACT_SILENCE_MS = 90 * MINUTE;
 const OWNER_CONTACT_COOLDOWN_MS = 45 * MINUTE;
+const RESTLESS_COOLDOWN_MS = 45 * MINUTE;
+const RESTLESS_WINDOW_MS = 12 * MINUTE;
+const RESTLESS_MAX_VISIT_MS = 4 * MINUTE;
+const RESTLESS_MAX_VISIT_TURNS = 4;
+const MAX_RECENT_APP_VISITS = 10;
 const BROWSE_ACTIONS = new Set<string>(['swipe', 'scroll', 'fling', 'watch', 'listen_media']);
 const CHAT_INPUT_ACTIONS = new Set<string>(['compose_text', 'send_chat', 'text']);
 const PRIVATE_CHAT_PACKAGES = new Set<string>(['com.tencent.mm', 'com.tencent.mobileqq']);
+const TRANSIENT_APP_SKIP_RE =
+  /^(android|com\.android\.systemui|com\.android\.launcher|com\.android\.permissioncontroller|com\.google\.android\.permissioncontroller|com\.bbk\.launcher|com\.vivo\.launcher|com\.miui\.home|com\.oppo\.launcher|com\.huawei\.android\.launcher|com\.sec\.android\.app\.launcher|com\.dsh\.phonelife|com\.mobilerun|com\.github\.metacubex)/i;
 const BUSY_SCREEN_RE =
   /正在下载|下载中|等待下载|正在安装|安装中|正在更新|更新中|正在加载|加载中|解压中|downloading|installing|updating/i;
 
@@ -135,15 +142,25 @@ export interface BrowseSnippet {
   textHash: string;
 }
 
+export interface AppVisitEntry {
+  package: string;
+  enteredAt: string;
+  leftAt: string;
+  turns: number;
+}
+
 export interface AttentionState {
   package: string;
   packageSince: string;
+  packageTurns: number;
   goalId: string | null;
   goalSince: string;
   lastObservedAt: string | null;
   turnCount: number;
   recentTurns: AttentionTurn[];
+  recentAppVisits: AppVisitEntry[];
   lastDriftPromptAt: string | null;
+  lastRestlessBoredomAt: string | null;
   lastSparkAt: string | null;
   lastSparkTurn: number;
   recentSparkIds: string[];
@@ -164,6 +181,14 @@ export interface FocusDriftCue {
   exploreAlternatives?: string[];
   hint: string;
   basis: 'runtime-activity-cadence; cue only, not a rule or forced switch';
+}
+
+export interface RestlessBoredomCue {
+  hopCount: number;
+  windowMinutes: number;
+  recentApps: string[];
+  hint: string;
+  basis: 'rapid-app-hopping-cadence; cue only, shifts gear without encouraging rest loops';
 }
 
 export interface AssociationSpark {
@@ -203,6 +228,7 @@ export interface OwnerContactCue {
 
 export interface AttentionCue {
   focusDrift?: FocusDriftCue;
+  restlessBoredom?: RestlessBoredomCue;
   associationSpark?: AssociationSpark;
   familiarSeen?: FamiliarSeenCue;
   parkedThread?: ParkedThreadCue;
@@ -275,12 +301,15 @@ function emptyState(nowIso: string): AttentionState {
   return {
     package: '',
     packageSince: nowIso,
+    packageTurns: 0,
     goalId: null,
     goalSince: nowIso,
     lastObservedAt: null,
     turnCount: 0,
     recentTurns: [],
+    recentAppVisits: [],
     lastDriftPromptAt: null,
+    lastRestlessBoredomAt: null,
     lastSparkAt: null,
     lastSparkTurn: -10,
     recentSparkIds: [],
@@ -369,7 +398,14 @@ export class AttentionDynamics {
     return {
       ...emptyState(new Date(this.now()).toISOString()),
       ...saved,
+      packageTurns:
+        typeof saved.packageTurns === 'number' && Number.isFinite(saved.packageTurns)
+          ? Math.max(0, Math.round(saved.packageTurns))
+          : 0,
       recentTurns: Array.isArray(saved.recentTurns) ? saved.recentTurns.slice(-MAX_RECENT_TURNS) : [],
+      recentAppVisits: Array.isArray(saved.recentAppVisits)
+        ? saved.recentAppVisits.slice(-MAX_RECENT_APP_VISITS)
+        : [],
       recentSparkIds: Array.isArray(saved.recentSparkIds)
         ? saved.recentSparkIds.slice(-MAX_SPARK_HISTORY)
         : [],
@@ -510,9 +546,35 @@ export class AttentionDynamics {
       this.flushBrowseImpression(s, s.package, 0);
     }
 
-    if (gapReset || s.package !== o.package) {
+    if (gapReset) {
+      s.recentAppVisits = [];
       s.package = o.package;
       s.packageSince = nowIso;
+      s.packageTurns = 1;
+    } else if (s.package !== o.package) {
+      if (s.package) {
+        if (PRIVATE_CHAT_PACKAGES.has(s.package)) {
+          if (s.packageTurns >= 2) s.recentAppVisits = [];
+        } else if (!TRANSIENT_APP_SKIP_RE.test(s.package)) {
+          s.recentAppVisits.push({
+            package: s.package,
+            enteredAt: s.packageSince,
+            leftAt: s.lastObservedAt ?? nowIso,
+            turns: Math.max(1, s.packageTurns),
+          });
+          s.recentAppVisits = s.recentAppVisits
+            .filter((v) => {
+              const age = nowMs - Date.parse(v.leftAt);
+              return Number.isFinite(age) && age <= RESTLESS_WINDOW_MS;
+            })
+            .slice(-MAX_RECENT_APP_VISITS);
+        }
+      }
+      s.package = o.package;
+      s.packageSince = nowIso;
+      s.packageTurns = 1;
+    } else {
+      s.packageTurns += 1;
     }
     const goalId = goal?.id ?? null;
     if (gapReset || s.goalId !== goalId) {
@@ -823,6 +885,14 @@ export class AttentionDynamics {
       s.lastDriftPromptAt = nowIso;
     }
 
+    if (!hardProtected && !cue.focusDrift) {
+      const restless = this.restlessBoredomCue(s, input.o.package, dwellMs, nowMs);
+      if (restless) {
+        cue.restlessBoredom = restless;
+        s.lastRestlessBoredomAt = nowIso;
+      }
+    }
+
     if (!hardProtected && input.spark) {
       cue.associationSpark = input.spark;
       s.lastSparkAt = nowIso;
@@ -878,6 +948,7 @@ export class AttentionDynamics {
 
     if (
       cue.focusDrift ||
+      cue.restlessBoredom ||
       cue.associationSpark ||
       cue.familiarSeen ||
       cue.parkedThread ||
@@ -887,6 +958,78 @@ export class AttentionDynamics {
       return cue;
     }
     return null;
+  }
+
+  private restlessBoredomCue(
+    s: AttentionState,
+    currentPkg: string,
+    currentDwellMs: number,
+    nowMs: number,
+  ): RestlessBoredomCue | null {
+    if (
+      !currentPkg ||
+      TRANSIENT_APP_SKIP_RE.test(currentPkg) ||
+      PRIVATE_CHAT_PACKAGES.has(currentPkg)
+    ) {
+      return null;
+    }
+    const lastMs = s.lastRestlessBoredomAt ? Date.parse(s.lastRestlessBoredomAt) : Number.NaN;
+    if (Number.isFinite(lastMs) && nowMs - lastMs < RESTLESS_COOLDOWN_MS) return null;
+
+    const currentTurns = Math.max(1, s.packageTurns);
+    if (currentTurns > RESTLESS_MAX_VISIT_TURNS || currentDwellMs > RESTLESS_MAX_VISIT_MS) {
+      return null;
+    }
+
+    const trailingShort: AppVisitEntry[] = [];
+    for (let i = s.recentAppVisits.length - 1; i >= 0; i--) {
+      const v = s.recentAppVisits[i];
+      const leftMs = Date.parse(v.leftAt);
+      const enteredMs = Date.parse(v.enteredAt);
+      if (!Number.isFinite(leftMs) || !Number.isFinite(enteredMs)) break;
+      if (nowMs - leftMs > RESTLESS_WINDOW_MS) break;
+      const visitMs = Math.max(0, leftMs - enteredMs);
+      if (v.turns > RESTLESS_MAX_VISIT_TURNS || visitMs > RESTLESS_MAX_VISIT_MS) break;
+      trailingShort.push(v);
+    }
+    if (trailingShort.length < 2) return null;
+    trailingShort.reverse();
+
+    const completedDistinct = new Set(trailingShort.map((v) => v.package));
+    const orderedDistinct: string[] = [];
+    for (const pkg of [...trailingShort.map((v) => v.package), currentPkg]) {
+      if (!orderedDistinct.includes(pkg)) orderedDistinct.push(pkg);
+    }
+    if (orderedDistinct.length < 3) return null;
+    // Give the 3rd distinct app at least a brief second look unless she already bounced out of 3+ distinct apps.
+    if (completedDistinct.size < 3 && currentTurns < 2) return null;
+
+    const firstStartMs = Date.parse(trailingShort[0].enteredAt);
+    const windowMinutes = Math.max(
+      1,
+      Math.round(Math.max(0, nowMs - firstStartMs) / MINUTE),
+    );
+    const recentApps = orderedDistinct.slice(-4).map((pkg) => this.appDisplayName(pkg));
+    const c = this.store.config();
+    const canReachOut =
+      c.freeRoam ||
+      (c.allowAutoMessages &&
+        socialPolicyStatus(
+          c,
+          this.store.get<string>('lastSocialActionAt') ?? null,
+          this.store.socialSendCount(new Date(nowMs - HOUR).toISOString()),
+          new Date(nowMs),
+        ).canSend);
+    const socialOption = canReachOut
+      ? '顺手切去QQ/微信找主人随口唠两句（吐槽一句好无聊、问问他在干嘛），'
+      : '';
+    return {
+      hopCount: trailingShort.length + 1,
+      windowMinutes,
+      recentApps,
+      hint: `刚在${windowMinutes}分钟里连着逛了 ${recentApps.join('、')} 几个应用，每个待两下就没太刷进去，有点切来切去提不起劲的感觉。不用硬再开下一个信息流，也别原地连着 rest 发呆；想换个档位可以${socialOption}放首喜欢的歌当背景音顺手记两句碎碎念手账，或者故意搜个冷门怪问题换个脑子。`,
+      basis: 'rapid-app-hopping-cadence; cue only, shifts gear without encouraging rest loops',
+    };
   }
 
   private ownerContactCue(s: AttentionState, nowMs: number): OwnerContactCue | null {

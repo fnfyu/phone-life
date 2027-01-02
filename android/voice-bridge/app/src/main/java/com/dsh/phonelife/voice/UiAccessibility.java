@@ -1,10 +1,12 @@
 package com.dsh.phonelife.voice;
 
 import android.app.KeyguardManager;
+import android.app.Notification;
 import android.graphics.Point;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
+import android.os.Parcelable;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.SparseArray;
@@ -19,18 +21,35 @@ import org.json.JSONObject;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 /** MAIN-thread-only Android port. No background root selection, persistence or pixel hash gate. */
 final class UiAccessibility implements UiActionSession.Port {
     private static final int MAX_BYTES=256*1024,MAX_DEPTH=40,MAX_TEXT=512;
+    private static final int MAX_TRANSIENT_NOTICES=10,MAX_NOTICE_CHARS=160;
+    private static final long TRANSIENT_NOTICE_TTL_MS=30_000L,TRANSIENT_DEDUP_MS=3_000L;
+    private static final Pattern NOTICE_CREDENTIAL=Pattern.compile("验证码|校验码|动态码|授权码|认证码|口令|密码|令牌|密钥|凭据|verification|one.?time|password|passcode|otp|credential|secret|api.?key|access.?key|security.?code",Pattern.CASE_INSENSITIVE);
+    private static final Pattern NOTICE_SECRET_TOKEN=Pattern.compile("(?i)(?:bearer\\s+\\S+|[A-Za-z0-9_+/=-]{32,})");
+    private static final class TransientNotice {
+        final String at,packageName,kind,text;
+        final long elapsedMs;
+        TransientNotice(String at,long elapsedMs,String packageName,String kind,String text){
+            this.at=at;this.elapsedMs=elapsedMs;this.packageName=packageName;this.kind=kind;this.text=text;
+        }
+    }
     private final PhoneLifeAccessibilityService service;
     final UiActionSession actions;
     private final Map<String,AccessibilityNodeInfo> retained=new LinkedHashMap<>();
+    private final Deque<TransientNotice> transientNotices=new ArrayDeque<>();
     private String session=UUID.randomUUID().toString(),activity="",activityPackage="";
     private long generation=1,eventSequence,rawEventSequence;
     private int snapshotWindowId=-1;
@@ -39,10 +58,12 @@ final class UiAccessibility implements UiActionSession.Port {
         this.service=service;actions=new UiActionSession(this,SystemClock::elapsedRealtime,gate);
     }
     void invalidate(){generation++;actions.clear();}
-    void close(){invalidate();}
+    void clearTransientNotices(){synchronized(transientNotices){transientNotices.clear();}}
+    void close(){invalidate();clearTransientNotices();}
     void event(AccessibilityEvent event){
         rawEventSequence++;
         int type=event.getEventType();
+        captureTransientNotice(event,type);
         eventSummary.add("type="+type+",window="+event.getWindowId()+",snapshotWindow="+snapshotWindowId+",lagMs="+Math.max(0,SystemClock.uptimeMillis()-event.getEventTime()));
         if(eventSummary.size()>8)eventSummary.remove(0);
         if(type==AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED){
@@ -134,6 +155,7 @@ final class UiAccessibility implements UiActionSession.Port {
                 .put("windowFingerprint",digest(s.fingerprint())).put("secureWindow",JSONObject.NULL).put("secureEvidence","unknown")
                 .put("activity",JSONObject.NULL).put("activitySource","unavailable")
                 .put("windowEventClass",s.packageName.equals(activityPackage)?clip(activity):"")
+                .put("transientNotices",transientNoticesJson(start))
                 .put("insets",new JSONObject().put("known",false));
             JSONArray nodes=new JSONArray(),diagnostics=new JSONArray();out.put("nodes",nodes).put("diagnostics",diagnostics);
             boolean current=false;
@@ -204,6 +226,104 @@ final class UiAccessibility implements UiActionSession.Port {
             }
         }
         UiActionSession actions(){return UiAccessibility.this.actions;}
+    }
+    private void captureTransientNotice(AccessibilityEvent event,int type){
+        String pkg=text(event.getPackageName()).trim();
+        if(pkg.isEmpty() || "com.dsh.phonelife.voice".equals(pkg))return;
+        String kind=null,raw="";
+        if(type==AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED){
+            Parcelable parcel=event.getParcelableData();
+            if(parcel instanceof Notification){
+                Notification n=(Notification)parcel;
+                if(n.visibility==Notification.VISIBILITY_SECRET || (n.flags & Notification.FLAG_GROUP_SUMMARY)!=0)return;
+                kind="notification";
+                String title="",body="";
+                if(n.extras!=null){
+                    title=cleanNotice(n.extras.getCharSequence(Notification.EXTRA_TITLE));
+                    CharSequence big=n.extras.getCharSequence(Notification.EXTRA_BIG_TEXT);
+                    body=cleanNotice(big!=null?big:n.extras.getCharSequence(Notification.EXTRA_TEXT));
+                }
+                if(!title.isEmpty() && !body.isEmpty() && !body.contains(title))raw=title+"："+body;
+                else raw=!body.isEmpty()?body:!title.isEmpty()?title:cleanNotice(n.tickerText);
+                if(raw.isEmpty())raw=extractEventText(event);
+            }else{
+                kind="toast";
+                raw=extractEventText(event);
+            }
+        }else if(type==AccessibilityEvent.TYPE_ANNOUNCEMENT){
+            kind="announcement";
+            raw=extractEventText(event);
+        }else if(type==AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED){
+            String cls=text(event.getClassName()).toLowerCase(Locale.ROOT);
+            if(cls.contains("toast") || cls.contains("snackbar")){
+                kind="window-toast";
+                raw=extractEventText(event);
+            }
+        }
+        if(kind==null)return;
+        String cleaned=cleanNotice(raw);
+        if(cleaned.length()<2 || NOTICE_CREDENTIAL.matcher(cleaned).find())return;
+        cleaned=NOTICE_SECRET_TOKEN.matcher(cleaned).replaceAll("[redacted]");
+        if(cleaned.length()>MAX_NOTICE_CHARS)cleaned=cleaned.substring(0,MAX_NOTICE_CHARS);
+        long nowElapsed=SystemClock.elapsedRealtime();
+        String nowIso=Instant.now().toString();
+        synchronized(transientNotices){
+            pruneTransientNoticesLocked(nowElapsed);
+            for(Iterator<TransientNotice> it=transientNotices.iterator();it.hasNext();){
+                TransientNotice prior=it.next();
+                if(prior.packageName.equals(pkg) && prior.text.equals(cleaned) && nowElapsed-prior.elapsedMs<TRANSIENT_DEDUP_MS){
+                    it.remove();
+                    break;
+                }
+            }
+            transientNotices.addLast(new TransientNotice(nowIso,nowElapsed,pkg,kind,cleaned));
+            while(transientNotices.size()>MAX_TRANSIENT_NOTICES)transientNotices.removeFirst();
+        }
+    }
+    private void pruneTransientNoticesLocked(long nowElapsed){
+        while(!transientNotices.isEmpty()){
+            TransientNotice head=transientNotices.peekFirst();
+            if(head==null || nowElapsed-head.elapsedMs>TRANSIENT_NOTICE_TTL_MS)transientNotices.removeFirst();
+            else break;
+        }
+    }
+    private JSONArray transientNoticesJson(long nowElapsed)throws JSONException {
+        JSONArray out=new JSONArray();
+        synchronized(transientNotices){
+            pruneTransientNoticesLocked(nowElapsed);
+            int skip=Math.max(0,transientNotices.size()-8);
+            int idx=0;
+            for(TransientNotice n:transientNotices){
+                if(idx++<skip)continue;
+                out.put(new JSONObject()
+                    .put("at",n.at)
+                    .put("ageMs",Math.max(0L,nowElapsed-n.elapsedMs))
+                    .put("package",n.packageName)
+                    .put("kind",n.kind)
+                    .put("text",n.text)
+                    .put("source","accessibility"));
+            }
+        }
+        return out;
+    }
+    private static String extractEventText(AccessibilityEvent event){
+        StringBuilder sb=new StringBuilder();
+        List<CharSequence> texts=event.getText();
+        if(texts!=null){
+            for(CharSequence part:texts){
+                String s=cleanNotice(part);
+                if(s.isEmpty())continue;
+                if(sb.length()>0)sb.append(' ');
+                sb.append(s);
+                if(sb.length()>=MAX_NOTICE_CHARS*2)break;
+            }
+        }
+        if(sb.length()==0)return cleanNotice(event.getContentDescription());
+        return sb.toString();
+    }
+    private static String cleanNotice(CharSequence value){
+        if(value==null)return "";
+        return value.toString().replaceAll("[\\p{Cntrl}\\s]+"," ").trim();
     }
     static int[] array(Rect b){return new int[]{b.left,b.top,b.right,b.bottom};}
     static JSONArray rect(Rect b){return new JSONArray().put(b.left).put(b.top).put(b.right).put(b.bottom);}

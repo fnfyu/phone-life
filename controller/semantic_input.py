@@ -471,6 +471,17 @@ def _compose_free(c, serial, params, text, execution, Error):
             fallback = None
         if fallback is None:
             if portal_rejected_error is not None:
+                if not execution['focusAttempted']:
+                    code = getattr(portal_rejected_error, 'code', None)
+                    extra = {}
+                    if isinstance(code, str) and re.fullmatch(r'[A-Z0-9_]{1,80}', code):
+                        extra['errorCode'] = code
+                    return _result(
+                        'input-outcome-unverified',
+                        execution,
+                        keyboardHint='输入法尚未聚焦到编辑框；请先点输入框或给 compose_text 带上输入框的 focus 坐标。',
+                        **extra,
+                    )
                 return _failure('input-outcome-unverified', execution, portal_rejected_error)
             execution.update(textAttempted=False, phase='not-dispatched')
             return _result('portal-ime-unavailable', execution)
@@ -538,7 +549,13 @@ def _send_free(c, serial, params, execution):
         else:
             nodes = [n for n in geometry.get('ui', []) if n.get('package') == package and n.get('clickable') and not n.get('editable')
                      and str(n.get('text') or n.get('description') or '').strip().lower() in {'发送', 'send'}
-                     and _point(n, geometry) is not None and n['bounds'][1] >= geometry.get('height', 0) * .5]
+                     and _point(n, geometry) is not None and n['bounds'][1] >= geometry.get('height', 0) * .28]
+            if len(nodes) > 1:
+                kb = (geometry.get('screen') or {}).get('geometry', {}).get('keyboardBounds')
+                if isinstance(kb, list) and len(kb) == 4:
+                    above_kb = [n for n in nodes if n['bounds'][3] <= kb[1] + 40 and n['bounds'][0] >= geometry.get('width', 0) * .65]
+                    if len(above_kb) == 1:
+                        nodes = above_kb
         if len(nodes) == 1:
             target = _point(nodes[0], geometry)
     if target is None:

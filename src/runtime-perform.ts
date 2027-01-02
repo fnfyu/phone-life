@@ -155,6 +155,22 @@ export async function captureMediaAudioAction(
       return summary;
     }
   }
+  if (c.allowContinuousHearing && c.hearingAsr === 'local' && deps.hearing) {
+    const hStatus = deps.hearing.context().status;
+    const unavailable = {
+      source: 'android-audio-playback-capture',
+      mode: 'continuous-hearing',
+      package: currentPkg ?? '',
+      completed: false,
+      microphoneUsed: false,
+      rawAudioSaved: false,
+      signalDetected: false,
+      status: hStatus.reason || 'continuous_hearing_unavailable',
+    };
+    deps.store.set('lastMediaAudio', unavailable);
+    deps.store.event('internal-audio-observed', unavailable, null, currentPkg ?? null);
+    return unavailable;
+  }
   let audio: any;
   try {
     audio = await deps.device.captureAudio(duration, signal);
@@ -193,6 +209,147 @@ export async function captureMediaAudioAction(
   return audio;
 }
 
+const PENDING_CHAT_DRAFT_KEY = 'pendingChatDraftV1';
+const PENDING_CHAT_DRAFT_TTL_MS = 180_000;
+
+interface PendingChatDraft {
+  package: string;
+  text: string;
+  at: number;
+}
+
+function readPendingChatDraft(store: Store, pkg: string): PendingChatDraft | null {
+  const raw = store.get<PendingChatDraft | null>(PENDING_CHAT_DRAFT_KEY);
+  if (!raw || typeof raw !== 'object') return null;
+  if (raw.package !== pkg || typeof raw.text !== 'string' || !raw.text.trim()) return null;
+  if (!Number.isFinite(raw.at) || Date.now() - raw.at > PENDING_CHAT_DRAFT_TTL_MS) return null;
+  return raw;
+}
+
+function savePendingChatDraft(store: Store, pkg: string, text: string) {
+  const trimmed = text.trim();
+  if (!pkg || !trimmed) return;
+  store.set(PENDING_CHAT_DRAFT_KEY, {
+    package: pkg,
+    text: trimmed.slice(0, 1000),
+    at: Date.now(),
+  } satisfies PendingChatDraft);
+}
+
+function clearPendingChatDraft(store: Store) {
+  store.set(PENDING_CHAT_DRAFT_KEY, null);
+}
+
+function draftMatchesMessage(draft: PendingChatDraft | null, msg: string): boolean {
+  if (!draft) return false;
+  const normDraft = draft.text.replace(/\s+/g, ' ').trim();
+  const normMsg = msg.replace(/\s+/g, ' ').trim();
+  if (!normDraft || !normMsg) return false;
+  return normDraft === normMsg || normDraft.endsWith(normMsg);
+}
+
+function recordUnsentDraftHint(store: Store, status: string | undefined, draftText: string) {
+  store.set('lastInputHint', {
+    at: new Date().toISOString(),
+    until: new Date(Date.now() + 600000).toISOString(),
+    kind: 'send',
+    status: typeof status === 'string' && status ? status : 'needs-send-target',
+    draftText: draftText.trim().slice(0, 120),
+  });
+}
+
+async function locateChatSendFocusByOcr(
+  deps: PerformActionDeps,
+  c: Config,
+  expectedPackage: string,
+  signal: AbortSignal,
+  focusHintY?: number,
+): Promise<{ x: number; y: number } | undefined> {
+  if (!deps.device.screenOcr) return undefined;
+  let postObs: Observation;
+  try {
+    postObs = await deps.screenObservation(true, c, signal);
+  } catch (err) {
+    if (signal.aborted) throw err;
+    return undefined;
+  }
+  if (
+    postObs.package !== expectedPackage ||
+    !(postObs.width > 0) ||
+    !(postObs.height > 0) ||
+    !postObs.screen?.observationId ||
+    !postObs.screen?.image?.id
+  ) {
+    return undefined;
+  }
+  // 弹起输入法后微信/QQ输入栏常落在 0.35h~0.48h，覆盖 0.28h..1.0h 右侧区域避免把绿色发送键裁掉
+  const region: [number, number, number, number] = [
+    Math.floor(postObs.width * 0.68),
+    Math.floor(postObs.height * 0.28),
+    postObs.width,
+    postObs.height,
+  ];
+  const pickSendMatch = (
+    candidates: ReadonlyArray<{ text?: string; tap?: number[] }>,
+  ): { x: number; y: number } | undefined => {
+    const matches = candidates.filter((t) => {
+      const label = String(t.text ?? '')
+        .replace(/\s+/g, '')
+        .replace(/^[|[\]()【】.,:;·•\-_]+|[|[\]()【】.,:;·•\-_]+$/g, '')
+        .toLowerCase();
+      if (!/^(?:发送|send)$/.test(label)) return false;
+      return (
+        Array.isArray(t.tap) &&
+        t.tap.length === 2 &&
+        t.tap[0] >= region[0] &&
+        t.tap[0] < postObs.width &&
+        t.tap[1] >= region[1] &&
+        t.tap[1] < postObs.height
+      );
+    });
+    if (matches.length === 1) {
+      return { x: Math.round(matches[0].tap![0]), y: Math.round(matches[0].tap![1]) };
+    }
+    if (matches.length > 1) {
+      // 弹起输入法后微信/QQ发送键紧贴键盘上沿，优先用系统 keyboardBounds 消歧（即使无 focusHintY 或 focusHintY 是弹起前坐标）
+      const kb = postObs.screen?.geometry?.keyboardBounds;
+      if (Array.isArray(kb) && kb.length === 4 && Number.isFinite(kb[1]) && kb[1] > 0) {
+        const aboveKb = matches.filter(
+          (m) => m.tap![1] <= kb[1] + 40 && m.tap![1] >= Math.max(region[1], kb[1] - 240),
+        );
+        if (aboveKb.length === 1) {
+          return { x: Math.round(aboveKb[0].tap![0]), y: Math.round(aboveKb[0].tap![1]) };
+        }
+      }
+      if (typeof focusHintY === 'number' && Number.isFinite(focusHintY)) {
+        const sameRow = matches.filter((m) => Math.abs(m.tap![1] - focusHintY) <= 140);
+        if (sameRow.length === 1) {
+          return { x: Math.round(sameRow[0].tap![0]), y: Math.round(sameRow[0].tap![1]) };
+        }
+      }
+    }
+    return undefined;
+  };
+  // 若刚拍到的 postObs 已附带全屏 OCR 且唯一命中发送键，直接复用省一次局部 OCR 往返
+  if (postObs.ocr?.status === 'ok' && postObs.ocr.textTargets.length > 0) {
+    const reuse = pickSendMatch(postObs.ocr.textTargets);
+    if (reuse) return reuse;
+  }
+  let ocr: Awaited<ReturnType<NonNullable<DevicePort['screenOcr']>>>;
+  try {
+    ocr = await deps.device.screenOcr(postObs, region, signal);
+  } catch (err) {
+    if (signal.aborted) throw err;
+    return undefined;
+  }
+  const regionTargets = ocr?.status === 'ok' ? ocr.textTargets : [];
+  if (regionTargets.length > 0) {
+    const hit = pickSendMatch(regionTargets);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
 export async function performRuntimeAction(
   deps: PerformActionDeps,
   action: Action,
@@ -219,6 +376,44 @@ export async function performRuntimeAction(
   if (action.kind === 'text' || action.kind === 'compose_text' || action.kind === 'send_chat') {
     const obs = deps.lastObservation();
     const c = deps.store.config();
+    const sendWithCanvasFallback = async (
+      msg: string,
+      cachedSendFocus: { x: number; y: number } | undefined,
+      focusHintY?: number,
+    ): Promise<{ sendRes: any; sendFocus: { x: number; y: number } | undefined }> => {
+      const sendRes = (await performSemanticAction(
+        {
+          store: deps.store,
+          device: deps.device,
+          observation: obs,
+          onReason: deps.setReason,
+        },
+        {
+          kind: 'send_chat',
+          expectedText: msg,
+          ...(cachedSendFocus ? { focus: cachedSendFocus } : {}),
+        },
+        signal,
+      )) as any;
+      if (!cachedSendFocus && sendRes?.status === 'needs-send-target' && obs) {
+        const foundFocus = await locateChatSendFocusByOcr(deps, c, obs.package, signal, focusHintY);
+        if (foundFocus) {
+          signal.throwIfAborted();
+          const retryRes = (await performSemanticAction(
+            {
+              store: deps.store,
+              device: deps.device,
+              observation: obs,
+              onReason: deps.setReason,
+            },
+            { kind: 'send_chat', expectedText: msg, focus: foundFocus },
+            signal,
+          )) as any;
+          return { sendRes: retryRes, sendFocus: foundFocus };
+        }
+      }
+      return { sendRes, sendFocus: cachedSendFocus };
+    };
     // 自由模式下聊天窗支持一次连发 2~4 条短气泡（模拟真人分句敲发，任一条失败立即中止防止叠草稿）
     if (
       action.kind === 'compose_text' &&
@@ -238,6 +433,10 @@ export async function performRuntimeAction(
       }> = [];
       let lastComposeRes: any = null;
       let firstComposeDispatched = false;
+      let firstComposeAcked = false;
+      let skippedDuplicateCompose = false;
+      let cachedSendFocus: { x: number; y: number } | undefined;
+      const existingDraft = readPendingChatDraft(deps.store, obs.package);
       for (let i = 0; i < action.messages.length; i++) {
         signal.throwIfAborted();
         const msg = action.messages[i];
@@ -246,51 +445,73 @@ export async function performRuntimeAction(
           await wait(pauseMs, undefined, { signal });
           signal.throwIfAborted();
         }
-        const composeStep: Action = {
-          kind: 'compose_text',
-          text: msg,
-          ...(action.nodeId ? { nodeId: action.nodeId } : {}),
-          ...(i === 0 && action.focus ? { focus: action.focus } : {}),
-        };
-        const composeRes = (await performSemanticAction(
-          {
-            store: deps.store,
-            device: deps.device,
-            observation: obs,
-            onReason: deps.setReason,
-          },
-          composeStep,
-          signal,
-        )) as any;
-        lastComposeRes = composeRes;
-        if (i === 0 && composeRes?.dispatched === true) firstComposeDispatched = true;
-        if (
-          !composeRes ||
-          composeRes.dispatched === false ||
-          composeRes.acknowledged === false ||
-          composeRes.status === 'draft-conflict'
-        ) {
-          burstResults.push({
-            index: i,
+        const reuseExistingDraft = i === 0 && draftMatchesMessage(existingDraft, msg);
+        let composeRes: any;
+        if (reuseExistingDraft) {
+          // 上轮草稿仍留在输入框内未发出：严禁重复 commitText 叠字，直接尝试发出现有草稿
+          skippedDuplicateCompose = true;
+          composeRes = {
+            status: 'draft-already-present',
+            dispatched: false,
+            acknowledged: false,
+            verified: false,
+          };
+          lastComposeRes = composeRes;
+        } else {
+          const composeStep: Action = {
+            kind: 'compose_text',
             text: msg,
-            sent: false,
-            composeStatus: composeRes?.status,
-          });
-          break;
+            ...(action.nodeId ? { nodeId: action.nodeId } : {}),
+            ...(i === 0 && action.focus ? { focus: action.focus } : {}),
+          };
+          composeRes = (await performSemanticAction(
+            {
+              store: deps.store,
+              device: deps.device,
+              observation: obs,
+              onReason: deps.setReason,
+            },
+            composeStep,
+            signal,
+          )) as any;
+          lastComposeRes = composeRes;
+          const composeInputAcked = Boolean(
+            composeRes &&
+              composeRes.dispatched !== false &&
+              composeRes.acknowledged !== false &&
+              (composeRes.acknowledged === true ||
+                composeRes.execution?.inputAcknowledged === true ||
+                composeRes.status === 'input-acknowledged' ||
+                composeRes.status === 'text-visible'),
+          );
+          if (i === 0) {
+            if (composeRes?.dispatched === true || composeInputAcked) firstComposeDispatched = true;
+            if (composeInputAcked) firstComposeAcked = true;
+          }
+          if (
+            !composeRes ||
+            composeRes.dispatched === false ||
+            composeRes.acknowledged === false ||
+            composeRes.status === 'draft-conflict'
+          ) {
+            burstResults.push({
+              index: i,
+              text: msg,
+              sent: false,
+              composeStatus: composeRes?.status,
+            });
+            break;
+          }
+          if (composeInputAcked) {
+            savePendingChatDraft(deps.store, obs.package, msg);
+          }
+          signal.throwIfAborted();
+          await wait(260, undefined, { signal });
+          signal.throwIfAborted();
         }
-        signal.throwIfAborted();
-        await wait(260, undefined, { signal });
-        signal.throwIfAborted();
-        const sendRes = (await performSemanticAction(
-          {
-            store: deps.store,
-            device: deps.device,
-            observation: obs,
-            onReason: deps.setReason,
-          },
-          { kind: 'send_chat', expectedText: msg },
-          signal,
-        )) as any;
+        const sentStep = await sendWithCanvasFallback(msg, cachedSendFocus, action.focus?.y);
+        cachedSendFocus = sentStep.sendFocus;
+        const sendRes = sentStep.sendRes;
         const bubbleSent = Boolean(
           sendRes?.sent || (sendRes?.dispatched !== false && sendRes?.acknowledged === true),
         );
@@ -302,8 +523,11 @@ export async function performRuntimeAction(
           sendStatus: sendRes?.status,
         });
         if (bubbleSent) {
+          clearPendingChatDraft(deps.store);
           sentMessages.push(msg);
         } else {
+          savePendingChatDraft(deps.store, obs.package, msg);
+          recordUnsentDraftHint(deps.store, sendRes?.status, msg);
           break;
         }
       }
@@ -315,9 +539,51 @@ export async function performRuntimeAction(
         totalCount: action.messages.length,
         sentMessages,
         burstResults,
+        ...(skippedDuplicateCompose ? { skippedDuplicateCompose: true } : {}),
         dispatched: sentMessages.length > 0 || firstComposeDispatched,
-        acknowledged: sentMessages.length > 0,
+        acknowledged: sentMessages.length > 0 || firstComposeAcked,
       };
+    }
+    if (
+      action.kind === 'compose_text' &&
+      c.freeRoam === true &&
+      obs &&
+      ['com.tencent.mm', 'com.tencent.mobileqq'].includes(obs.package)
+    ) {
+      const existingDraft = readPendingChatDraft(deps.store, obs.package);
+      if (draftMatchesMessage(existingDraft, action.text)) {
+        if (action.send === true) {
+          const { sendRes } = await sendWithCanvasFallback(action.text, undefined, action.focus?.y);
+          const sent = Boolean(
+            sendRes?.sent || (sendRes?.dispatched !== false && sendRes?.acknowledged === true),
+          );
+          if (sent) {
+            clearPendingChatDraft(deps.store);
+          } else {
+            recordUnsentDraftHint(deps.store, sendRes?.status, action.text);
+          }
+          return {
+            status: sent ? 'send-acknowledged' : 'draft-already-present',
+            kind: 'compose_text',
+            sent,
+            dispatched: sent,
+            acknowledged: sent,
+            verified: false,
+            skippedDuplicateCompose: true,
+            sendResult: sendRes,
+          };
+        }
+        recordUnsentDraftHint(deps.store, 'needs-send-target', action.text);
+        return {
+          status: 'already-present',
+          kind: 'compose_text',
+          sent: false,
+          dispatched: false,
+          acknowledged: false,
+          verified: false,
+          skippedDuplicateCompose: true,
+        };
+      }
     }
     const res = (await performSemanticAction(
       {
@@ -330,8 +596,15 @@ export async function performRuntimeAction(
       signal,
     )) as any;
     if (
+      action.kind === 'send_chat' &&
+      res &&
+      res.dispatched !== false &&
+      res.acknowledged !== false
+    ) {
+      clearPendingChatDraft(deps.store);
+    }
+    if (
       action.kind === 'compose_text' &&
-      action.send === true &&
       c.freeRoam === true &&
       obs &&
       ['com.tencent.mm', 'com.tencent.mobileqq'].includes(obs.package) &&
@@ -340,24 +613,34 @@ export async function performRuntimeAction(
       res.acknowledged !== false &&
       res.status !== 'draft-conflict'
     ) {
-      signal.throwIfAborted();
-      await wait(280, undefined, { signal });
-      signal.throwIfAborted();
-      const sendRes = (await performSemanticAction(
-        {
-          store: deps.store,
-          device: deps.device,
-          observation: obs,
-          onReason: deps.setReason,
-        },
-        { kind: 'send_chat', expectedText: action.text },
-        signal,
-      )) as any;
-      return {
-        ...res,
-        sent: Boolean(sendRes?.sent || sendRes?.acknowledged),
-        sendResult: sendRes,
-      };
+      const inputAcked = Boolean(
+        res.acknowledged === true ||
+          res.execution?.inputAcknowledged === true ||
+          res.status === 'input-acknowledged' ||
+          res.status === 'text-visible',
+      );
+      if (inputAcked) {
+        savePendingChatDraft(deps.store, obs.package, action.text);
+      }
+      if (action.send === true) {
+        signal.throwIfAborted();
+        await wait(280, undefined, { signal });
+        signal.throwIfAborted();
+        const { sendRes } = await sendWithCanvasFallback(action.text, undefined, action.focus?.y);
+        const sent = Boolean(
+          sendRes?.sent || (sendRes?.dispatched !== false && sendRes?.acknowledged === true),
+        );
+        if (sent) {
+          clearPendingChatDraft(deps.store);
+        } else {
+          recordUnsentDraftHint(deps.store, sendRes?.status, action.text);
+        }
+        return {
+          ...res,
+          sent,
+          sendResult: sendRes,
+        };
+      }
     }
     return res;
   }
@@ -626,8 +909,10 @@ export async function performRuntimeAction(
       cropNormalized: crop.cropNormalized,
       cropSize: crop.cropSize,
       originalSize: crop.originalSize,
-      dispatched: false,
+      performed: true,
+      dispatched: true,
       acknowledged: true,
+      verified: true,
     };
   }
   if (action.kind === 'wait') {
@@ -781,6 +1066,20 @@ export async function performRuntimeAction(
       await wait(180, undefined, { signal });
       signal.throwIfAborted();
     }
+    const freeRoam = deps.store.config().freeRoam === true;
+    const hasCoords = typeof action.x === 'number' && typeof action.y === 'number';
+    const composeResTarget =
+      freeRoam && Boolean(deps.device.semanticInput)
+        ? !action.clearFirst && hasCoords
+          ? { focus: { x: action.x!, y: action.y! } }
+          : action.nodeId
+            ? { nodeId: action.nodeId }
+            : {}
+        : action.nodeId
+          ? { nodeId: action.nodeId }
+          : !action.clearFirst && hasCoords
+            ? { focus: { x: action.x!, y: action.y! } }
+            : {};
     const composeResult = (await performSemanticAction(
       {
         store: deps.store,
@@ -791,10 +1090,7 @@ export async function performRuntimeAction(
       {
         kind: 'compose_text',
         text: action.text,
-        ...(action.nodeId ? { nodeId: action.nodeId } : {}),
-        ...(!action.clearFirst && !action.nodeId && typeof action.x === 'number' && typeof action.y === 'number'
-          ? { focus: { x: action.x, y: action.y } }
-          : {}),
+        ...composeResTarget,
       },
       signal,
     )) as any;
@@ -843,7 +1139,8 @@ export async function performRuntimeAction(
         found: true,
         swipes: 0,
         reachedEnd: false,
-        dispatched: false,
+        performed: true,
+        dispatched: true,
         acknowledged: true,
         verified: true,
       };

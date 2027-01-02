@@ -103,6 +103,22 @@ final class OfflineMandarinAsr {
         try { return new PlaybackRecognition(new Recognizer(model, (float) SAMPLE_RATE)); }
         catch (IOException | RuntimeException | LinkageError e) { playbackBusy.set(false); throw e; }
     }
+    /** Unloads the native Vosk model when no capture/recognition session is active so Android keeps the service alive. */
+    synchronized boolean releaseModelIfIdle() {
+        if (activeSession != null || playbackBusy.get() || modelState == ModelState.LOADING) {
+            return false;
+        }
+        Model old = model;
+        model = null;
+        if (old == null && modelState == ModelState.NOT_STARTED) {
+            return false;
+        }
+        modelState = ModelState.NOT_STARTED;
+        closeModel(old);
+        notifyModelState(ModelState.NOT_STARTED);
+        return true;
+    }
+
     /** Reserves the shared mic/PCM gate without starting on-device Vosk when host ASR is enabled. */
     synchronized AutoCloseable acquirePlaybackGate() {
         if (activeSession != null || !playbackBusy.compareAndSet(false, true)) throw new IllegalStateException("busy");

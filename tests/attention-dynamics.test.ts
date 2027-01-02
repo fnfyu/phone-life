@@ -620,3 +620,183 @@ test('scroll/fling streaks and goalless stagnant loops trigger focusDrift', () =
     f.close();
   }
 });
+
+test('rapid aimless app-hopping triggers restlessBoredom with gear-shift outlets, cooldown, and anti-false-positive guards', () => {
+  const f = makeTempStore('phone-attention-restless-');
+  try {
+    let clock = Date.parse('2026-12-31T12:00:00.000Z');
+    f.store.saveConfig({ ...defaultConfig, serial: 'FIXTURE', freeRoam: true });
+    f.store.set('installedApps', [
+      { package: 'com.ss.android.ugc.aweme', label: '抖音' },
+      { package: 'cn.toside.music.mobile', label: 'LX Music' },
+      { package: 'com.quark.browser', label: '夸克' },
+      { package: 'com.One.WoodenLetter', label: '木函' },
+      { package: 'com.github.android', label: 'GitHub' },
+    ]);
+    const dynamics = new AttentionDynamics(f.store, () => clock);
+
+    // 1. 2-app back-and-forth (GitHub <-> Quark) must NOT trigger restlessBoredom.
+    for (let i = 0; i < 4; i++) {
+      const pkg = i % 2 === 0 ? 'com.github.android' : 'com.quark.browser';
+      const o = screen({ package: pkg, fingerprint: 'gh-' + i }, ['仓库外链页面 ' + i]);
+      dynamics.recordObservation(o, undefined);
+      assert.equal(dynamics.buildCue({ o, goal: undefined, chat: null })?.restlessBoredom, undefined);
+      clock += 45_000;
+    }
+
+    // Reset via >15 min gap.
+    clock += 20 * 60_000;
+
+    // 2. Real aimless 3-app hop (Douyin -> Launcher -> LX Music -> Quark) triggers on 2nd turn in 3rd app.
+    const douyin1 = screen({ package: 'com.ss.android.ugc.aweme', fingerprint: 'r-1' }, ['无聊段子视频']);
+    dynamics.recordObservation(douyin1, undefined);
+    assert.equal(dynamics.buildCue({ o: douyin1, goal: undefined, chat: null })?.restlessBoredom, undefined);
+    clock += 40_000;
+
+    // Launcher flicker in between is ignored and does not break the chain.
+    const launcher = screen({ package: 'com.bbk.launcher2', fingerprint: 'r-home' }, ['手机桌面']);
+    dynamics.recordObservation(launcher, undefined);
+    assert.equal(dynamics.buildCue({ o: launcher, goal: undefined, chat: null })?.restlessBoredom, undefined);
+    clock += 10_000;
+
+    const music1 = screen({ package: 'cn.toside.music.mobile', fingerprint: 'r-2' }, ['扶光 正在播放']);
+    dynamics.recordObservation(music1, undefined);
+    assert.equal(dynamics.buildCue({ o: music1, goal: undefined, chat: null })?.restlessBoredom, undefined);
+    clock += 50_000;
+
+    // 1st turn in 3rd distinct app gives it a fair first look before firing.
+    const quark1 = screen({ package: 'com.quark.browser', fingerprint: 'r-3' }, ['夸克首页空着']);
+    dynamics.recordObservation(quark1, undefined);
+    assert.equal(dynamics.buildCue({ o: quark1, goal: undefined, chat: null })?.restlessBoredom, undefined);
+    clock += 30_000;
+
+    // 2nd turn in 3rd distinct app -> restlessBoredom fires with active gear-shift outlets (never encouraging rest).
+    const quark2 = screen({ package: 'com.quark.browser', fingerprint: 'r-4' }, ['推荐广告游戏']);
+    dynamics.recordObservation(quark2, undefined);
+    const cue = dynamics.buildCue({ o: quark2, goal: undefined, chat: null });
+    assert.ok(cue?.restlessBoredom, '3-app rapid hop should surface restlessBoredom');
+    assert.deepEqual(cue!.restlessBoredom!.recentApps, ['抖音', 'LX Music', '夸克']);
+    assert.match(cue!.restlessBoredom!.hint, /别原地连着 rest 发呆/);
+    assert.match(cue!.restlessBoredom!.hint, /找主人随口唠两句/);
+
+    // 3. Cooldown suppresses repeat firing within 45 minutes even when hopping to a 4th app.
+    clock += 40_000;
+    const muhan1 = screen({ package: 'com.One.WoodenLetter', fingerprint: 'r-5' }, ['木函工具箱']);
+    dynamics.recordObservation(muhan1, undefined);
+    assert.equal(dynamics.buildCue({ o: muhan1, goal: undefined, chat: null })?.restlessBoredom, undefined);
+
+    // 4. After 45 min cooldown, standard mode with allowAutoMessages=false omits the QQ/WeChat reach-out nudge.
+    clock += 50 * 60_000;
+    f.store.saveConfig({ ...defaultConfig, serial: 'FIXTURE', freeRoam: false, allowAutoMessages: false });
+    for (const [idx, pkg] of [
+      'com.ss.android.ugc.aweme',
+      'cn.toside.music.mobile',
+      'com.quark.browser',
+      'com.One.WoodenLetter',
+    ].entries()) {
+      const o = screen({ package: pkg, fingerprint: 'std-' + idx }, ['随手看看 ' + idx]);
+      dynamics.recordObservation(o, undefined);
+      const res = dynamics.buildCue({ o, goal: undefined, chat: null });
+      if (idx < 3) {
+        assert.equal(res?.restlessBoredom, undefined);
+      } else {
+        assert.ok(res?.restlessBoredom, 'bouncing out of 3 distinct apps into a 4th fires immediately');
+        assert.equal(res!.restlessBoredom!.hint.includes('找主人'), false);
+        assert.match(res!.restlessBoredom!.hint, /碎碎念手账/);
+      }
+      clock += 30_000;
+    }
+
+    // 5. Meaningful WeChat chat (>= 2 turns) resets prior hop chain so returning to apps does not false-trigger.
+    clock += 50 * 60_000;
+    f.store.saveConfig({ ...defaultConfig, serial: 'FIXTURE', freeRoam: true });
+    for (const [idx, pkg] of ['com.ss.android.ugc.aweme', 'cn.toside.music.mobile'].entries()) {
+      const o = screen({ package: pkg, fingerprint: 'pre-chat-' + idx }, ['逛逛 ' + idx]);
+      dynamics.recordObservation(o, undefined);
+      dynamics.buildCue({ o, goal: undefined, chat: null });
+      clock += 30_000;
+    }
+    for (let i = 0; i < 2; i++) {
+      const wx = screen({ package: 'com.tencent.mm', fingerprint: 'wx-' + i }, ['微信聊天 ' + i]);
+      dynamics.recordObservation(wx, undefined);
+      assert.equal(dynamics.buildCue({ o: wx, goal: undefined, chat: null })?.restlessBoredom, undefined);
+      clock += 30_000;
+    }
+    const afterChat1 = screen({ package: 'com.quark.browser', fingerprint: 'after-1' }, ['刚切回夸克']);
+    dynamics.recordObservation(afterChat1, undefined);
+    dynamics.buildCue({ o: afterChat1, goal: undefined, chat: null });
+    clock += 30_000;
+    const afterChat2 = screen({ package: 'com.quark.browser', fingerprint: 'after-2' }, ['还在夸克']);
+    dynamics.recordObservation(afterChat2, undefined);
+    assert.equal(dynamics.buildCue({ o: afterChat2, goal: undefined, chat: null })?.restlessBoredom, undefined);
+  } finally {
+    f.close();
+  }
+});
+
+test('runtime executes switch action attached to outcome:abandoned instead of looping in place', async () => {
+  const f = makeTempStore('phone-attention-abandoned-action-');
+  let runtime: Runtime | undefined;
+  try {
+    f.store.saveConfig({
+      ...defaultConfig,
+      serial: 'FIXTURE',
+      dataConsent: true,
+      dedicatedDeviceConfirmed: true,
+      allowAutoWake: false,
+      freeRoam: true,
+      models: { planning: { provider: 'fixture', model: 'text' }, vision: null, summary: null },
+    });
+    f.store.set('maintenanceDay', new Date().toISOString().slice(0, 10));
+    f.store.set('lastBackup', new Date().toISOString());
+
+    const executed: Array<Record<string, unknown>> = [];
+    const currentObs = screen({ package: 'com.example.piliplus', fingerprint: 'pili-1' }, [
+      '旧片讲完了',
+    ]);
+
+    runtime = new Runtime(
+      f.store,
+      {
+        status: async () => currentObs,
+        observe: async () => currentObs,
+        execute: async (action) => {
+          executed.push(action as unknown as Record<string, unknown>);
+          return { acknowledged: true };
+        },
+        abort() {},
+      },
+      {
+        catalog: () => [],
+        resolve: () => null,
+        visionReady: () => false,
+        generate: async () => ({
+          text: JSON.stringify({
+            outcome: 'abandoned',
+            reason: '旧片讲完了，切去抖音换口气。',
+            action: {
+              kind: 'launch',
+              package: 'com.ss.android.ugc.aweme',
+              closePrevious: true,
+            },
+          }),
+          inputTokens: 10,
+          outputTokens: 10,
+          usageKnown: true,
+        }),
+      },
+    );
+
+    const oldGoal = f.store.createGoal('看这条旧片', '随便看看', 'autonomous', 20);
+    runtime.control('running');
+    await runtime.tick();
+
+    assert.equal(f.store.goals().find((g) => g.id === oldGoal.id)?.status, 'abandoned');
+    assert.equal(executed.length, 1, 'launch action attached to abandoned must actually execute');
+    assert.equal(executed[0].kind, 'launch');
+    assert.equal(executed[0].package, 'com.ss.android.ugc.aweme');
+  } finally {
+    await runtime?.dispose();
+    f.close();
+  }
+});

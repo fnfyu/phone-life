@@ -580,10 +580,37 @@ test('parseAction & Safety.check support close_app and launch.closePrevious safe
     assert.equal(launchSwitchNormal.allowed, true);
     assert.equal((launchSwitchNormal.action as any).closePackage, 'com.example.a');
 
-    // Launching from home screen or launching the same app skips closePackage cleanly
+    // Launching from home screen, launching the same app, or switching away from keep-alive chat/VPN apps skips closePackage
     const launchFromHome = safety.check(rawSpoofedLaunch, homeObs, freeCfg, null);
     assert.equal(launchFromHome.allowed, true);
     assert.equal((launchFromHome.action as any).closePackage, undefined);
+
+    for (const keepAlivePkg of [
+      'com.tencent.mobileqq',
+      'com.tencent.mm',
+      'com.github.metacubex.clash.meta',
+      'com.v2ray.ang',
+    ]) {
+      const keepAliveSwitch = safety.check(
+        parseAction({ kind: 'launch', package: 'com.example.b', closePrevious: true }, true),
+        { ...appObs, package: keepAlivePkg },
+        freeCfg,
+        null,
+      );
+      assert.equal(keepAliveSwitch.allowed, true);
+      assert.equal((keepAliveSwitch.action as any).closePackage, undefined);
+      assert.equal((keepAliveSwitch.action as any).closePrevious, undefined);
+
+      // Explicit close_app still works when intentionally requested
+      const explicitClose = safety.check(
+        parseAction({ kind: 'close_app', package: keepAlivePkg }, true),
+        { ...appObs, package: keepAlivePkg },
+        freeCfg,
+        null,
+      );
+      assert.equal(explicitClose.allowed, true);
+      assert.equal((explicitClose.action as any).package, keepAlivePkg);
+    }
 
     const launchSame = safety.check(
       parseAction({ kind: 'launch', package: 'com.example.a', closePrevious: true }, true),
@@ -599,16 +626,16 @@ test('parseAction & Safety.check support close_app and launch.closePrevious safe
   }
 });
 
-test('compose_text and send_chat keep nodeId and focus mutually exclusive in freeRoam and performSemanticAction', async () => {
+test('compose_text, send_chat, and tap_and_type keep nodeId and focus mutually exclusive with focus preferred in freeRoam', async () => {
   const { dir, store } = makeStore();
   try {
-    // 1. In freeRoam, parseAction prefers nodeId and drops focus instead of failing or passing both; standard mode still rejects.
+    // 1. In freeRoam, parseAction prefers focus and drops nodeId so _compose_free taps to focus; standard mode still rejects.
     const normalizedCompose = parseAction(
       { kind: 'compose_text', text: '全海深', nodeId: 'ui-32', focus: { x: 489, y: 673 } },
       true,
     ) as any;
-    assert.equal(normalizedCompose.nodeId, 'ui-32');
-    assert.equal(normalizedCompose.focus, undefined);
+    assert.equal(normalizedCompose.nodeId, undefined);
+    assert.deepEqual(normalizedCompose.focus, { x: 489, y: 673 });
     assert.throws(() =>
       parseAction({ kind: 'compose_text', text: '全海深', nodeId: 'ui-32', focus: { x: 489, y: 673 } }, false),
     );
@@ -617,12 +644,13 @@ test('compose_text and send_chat keep nodeId and focus mutually exclusive in fre
       { kind: 'send_chat', nodeId: 'ui-9', focus: { x: 900, y: 1800 } },
       true,
     ) as any;
-    assert.equal(normalizedSend.nodeId, 'ui-9');
-    assert.equal(normalizedSend.focus, undefined);
+    assert.equal(normalizedSend.nodeId, undefined);
+    assert.deepEqual(normalizedSend.focus, { x: 900, y: 1800 });
 
-    // 2. performSemanticAction never forwards both nodeId and focus to device.semanticInput / semanticSend.
+    // 2. performSemanticAction prefers focus in freeRoam, and prefers nodeId in standard mode (never both).
     const semanticInputCalls: any[] = [];
     const semanticSendCalls: any[] = [];
+    const executed: any[] = [];
     const obs: any = {
       serial: 'dev-1',
       connected: true,
@@ -633,6 +661,10 @@ test('compose_text and send_chat keep nodeId and focus mutually exclusive in fre
       ui: [],
     };
     const device: any = {
+      execute: async (action: any) => {
+        executed.push(action);
+        return { performed: true, acknowledged: true };
+      },
       semanticInput: async (req: any) => {
         semanticInputCalls.push(req);
         return { status: 'text-visible', dispatched: true, acknowledged: true, verified: true };
@@ -647,16 +679,68 @@ test('compose_text and send_chat keep nodeId and focus mutually exclusive in fre
       { kind: 'compose_text', text: '全海深', nodeId: 'ui-32', focus: { x: 489, y: 673 } },
       new AbortController().signal,
     );
-    assert.equal(semanticInputCalls[0].nodeId, 'ui-32');
-    assert.equal('focus' in semanticInputCalls[0], false);
+    assert.equal('nodeId' in semanticInputCalls[0], false);
+    assert.deepEqual(semanticInputCalls[0].focus, { x: 489, y: 673 });
 
     await performSemanticAction(
       { store, device, observation: obs, onReason: () => {} },
       { kind: 'send_chat', nodeId: 'ui-9', focus: { x: 900, y: 1800 } },
       new AbortController().signal,
     );
-    assert.equal(semanticSendCalls[0].nodeId, 'ui-9');
-    assert.equal('focus' in semanticSendCalls[0], false);
+    assert.equal('nodeId' in semanticSendCalls[0], false);
+    assert.deepEqual(semanticSendCalls[0].focus, { x: 900, y: 1800 });
+
+    // Standard mode prefers nodeId when both reach performSemanticAction.
+    store.saveConfig({ ...store.config(), freeRoam: false });
+    await performSemanticAction(
+      { store, device, observation: { ...obs, package: 'com.tencent.mm' }, onReason: () => {} },
+      { kind: 'compose_text', text: '全海深', nodeId: 'ui-32', focus: { x: 489, y: 673 } },
+      new AbortController().signal,
+    );
+    assert.equal(semanticInputCalls[1].nodeId, 'ui-32');
+    assert.equal('focus' in semanticInputCalls[1], false);
+
+    // 3. tap_and_type in freeRoam sends focus (no nodeId) when !clearFirst, and nodeId (no focus) when clearFirst.
+    store.saveConfig({ ...store.config(), freeRoam: true });
+    const deps: PerformActionDeps = {
+      store,
+      device,
+      model: {} as any,
+      safety: new Safety(store),
+      assets: {} as any,
+      content: {} as any,
+      media: {} as any,
+      perception: {} as any,
+      mode: () => 'running',
+      isDisposed: () => false,
+      lastObservation: () => obs,
+      lastVisualTitle: () => undefined,
+      setReason: () => {},
+      getPreRoll: () => undefined,
+      setPreRoll: () => {},
+      getPendingMedia: () => undefined,
+      setPendingMedia: () => {},
+      setPendingAttachment: () => {},
+      setPendingTextTargets: () => {},
+      sanitize: (o) => o,
+      screenObservation: async () => obs,
+    };
+    await performRuntimeAction(
+      deps,
+      { kind: 'tap_and_type', text: '全海深', nodeId: 'ui-32', x: 489, y: 673, clearFirst: false },
+      new AbortController().signal,
+    );
+    assert.equal('nodeId' in semanticInputCalls[2], false);
+    assert.deepEqual(semanticInputCalls[2].focus, { x: 489, y: 673 });
+
+    await performRuntimeAction(
+      deps,
+      { kind: 'tap_and_type', text: '全海深', nodeId: 'ui-32', x: 489, y: 673, clearFirst: true },
+      new AbortController().signal,
+    );
+    assert.equal(executed[0].kind, 'clear_text');
+    assert.equal(semanticInputCalls[3].nodeId, 'ui-32');
+    assert.equal('focus' in semanticInputCalls[3], false);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

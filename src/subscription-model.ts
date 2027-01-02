@@ -17,7 +17,7 @@ import {
   type GenerationResult,
   type ModelEntry,
 } from './model.js';
-import { validateScreenshot } from './vision-model.js';
+import { validateScreenshotDataUrl } from './vision-model.js';
 import type { Selection } from './types.js';
 
 export interface SubscriptionConfig {
@@ -484,7 +484,7 @@ export class SubscriptionModel {
           { type: 'text', text: image.label, text_elements: [] },
           {
             type: 'image',
-            url: 'data:image/png;base64,' + validateScreenshot(image.png),
+            url: validateScreenshotDataUrl(image.png),
             ...(image.source === 'current-phone-screen' || image.originalDetail
               ? { detail: 'original' }
               : {}),
@@ -672,10 +672,14 @@ export class SubscriptionModel {
             resolve(usage);
           }
         };
+        const effectiveTimeoutMs =
+          typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs)
+            ? Math.min(180000, Math.max(5000, Math.round(input.timeoutMs)))
+            : 180000;
         const timer = setTimeout(() => {
           interrupt();
           fail(new ModelCallError('订阅模型请求超时', 'MODEL_TIMEOUT', usage));
-        }, 180000);
+        }, effectiveTimeoutMs);
         this.events.on('notification', onEvent);
         this.events.on('failure', onFailure);
         input.signal.addEventListener('abort', onAbort, { once: true });

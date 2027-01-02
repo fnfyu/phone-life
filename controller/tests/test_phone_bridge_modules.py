@@ -377,6 +377,17 @@ class AndroidSourceInvariants(unittest.TestCase):
         self.assertIn('session.hostProcessing', service)
         self.assertIn('acquirePlaybackGate()', service)
         self.assertIn('awaitBusyRelease(', service)
+    def test_vosk_is_lazy_loaded_and_trimmable_to_prevent_lmkd_kills(self):
+        service = self.source('PlaybackCaptureService.java')
+        activity = self.source('MainActivity.java')
+        asr = self.source('OfflineMandarinAsr.java')
+        service_on_create = service[service.index('public void onCreate()'):service.index('public int onStartCommand(')]
+        activity_on_create = activity[activity.index('protected void onCreate('):activity.index('private ScrollView createContentView(')]
+        self.assertNotIn('.initialize(', service_on_create)
+        self.assertNotIn('.initialize(', activity_on_create)
+        self.assertIn('public void onTrimMemory(int level)', service)
+        self.assertIn('releaseModelIfIdle()', service)
+        self.assertIn('synchronized boolean releaseModelIfIdle()', asr)
 
 
 if __name__ == '__main__': unittest.main()

@@ -163,7 +163,7 @@ export async function perceiveTick(
   input: PerceiveInput,
 ): Promise<PerceivedTick> {
   const { config: c, observation: o, goal: g, canUseImage, signal } = input;
-  const chat = observeChat(deps.store, o);
+  const chat = observeChat(deps.store, o, { reuseStableContactByTitle: c.freeRoam });
   const sampled = input.pendingMedia;
   let inlineCognitionBatch: ReflectionBatch | null = null;
   let cognitiveContext: { hits: CognitiveHit[]; mode: string } = { hits: [], mode: 'disabled' };
@@ -215,7 +215,10 @@ export async function perceiveTick(
     (c.cognition.memoryAgentEnabled === true ||
       (c.cognition.memoryAgentEnabled !== false &&
         (c.models.summary !== null || incomingCue.length > 0)));
-  const allowStrongScreenCue = Boolean(chat) || g?.source === 'human';
+  const allowStrongScreenCue =
+    Boolean(chat) ||
+    g?.source === 'human' ||
+    (c.freeRoam && ['com.tencent.mm', 'com.tencent.mobileqq'].includes(o.package));
   if (
     autoMemoryAgentOn &&
     verifiedRecalls.length === 0 &&
@@ -235,12 +238,38 @@ export async function perceiveTick(
         cognitionContext: memoryContext,
       },
       (promptText, sig) => deps.askSummary(promptText, c, sig),
-      {},
+      { allowLocalFastRecall: c.freeRoam },
       signal,
     );
     memoryAgentMs = performance.now() - maStart;
     if (reviewOutcome.recalls.length) {
       verifiedRecalls = reviewOutcome.recalls;
+    }
+  } else if (
+    c.freeRoam &&
+    c.dataConsent &&
+    c.cognition.enabled &&
+    verifiedRecalls.length === 0 &&
+    ['com.tencent.mm', 'com.tencent.mobileqq'].includes(o.package) &&
+    (incomingCue.length >= 4 || visibleScreenText.trim().length >= 8)
+  ) {
+    const maStart = performance.now();
+    const localRecalls = await deps.memoryAgent.quickLocalRecall(
+      {
+        serial: o.serial,
+        package: o.package,
+        incomingText: incomingCue || visibleScreenText.slice(0, 200),
+        screenText: visibleScreenText,
+        goalTitle: g?.title,
+        conversation: chat,
+        recentContext: buildRecentContextFromObservation(o, chat),
+        cognitionContext: memoryContext,
+      },
+      signal,
+    );
+    memoryAgentMs = performance.now() - maStart;
+    if (localRecalls.length) {
+      verifiedRecalls = localRecalls;
     }
   }
   const hasFreshInspect =
@@ -304,6 +333,7 @@ export async function perceiveTick(
       'attention-cue',
       {
         focusDrift: !!attentionCue.focusDrift,
+        restlessBoredom: !!attentionCue.restlessBoredom,
         sparkMemoryId: attentionCue.associationSpark?.memoryId ?? null,
         familiarSeen: !!attentionCue.familiarSeen,
         parkedGoalId: attentionCue.parkedThread?.goalId ?? null,
@@ -353,6 +383,7 @@ export async function perceiveTick(
           goalTitle: g?.title,
           limit: 6,
           freeRoam: c.freeRoam,
+          sharedQuery: deps.cognition.lastQueryVector?.() ?? null,
         },
         signal,
       )

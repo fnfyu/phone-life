@@ -15,11 +15,12 @@ Android sidecar APK (`com.dsh.phonelife.voice`, current version **`0.9.0`**, `ve
 
 - **Build config**: `com.dsh.phonelife.voice`, AGP `8.13.2` / Gradle `8.13`, `compileSdk 36`, `minSdk 26`, `targetSdk 34`, `versionCode 9`, `versionName '0.9.0'`.
 - **Build command**: run `scripts/build-voice-bridge.ps1` (uses workspace `.toolchain` SDK 36 / Gradle 8.13 + JDK 17+) to produce `assets/phone-life-voice-bridge.apk`. Editing Java/XML source never updates an already-installed APK until rebuilt and explicitly installed on the phone.
-- **Vosk asset**: bundles `vosk-model-small-cn-0.22.zip` (~42 MB, Apache-2.0; see `NOTICE-vosk.md`), unpacked once into app-private storage on first launcher start. No network permission is declared.
+- **Vosk asset**: bundles `vosk-model-small-cn-0.22.zip` (~42 MB, Apache-2.0; see `NOTICE-vosk.md`), unpacked into app-private storage and loaded on demand only when on-device offline ASR is used. Idle models are automatically unloaded (`OfflineMandarinAsr` / `PlaybackCaptureService.onTrimMemory`) to conserve device RAM. No network permission is declared.
 - **Accessibility service**: manually enable **Phone Life Gestures and Focused Input** (`PhoneLifeAccessibilityService`) in Android Accessibility settings. The service configuration (`res/xml/gesture_accessibility_service.xml`) explicitly declares:
   - `android:canRetrieveWindowContent="true"`
   - `android:canTakeScreenshot="true"`
   - `android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows"`
+  - `android:accessibilityEventTypes` also includes `typeNotificationStateChanged|typeAnnouncement` so `UiAccessibility` can attach bounded `transientNotices` (toast/announcement, max 10 items, 30s TTL, 3s dedup, credential/token regex redaction) to snapshots.
   - `UiBridge` / `UiAccessibility` return bounded current-app window metadata and up to 600 nodes (256 KB cap) via `UiLocalSocketServer` / ContentProvider for screen observation, and `ui_screenshot` / `ui_screenshot_read` return current PNG captures on API 30+. Password node text is stripped and `FLAG_SECURE` failures are never bypassed.
 - **Optional IME**: `PhoneLifeInputMethodService` is manifest-registered but never enabled or selected automatically. When selected by the owner, `ime_probe` / `ime_compose` provide bounded `phone-life-input-connection` proofs for non-password editors without recording keys or sending messages.
 
@@ -40,7 +41,7 @@ All calls enter through `content://com.dsh.phonelife.voice.gesture` (gated by ma
 ### 2. Unified screen perception & actions (`UiBridge`, `uiProtocolVersion = 1`)
 
 - `ui_capabilities`: installed package version/SDK, actual Accessibility enabled/connected flags, and capability flags.
-- `ui_snapshot`: current foreground app node tree (<=600 nodes, opaque `nodeRef`/`parentRef`, stripped password text) and window occlusion metadata.
+- `ui_snapshot`: current foreground app node tree (<=600 nodes, opaque `nodeRef`/`parentRef`, stripped password text), window occlusion metadata, and bounded `transientNotices` (toast/announcement events with TTL, dedup, and credential/token redaction).
 - `ui_click`: single verified `ACTION_CLICK` on a short-lived `nodeRef` with session/generation/window/geometry/occlusion checks and request-ID deduplication.
 - `ui_cancel`: cancels a queued `ui_click` before main-thread execution; records tombstone if cancellation precedes submission.
 - `ui_screenshot` / `ui_screenshot_read`: API 30+ Accessibility screenshot capture and bounded chunked read.

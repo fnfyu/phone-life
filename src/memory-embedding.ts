@@ -125,7 +125,9 @@ export class LocalMemoryEmbeddings implements MemoryEmbeddingPort {
           HF_HUB_DISABLE_TELEMETRY: '1',
           DO_NOT_TRACK: '1',
           TOKENIZERS_PARALLELISM: 'false',
-          CUDA_VISIBLE_DEVICES: '-1',
+          ...(process.env.PHONE_LIFE_EMBED_CPU_ONLY === '1'
+            ? { CUDA_VISIBLE_DEVICES: '-1' }
+            : { PHONE_LIFE_EMBED_CUDA: '1' }),
         },
       },
     );

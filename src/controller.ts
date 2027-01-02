@@ -676,7 +676,7 @@ export class Controller {
     sensitivePackages: string[],
     signal?: AbortSignal,
     allowedSensitivePackages: string[] = [],
-    options?: { postAction?: boolean; baselineVisualSha?: string },
+    options?: { postAction?: boolean; baselineVisualSha?: string; flashScanSinceMs?: number },
   ) {
     const c = this.configuration(),
       p = c.perception ?? perceptionDefaults,
@@ -700,6 +700,9 @@ export class Controller {
         perception,
         ...(options?.postAction ? { postAction: true } : {}),
         ...(options?.baselineVisualSha ? { baselineVisualSha: options.baselineVisualSha } : {}),
+        ...(typeof options?.flashScanSinceMs === 'number'
+          ? { flashScanSinceMs: options.flashScanSinceMs }
+          : {}),
         freeRoam: c.freeRoam === true,
         dataConsent: c.dataConsent === true,
       },

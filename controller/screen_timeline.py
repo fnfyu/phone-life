@@ -142,9 +142,9 @@ class HardwareScreenTimeline:
             pil_img.close()
         raw_png = buf.getvalue()
         frame_sha = hashlib.sha256(raw_png).hexdigest()
-        # Exclude top status bar (~7.8%) and bottom gesture bar (~4.7%) so clock/battery ticks
-        # do not count as foreground app content changes (e.g., mid-think chat bubble detection).
-        content_thumb = thumb.crop((0, 10, 128, 122))
+        # Exclude top status bar (~7.8%) and bottom input/gesture strip (~12.5%) so clock ticks,
+        # gesture bars, and blinking chat input cursors do not count as new chat bubbles.
+        content_thumb = thumb.crop((0, 10, 128, 112))
         with self.condition:
             self.decoded_frames += 1
             if self._latest_thumb is None:
@@ -158,7 +158,7 @@ class HardwareScreenTimeline:
                 prev_content = self._latest_content_thumb
                 content_changed = (
                     prev_content is None
-                    or sum(ImageChops.difference(content_thumb, prev_content).histogram()[18:]) >= 8
+                    or sum(ImageChops.difference(content_thumb, prev_content).histogram()[22:]) >= 24
                 )
                 if content_changed:
                     self.content_change_count += 1

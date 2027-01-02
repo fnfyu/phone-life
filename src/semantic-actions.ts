@@ -54,16 +54,23 @@ export async function performSemanticAction(
         if (candidates.length === 1) resolvedNodeId = candidates[0].id;
       }
     }
+    const freeRoam = store.config().freeRoam === true;
     const request =
       action.kind === 'text'
         ? { text: action.text, ...(action.nodeId ? { nodeId: action.nodeId } : {}) }
         : {
             text: action.text,
-            ...(resolvedNodeId
-              ? { nodeId: resolvedNodeId }
-              : action.focus
+            ...(freeRoam
+              ? action.focus
                 ? { focus: action.focus }
-                : {}),
+                : resolvedNodeId
+                  ? { nodeId: resolvedNodeId }
+                  : {}
+              : resolvedNodeId
+                ? { nodeId: resolvedNodeId }
+                : action.focus
+                  ? { focus: action.focus }
+                  : {}),
           };
     const result: any = await device.semanticInput(
       {
@@ -148,10 +155,10 @@ export async function performSemanticAction(
         {
           expectedPackage: current.package,
           ...(action.expectedText !== undefined ? { expectedText: action.expectedText } : {}),
-          ...(action.nodeId
-            ? { nodeId: action.nodeId }
-            : action.focus
-              ? { focus: action.focus }
+          ...(action.focus
+            ? { focus: action.focus }
+            : action.nodeId
+              ? { nodeId: action.nodeId }
               : {}),
           freeRoam: true,
         },

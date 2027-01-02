@@ -1839,11 +1839,12 @@ export function SettingsPanel({
                     onChange={(e) =>
                       update('perception', {
                         ...config.perception,
-                        tapPreviewPolicy: e.target.value as 'smart' | 'always',
+                        tapPreviewPolicy: e.target.value as 'smart' | 'risk-only' | 'always',
                       })
                     }
                   >
                     <option value="smart">智能分级（推荐）</option>
+                    <option value="risk-only">极速（仅高危/失手复看）</option>
                     <option value="always">每次操作前都复看</option>
                   </select>
                 </label>

@@ -513,9 +513,15 @@ export function screenContext(o: Observation, includePasswordNodes = false) {
           (n.text || n.description || n.clickable || n.editable),
       )
       .sort((a, b) => Number(b.clickable || b.editable) - Number(a.clickable || a.editable))
-      .slice(0, o.screenshot ? 48 : 64)
+      .slice(0, o.screenshot ? (includePasswordNodes ? 32 : 48) : 64)
       .map((n) => {
         const cls = n.className?.split('.').at(-1);
+        const compactResourceId =
+          includePasswordNodes &&
+          o.package &&
+          n.resourceId?.startsWith(o.package + ':id/')
+            ? 'id/' + n.resourceId.slice(o.package.length + 4)
+            : n.resourceId;
         const rawText = (n.text || '').trim();
         const rawDesc = (n.description || '').trim();
         const label = `${rawText} ${rawDesc}`.trim();
@@ -536,11 +542,11 @@ export function screenContext(o: Observation, includePasswordNodes = false) {
             : undefined;
         return {
           id: n.id,
-          ...(n.text ? { text: n.text.slice(0, 140) } : {}),
+          ...(n.text ? { text: n.text.slice(0, includePasswordNodes ? 110 : 140) } : {}),
           ...(n.description && n.description !== n.text
-            ? { description: n.description.slice(0, 140) }
+            ? { description: n.description.slice(0, includePasswordNodes ? 110 : 140) }
             : {}),
-          ...(n.resourceId ? { resourceId: n.resourceId } : {}),
+          ...(compactResourceId ? { resourceId: compactResourceId } : {}),
           className: cls,
           bounds: n.bounds,
           ...(n.clickable ? { clickable: true } : {}),
@@ -574,7 +580,7 @@ export function screenContext(o: Observation, includePasswordNodes = false) {
                     t.tap[1] < n.bounds[3],
                 ),
             )
-            .slice(0, 80),
+            .slice(0, o.screenshot && includePasswordNodes ? 45 : 80),
         }
       : undefined,
   };

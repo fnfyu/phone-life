@@ -12,7 +12,7 @@ const MAX_WATCHED_VIDEOS = 60;
 const WATCHED_TTL_MS = 14 * 24 * 3600_000;
 const MERGE_SAME_STREAM_MS = 4 * 60_000;
 const VIDEO_PACKAGE_RE =
-  /piliplus|bili|aweme|douyin|gifmaker|kuaishou|youtube|youku|qiyi|qqlive|xigua|acfun|video|player/i;
+  /piliplus|bili|aweme|douyin|tiktok|gifmaker|kuaishou|youtube|youku|qiyi|qqlive|mgtv|xigua|acfun|video|player/i;
 
 export function isVideoPackage(pkg?: string): boolean {
   return typeof pkg === 'string' && VIDEO_PACKAGE_RE.test(pkg);
@@ -57,21 +57,54 @@ function stripAiBoilerplate(raw: string): string {
     .trim();
 }
 
+const VIDEO_CONTENT_SIGNAL_RE =
+  /正片|画面|镜头|字幕|播出来|讲到|拍到|实机|视频里|视频讲|片段|短剧|剧情|展示|介绍|科普|讲解|对比|开场|片头|演示|手势舞|吃播|攻略|试玩/;
+
+const NON_VIDEO_NAVIGATION_RE =
+  /^(?:刚点完赞|搜出来了|首页终于出来了|点搜索|先点叉|关掉弹窗|先关掉|换个视频|划走|滑到底了|回到首页|返回上一页|退回列表|点开看看|先点开瞅两眼|别在这儿连点|点顶部搜索框|搜索框已经聚焦|黑封面上的播放键|这条已经播完|片尾都播完了|同一帧卡了)|(?:首页终于出来了|搜出来了|联想还蹦出|推荐里(?:没|全是)|为你多推点赞内容|先点叉关掉|关掉弹窗.*划走|还?卡在标题画面|播放键还亮着|点一下让它真跑起来|别在这儿连点.*搜索框|搜索框已经聚焦.*看看|片尾都播完了.*退回去|这条已经播完.*点开瞅瞅)/;
+
+const ACTION_ONLY_CLAUSE_RE =
+  /^(?:刚点完赞|搜出来了|滑到底了|点搜索|先点叉|关掉弹窗|先关掉|划走|换个视频|跳过|返回|点开看看|刚才看岔了|刚才评论区其实已经关过)$/;
+
 function isPureLoadingChatter(gist: string): boolean {
   const t = gist.trim();
   if (t.length < 6) return true;
   if (
-    /^(?:画面|正在加载|加载中|黑屏|先等|稍等|点中了|按返回|关弹窗)/.test(t) &&
-    t.length < 28
+    /^(?:画面|正在加载|还在加载|加载中|黑屏|先等|稍等|点中了|按返回|关弹窗|等它出画面|点了播放键.*加载|当前仍停在.*封面|刚才那次观看没把画面推进|等了.*还在加载|还?卡在标题画面|黑封面上的播放键|别在这儿连点|搜索框已经聚焦|这条已经播完|片尾都播完了|同一帧卡了)/.test(
+      t,
+    ) &&
+    t.length < 48
   ) {
     return true;
   }
-  return /(?:正在加载|加载中|停在封面|还没开始播|等待画面|信号缓冲)/.test(t) && t.length < 36;
+  if (
+    /(?:正在加载|还在加载|加载中|停在封面|还没开始播|等待画面|信号缓冲|先等它出画面|播放键还亮着|点一下让它真跑起来|点顶部搜索框|搜索框已经聚焦)/.test(
+      t,
+    ) &&
+    t.length < 48
+  ) {
+    return true;
+  }
+  if (NON_VIDEO_NAVIGATION_RE.test(t) && !VIDEO_CONTENT_SIGNAL_RE.test(t)) {
+    return true;
+  }
+  return false;
+}
+
+function stripLoadingClauses(raw: string): string {
+  const cleaned = stripAiBoilerplate(raw);
+  if (!cleaned) return '';
+  const parts = cleaned
+    .split(/[；;]+/)
+    .map((p) => p.trim())
+    .filter((p) => p && !isPureLoadingChatter(p));
+  return parts.join('；').trim();
 }
 
 function shortClauseTitle(gist: string): string {
   const first = gist.split(/[。！？!?\n；;，,]/)[0]?.trim() ?? gist.trim();
-  return first.slice(0, 24) || gist.slice(0, 24);
+  const title = first.slice(0, 24) || gist.slice(0, 24);
+  return ACTION_ONLY_CLAUSE_RE.test(title) ? '' : title;
 }
 
 function formatWatchedAgo(iso: string, nowMs: number): string {
@@ -319,7 +352,39 @@ export class MediaJournal {
     const raw = this.store.get<WatchedVideoEntry[]>(WATCHED_VIDEOS_KEY);
     if (!Array.isArray(raw)) return [];
     const cutoff = Date.now() - WATCHED_TTL_MS;
-    return raw.filter((e) => Number.isFinite(Date.parse(e.lastWatchedAt)) && Date.parse(e.lastWatchedAt) >= cutoff);
+    const cleaned: WatchedVideoEntry[] = [];
+    for (const e of raw) {
+      if (!isVideoPackage(e.package)) continue;
+      if (!Number.isFinite(Date.parse(e.lastWatchedAt)) || Date.parse(e.lastWatchedAt) < cutoff)
+        continue;
+      if (isPureLoadingChatter(e.gist)) continue;
+      const cleanedGist = stripLoadingClauses(e.gist);
+      if (!cleanedGist || isPureLoadingChatter(cleanedGist)) continue;
+      const normalizedEntry = cleanedGist !== e.gist ? { ...e, gist: cleanedGist } : e;
+      if (normalizedEntry.hasScreenTitle) {
+        const cleanedTitle = cleanShareTitle(normalizedEntry.title);
+        if (!cleanedTitle) {
+          const fallback = shortClauseTitle(normalizedEntry.gist);
+          if (!fallback) continue;
+          cleaned.push({
+            ...normalizedEntry,
+            hasScreenTitle: false,
+            title: fallback,
+          });
+        } else if (cleanedTitle !== normalizedEntry.title) {
+          cleaned.push({
+            ...normalizedEntry,
+            title: cleanedTitle,
+          });
+        } else {
+          cleaned.push(normalizedEntry);
+        }
+      } else {
+        if (ACTION_ONLY_CLAUSE_RE.test(String(normalizedEntry.title ?? '').trim())) continue;
+        cleaned.push(normalizedEntry);
+      }
+    }
+    return cleaned;
   }
 
   private saveWatchedEntries(entries: WatchedVideoEntry[]) {
@@ -333,9 +398,10 @@ export class MediaJournal {
   }
 
   private recordWatchedVideo(session: MediaSession, rawGist: string, screenTitle?: string) {
-    const gist = stripAiBoilerplate(rawGist).slice(0, 180);
-    if (!gist || isPureLoadingChatter(gist)) return;
     const pkg = session.package || '';
+    if (!isVideoPackage(pkg)) return;
+    const gist = stripLoadingClauses(rawGist).slice(0, 180);
+    if (!gist || isPureLoadingChatter(gist)) return;
     const appName = humanAppName(pkg) || pkg || '视频软件';
     const cleanedScreen = cleanShareTitle(screenTitle ?? '');
     const cleanedSession = !isGenericVideoTitle(session.title, pkg) ? cleanShareTitle(session.title) : '';
@@ -365,14 +431,16 @@ export class MediaJournal {
     let entry: WatchedVideoEntry;
     if (idx >= 0) {
       const prior = entries[idx];
+      const priorGist = stripLoadingClauses(prior.gist);
       const mergedHasTitle = prior.hasScreenTitle || hasScreenTitle;
       const mergedTitle = hasScreenTitle ? realTitle : prior.title;
-      const mergedGist =
-        prior.gist === gist || prior.gist.includes(gist) || computeTextOverlap(prior.gist, gist) >= 0.7
-          ? prior.gist.length >= gist.length
-            ? prior.gist
+      const mergedGist = !priorGist
+        ? gist
+        : priorGist === gist || priorGist.includes(gist) || computeTextOverlap(priorGist, gist) >= 0.7
+          ? priorGist.length >= gist.length
+            ? priorGist
             : gist
-          : `${prior.gist}；${gist}`.slice(0, 180);
+          : `${priorGist}；${gist}`.slice(0, 180);
       entry = {
         ...prior,
         appName,
@@ -386,11 +454,13 @@ export class MediaJournal {
       entries.splice(idx, 1);
       entries.unshift(entry);
     } else {
+      const resolvedTitle = realTitle || shortClauseTitle(gist);
+      if (!resolvedTitle) return;
       entry = {
         id: 'wvid:' + randomUUID().slice(0, 10),
         package: pkg,
         appName,
-        title: realTitle || shortClauseTitle(gist),
+        title: resolvedTitle,
         hasScreenTitle,
         gist,
         watchedSeconds: observedSec,
@@ -441,7 +511,12 @@ export class MediaJournal {
     this.saveWatchedEntries(entries);
   }
 
-  recordWatchedGist(sessionId: string, rawGist: string, screenTitle?: string) {
+  recordWatchedGist(
+    sessionId: string,
+    rawGist: string,
+    screenTitle?: string,
+    options?: { skipPrerollBrowse?: boolean },
+  ) {
     const session = this.sessions().find((s) => s.id === sessionId);
     if (!session || session.status !== 'observed') return;
     const cleaned = stripAiBoilerplate(rawGist);
@@ -452,6 +527,7 @@ export class MediaJournal {
     }
     if (!session.summary) session.summary = cleaned.slice(0, 240);
     this.persist(session);
+    if (options?.skipPrerollBrowse && session.trigger === 'preroll') return;
     this.recordWatchedVideo(session, cleaned, cleanedScreen);
   }
 

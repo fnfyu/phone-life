@@ -7,6 +7,7 @@ import datetime as dt
 import hashlib
 import json
 import re
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -176,7 +177,7 @@ def _cached_battery(controller, serial, production_adb):
         battery_cache = {}
         controller._battery_cache = battery_cache
     cached_bat = battery_cache.get(serial)
-    if production_adb and cached_bat and now_mono - cached_bat[0] < 30.0:
+    if production_adb and cached_bat and now_mono - cached_bat[0] < 60.0:
         return cached_bat[1], cached_bat[2]
     battery = controller.adb.text(serial, ['shell', 'dumpsys', 'battery'])
     level = re.search(r'^\s*level:\s*(\d+)', battery, re.M)
@@ -266,16 +267,161 @@ def system_protection(controller, serial, *, details=False, windows_out=None):
     return _parse_system_protection(raw, displays, details=details, windows_out=windows_out)
 
 
+_VPN_IFACE_RE = re.compile(r'(?m)^\s*(?:tun|tap|wg|ppp)\d+:')
+_VPN_APP_PKG_RE = re.compile(
+    r'clash|v2ray|shadowsocks|vpn|nekobox|singbox|wireguard|surfboard|kitsunebi|sagernet|flclash',
+    re.I,
+)
+_ASYNC_META_LOCK = threading.Lock()
+
+
+def _parse_vpn_active(net_dev_raw):
+    return bool(_VPN_IFACE_RE.search(net_dev_raw or ''))
+
+
+def _schedule_vpn_refresh(controller, serial, package):
+    with _ASYNC_META_LOCK:
+        inflight = getattr(controller, '_vpn_inflight', None)
+        if inflight is None:
+            inflight = set()
+            controller._vpn_inflight = inflight
+        if serial in inflight:
+            return
+        inflight.add(serial)
+
+    def _run():
+        try:
+            raw = controller.adb.text(serial, ['shell', 'cat', '/proc/net/dev'], timeout=1.5)
+            val = _parse_vpn_active(raw)
+            cache = getattr(controller, '_vpn_cache', None)
+            if cache is None:
+                cache = {}
+                controller._vpn_cache = cache
+            cache[serial] = (time.monotonic(), package, val)
+        except Exception:
+            pass
+        finally:
+            with _ASYNC_META_LOCK:
+                inflight.discard(serial)
+
+    threading.Thread(target=_run, name=f'vpn-refresh-{serial}', daemon=True).start()
+
+
+def _cached_vpn_active(controller, serial, package, production_adb, *, non_blocking=False):
+    if not production_adb:
+        return None
+    cache = getattr(controller, '_vpn_cache', None)
+    if cache is None:
+        cache = {}
+        controller._vpn_cache = cache
+    now_mono = time.monotonic()
+    cached = cache.get(serial)
+    if non_blocking:
+        if cached is not None:
+            age = now_mono - cached[0]
+            left_vpn_app = cached[1] != package and bool(_VPN_APP_PKG_RE.search(cached[1] or ''))
+            if age >= 30.0 or left_vpn_app:
+                _schedule_vpn_refresh(controller, serial, package)
+            return cached[2]
+        _schedule_vpn_refresh(controller, serial, package)
+        return None
+    if cached and cached[1] == package and now_mono - cached[0] < 10.0:
+        return cached[2]
+    try:
+        raw = controller.adb.text(serial, ['shell', 'cat', '/proc/net/dev'], timeout=1.5)
+        val = _parse_vpn_active(raw)
+        cache[serial] = (now_mono, package, val)
+        return val
+    except Exception:
+        return None
+
+
+def _schedule_device_senses_refresh(controller, serial):
+    with _ASYNC_META_LOCK:
+        inflight = getattr(controller, '_senses_inflight', None)
+        if inflight is None:
+            inflight = set()
+            controller._senses_inflight = inflight
+        if serial in inflight:
+            return
+        inflight.add(serial)
+
+    def _run():
+        try:
+            now_mono = time.monotonic()
+            raw_senses = controller._device_bridge(serial, 'device_senses', {}, 1.5)
+            if isinstance(raw_senses, dict) and raw_senses.get('status') == 'completed':
+                active_media_pkgs = []
+                if raw_senses.get('musicActive') is True:
+                    ms_cache = getattr(controller, '_media_session_cache', None)
+                    if ms_cache is None:
+                        ms_cache = {}
+                        controller._media_session_cache = ms_cache
+                    cached_ms = ms_cache.get(serial)
+                    if cached_ms and now_mono - cached_ms[0] < 30.0:
+                        active_media_pkgs = cached_ms[1]
+                    else:
+                        try:
+                            ms_out = controller.adb.text(serial, ['shell', 'dumpsys', 'media_session'], timeout=2.0)
+                            cur_pkg = None
+                            for line in ms_out.splitlines():
+                                m_pkg = re.search(r'package=([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)', line)
+                                if m_pkg:
+                                    cur_pkg = m_pkg.group(1)
+                                if cur_pkg and ('state=3' in line or 'PLAYING' in line) and 'PlaybackState' in line:
+                                    if cur_pkg not in active_media_pkgs:
+                                        active_media_pkgs.append(cur_pkg)
+                        except Exception:
+                            pass
+                        ms_cache[serial] = (now_mono, active_media_pkgs[:4])
+                device_senses = dict(
+                    mediaVolume=raw_senses.get('mediaVolume'),
+                    mediaMaxVolume=raw_senses.get('mediaMaxVolume'),
+                    mediaMuted=raw_senses.get('mediaMuted'),
+                    musicActive=raw_senses.get('musicActive'),
+                    audioOutput=raw_senses.get('audioOutput'),
+                    orientation=raw_senses.get('orientation'),
+                    rotation=raw_senses.get('rotation'),
+                    charging=raw_senses.get('charging'),
+                    plugType=raw_senses.get('plugType'),
+                    activeMediaPackages=active_media_pkgs[:4],
+                    battery=raw_senses.get('battery'),
+                    temperature=raw_senses.get('temperature'),
+                )
+                senses_cache = getattr(controller, '_senses_cache', None)
+                if senses_cache is None:
+                    senses_cache = {}
+                    controller._senses_cache = senses_cache
+                senses_cache[serial] = (time.monotonic(), device_senses)
+                if device_senses.get('battery') is not None:
+                    battery_cache = getattr(controller, '_battery_cache', None)
+                    if battery_cache is None:
+                        battery_cache = {}
+                        controller._battery_cache = battery_cache
+                    battery_cache[serial] = (
+                        time.monotonic(),
+                        device_senses.get('battery'),
+                        device_senses.get('temperature'),
+                    )
+        except Exception:
+            pass
+        finally:
+            with _ASYNC_META_LOCK:
+                inflight.discard(serial)
+
+    threading.Thread(target=_run, name=f'senses-refresh-{serial}', daemon=True).start()
+
+
 _BATCH_MARKERS = ('__PL_POLICY__', '__PL_ACT__', '__PL_WIN__', '__PL_DISP__')
 
 
 def _batch_device_state(controller, serial):
     """Collect unlock state, foreground activity, and window protection in one adb shell roundtrip."""
     script = (
-        'printf "__PL_POLICY__\\n"; dumpsys window policy; '
-        'printf "\\n__PL_ACT__\\n"; dumpsys activity activities; '
+        'printf "__PL_POLICY__\\n"; dumpsys window policy | grep -E "showing|mIsShowing|isStatusBarKeyguard" || true; '
+        'printf "\\n__PL_ACT__\\n"; dumpsys activity activities | grep -E "mResumedActivity|topResumedActivity|ResumedActivity" || true; '
         'printf "\\n__PL_WIN__\\n"; dumpsys window windows; '
-        'printf "\\n__PL_DISP__\\n"; dumpsys window displays'
+        'printf "\\n__PL_DISP__\\n"; dumpsys window displays | grep -E "Display: mDisplayId=|mCurrentFocus|mCurrentRotation|SurfaceOrientation|curRotation" || true'
     )
     raw = controller.adb.text(serial, ['shell', script], timeout=3)
     parts = {}
@@ -370,8 +516,8 @@ def capture_png(controller, serial, observation_id, display_id, diagnostics, sec
                     png, stamp, captured = hw.wait_for_change_or_stable(
                         not_before,
                         baseline_sha=baseline_visual_sha,
-                        max_wait=0.9,
-                        stable_ms=220,
+                        max_wait=0.65,
+                        stable_ms=150,
                         strict_not_before=True,
                     )
                 else:
@@ -391,7 +537,7 @@ def capture_png(controller, serial, observation_id, display_id, diagnostics, sec
             source_tag = getattr(stream, 'source_name', 'adb-stream')
             try:
                 if post_action and hasattr(stream, 'wait_for_change_or_stable'):
-                    kwargs = {'baseline_sha': baseline_visual_sha, 'max_wait': 0.9, 'stable_ms': 220}
+                    kwargs = {'baseline_sha': baseline_visual_sha, 'max_wait': 0.65, 'stable_ms': 150}
                     if source_tag == 'adb-hw-stream':
                         kwargs['strict_not_before'] = True
                     png, stamp, captured = stream.wait_for_change_or_stable(not_before, **kwargs)
@@ -420,8 +566,8 @@ def capture_png(controller, serial, observation_id, display_id, diagnostics, sec
                     png, stamp, captured = stream.wait_for_change_or_stable(
                         not_before,
                         baseline_sha=baseline_visual_sha,
-                        max_wait=0.9,
-                        stable_ms=220,
+                        max_wait=0.65,
+                        stable_ms=150,
                     )
                 else:
                     png, stamp, captured = stream.get(not_before)
@@ -486,29 +632,222 @@ def capture_png(controller, serial, observation_id, display_id, diagnostics, sec
     return bytes(data), 'accessibility'
 
 
-def _downscale_png_if_large(png: bytes, max_width: int = 540) -> bytes:
-    """Downscale high-DPI phone screenshots (e.g. 1080x2400 -> 540x1200) for faster transfer and vision inference."""
+def _downscale_png_if_large(png: bytes, max_width: int = 540, *, as_jpeg: bool = False) -> bytes:
+    """Downscale high-DPI phone screenshots (e.g. 1080x2400 -> 540x1200) and optionally encode JPEG for fast vision transfer."""
     from text_targets import png_size, InspectError
     try:
         pw, ph = png_size(png)
     except InspectError:
         return png
-    if pw <= max_width:
+    if pw <= max_width and (not as_jpeg or len(png) <= 90_000):
         return png
     try:
         import io
         from PIL import Image
         with Image.open(io.BytesIO(png)) as img:
-            new_h = max(1, round(ph * max_width / pw))
-            resized = img.resize((max_width, new_h), Image.Resampling.BILINEAR)
+            work = img
+            if pw > max_width:
+                new_h = max(1, round(ph * max_width / pw))
+                work = img.resize((max_width, new_h), Image.Resampling.BILINEAR)
             out = io.BytesIO()
-            resized.save(out, format='PNG', compress_level=1)
-            return out.getvalue()
+            if as_jpeg:
+                work.convert('RGB').save(out, format='JPEG', quality=82, optimize=True)
+                jpeg_bytes = out.getvalue()
+                return jpeg_bytes if len(jpeg_bytes) < len(png) else png
+            else:
+                work.save(out, format='PNG', compress_level=1)
+                return out.getvalue()
     except Exception:
         return png
 
 
-def observe(controller, serial, include_screenshot=False, additional=None, allowed_sensitive=None, *, perception=None, free_roam=False, data_consent=None, post_action=False, baseline_visual_sha=None):
+_TRANSIENT_CREDENTIAL_RE = re.compile(
+    r'验证码|校验码|动态码|授权码|认证码|口令|密码|令牌|密钥|凭据|verification|one.?time|password|passcode|otp|credential|secret|api.?key|access.?key|security.?code',
+    re.I,
+)
+_TRANSIENT_TOKEN_RE = re.compile(r'(?i)(?:bearer\s+\S+|[A-Za-z0-9_+/=-]{32,})')
+_VALID_TRANSIENT_KINDS = {'toast', 'announcement', 'window-toast', 'flash-banner', 'notification'}
+
+
+def _clean_transient_text(raw) -> str:
+    if not isinstance(raw, str):
+        return ''
+    text = re.sub(r'[\x00-\x1f\x7f\s]+', ' ', raw).strip()
+    if len(text) < 2 or _TRANSIENT_CREDENTIAL_RE.search(text):
+        return ''
+    return _TRANSIENT_TOKEN_RE.sub('[redacted]', text)[:160]
+
+
+def _extract_native_transient_notices(native, *, sensitive: bool, free_roam: bool, blocked_packages: set[str]) -> list[dict]:
+    if sensitive or not isinstance(native, dict):
+        return []
+    raw_list = native.get('transientNotices')
+    if not isinstance(raw_list, list):
+        return []
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for item in raw_list[-10:]:
+        if not isinstance(item, dict):
+            continue
+        pkg = str(item.get('package') or '').strip()
+        if not pkg or pkg == 'com.dsh.phonelife.voice':
+            continue
+        if not free_roam and pkg in blocked_packages:
+            continue
+        text = _clean_transient_text(item.get('text'))
+        if not text:
+            continue
+        kind = str(item.get('kind') or 'toast')
+        if kind not in _VALID_TRANSIENT_KINDS:
+            kind = 'toast'
+        age_ms = item.get('ageMs')
+        if isinstance(age_ms, (int, float)) and not isinstance(age_ms, bool) and age_ms > 30000:
+            continue
+        dedup = (pkg, text.lower())
+        if dedup in seen:
+            continue
+        seen.add(dedup)
+        entry = {
+            'at': str(item.get('at') or now()),
+            'package': pkg,
+            'kind': kind,
+            'text': text,
+            'source': 'accessibility',
+        }
+        if isinstance(age_ms, (int, float)) and not isinstance(age_ms, bool) and age_ms >= 0:
+            entry['ageMs'] = int(round(age_ms))
+        out.append(entry)
+    return out[-8:]
+
+
+def _band_diff_ratio(img_a, img_b, box: tuple[int, int, int, int], threshold: int = 24) -> float:
+    from PIL import ImageChops
+    diff = ImageChops.difference(img_a.crop(box), img_b.crop(box))
+    hist = diff.histogram()
+    total = max(1, (box[2] - box[0]) * (box[3] - box[1]))
+    changed = sum(hist[threshold:])
+    return changed / total
+
+
+def _scan_timeline_flash_notices(
+    active_stream,
+    *,
+    flash_scan_since_ms: float | None,
+    width: int,
+    height: int,
+    package: str,
+    ui_nodes: list[dict],
+    existing_notices: list[dict],
+    config: dict,
+) -> list[dict]:
+    """Detect a transient top/bottom banner that appeared in mid-action timeline frames and vanished by post-observe."""
+    if (
+        not active_stream
+        or getattr(active_stream, 'stopped', True)
+        or flash_scan_since_ms is None
+        or not config.get('ocrEnabled')
+        or width <= 0
+        or height <= 0
+        or not hasattr(active_stream, 'slice')
+        or not hasattr(active_stream, 'wall_to_mono')
+    ):
+        return []
+    # Skip OCR fallback if Accessibility already captured a fresh transient notice for this package after dispatch.
+    for n in existing_notices:
+        if n.get('package') == package and n.get('source') == 'accessibility':
+            try:
+                ts_ms = dt.datetime.fromisoformat(str(n.get('at', '')).replace('Z', '+00:00')).timestamp() * 1000.0
+                if ts_ms >= flash_scan_since_ms - 1000.0:
+                    return []
+            except Exception:
+                pass
+    try:
+        since_mono = active_stream.wall_to_mono(flash_scan_since_ms / 1000.0)
+        frames = active_stream.slice(since_mono, max_frames=10)
+    except Exception:
+        return []
+    if len(frames) < 2:
+        return []
+    try:
+        import io
+        from PIL import Image
+        with Image.open(io.BytesIO(frames[-1][0])) as final_raw:
+            final_g = final_raw.convert('L').resize((128, 128), Image.Resampling.BILINEAR)
+        top_box = (0, 8, 128, 32)
+        mid_box = (0, 36, 128, 84)
+        bot_box = (0, 88, 128, 122)
+        best = None  # (score, png, iso, band)
+        # Prefer strictly intermediate frames when 3+ frames exist so pre-tap frames are not confused with post-tap flashes.
+        candidates = (frames[1:-1] if len(frames) >= 3 else frames[:-1])[-6:]
+        for png_bytes, _mono, iso, _sha in reversed(candidates):
+            try:
+                with Image.open(io.BytesIO(png_bytes)) as cand_raw:
+                    cand_g = cand_raw.convert('L').resize((128, 128), Image.Resampling.BILINEAR)
+            except Exception:
+                continue
+            body_ratio = _band_diff_ratio(cand_g, final_g, mid_box)
+            if body_ratio >= 0.18:
+                continue
+            top_ratio = _band_diff_ratio(cand_g, final_g, top_box)
+            bot_ratio = _band_diff_ratio(cand_g, final_g, bot_box)
+            for band, ratio in (('bottom', bot_ratio), ('top', top_ratio)):
+                if ratio >= 0.035 and ratio >= max(0.035, body_ratio * 1.6):
+                    score = ratio - body_ratio * 0.5
+                    if best is None or score > best[0]:
+                        best = (score, png_bytes, iso, band)
+        if best is None:
+            return []
+        _, flash_png, flash_iso, band = best
+        region = (
+            [0, max(0, int(height * 0.06)), width, min(height, int(height * 0.26))]
+            if band == 'top'
+            else [0, max(0, int(height * 0.68)), width, min(height, int(height * 0.96))]
+        )
+        from text_targets import text_targets
+        ocr_out = text_targets(
+            flash_png,
+            width,
+            height,
+            *ocr_paths(),
+            timeout=min(3.0, float(config.get('groundingTimeoutMs', 5000)) / 1000.0),
+            region=region,
+        )
+        visible_lower = {
+            re.sub(r'\s+', '', str(n.get('text') or n.get('description') or '')).lower()
+            for n in ui_nodes
+            if n.get('visible') is not False and not n.get('password')
+        }
+        visible_lower.discard('')
+        flashed_lines: list[str] = []
+        seen_lines: set[str] = set()
+        for t in ocr_out.get('textTargets', []):
+            if float(t.get('confidence', 0)) < 65.0:
+                continue
+            cleaned = _clean_transient_text(t.get('text'))
+            if not cleaned or re.fullmatch(r'[\d:./%\-\s]+', cleaned):
+                continue
+            compact = re.sub(r'\s+', '', cleaned).lower()
+            if len(compact) < 2 or compact in seen_lines:
+                continue
+            if any(compact == v or (len(compact) >= 3 and compact in v) for v in visible_lower):
+                continue
+            seen_lines.add(compact)
+            flashed_lines.append(cleaned)
+        if not flashed_lines:
+            return []
+        joined = ' · '.join(flashed_lines)[:140]
+        return [{
+            'at': str(flash_iso or now()),
+            'package': package,
+            'kind': 'flash-banner',
+            'text': joined,
+            'source': 'timeline-flash-ocr',
+        }]
+    except Exception:
+        return []
+
+
+def observe(controller, serial, include_screenshot=False, additional=None, allowed_sensitive=None, *, perception=None, free_roam=False, data_consent=None, post_action=False, baseline_visual_sha=None, flash_scan_since_ms=None):
     config = options(perception)
     if type(free_roam) is not bool or data_consent is not None and type(data_consent) is not bool:
         raise ControllerError('INVALID_PARAMS', 'freeRoam and dataConsent must be boolean')
@@ -518,9 +857,40 @@ def observe(controller, serial, include_screenshot=False, additional=None, allow
     permitted = controller.sensitive | (additional or set()) if free_roam else allowed_sensitive
     batched_win_raw = None
     batched_disp_raw = None
+    prefetched_native = None
+    prefetched_native_err = None
+    prefetched_native_elapsed = 0.0
     if production_adb:
+        from concurrent.futures import ThreadPoolExecutor
+
+        hint_act = getattr(controller, '_foreground_activity', {}).get(serial, '')
+        hint_pkg = hint_act.split('/', 1)[0] if '/' in hint_act else ''
+
+        def _fetch_batched():
+            return _batch_device_state(controller, serial)
+
+        def _fetch_ui_prefetch():
+            t0 = time.monotonic()
+            try:
+                res = controller._device_bridge(
+                    serial,
+                    'ui_snapshot',
+                    {'observationId': observation_id, 'expectedPackage': hint_pkg, 'maxNodes': 600},
+                    2,
+                )
+                return res, None, time.monotonic() - t0
+            except ControllerError as err:
+                return None, err, time.monotonic() - t0
+
         try:
-            initial, batched_win_raw, batched_disp_raw = _batch_device_state(controller, serial)
+            if hint_pkg:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_batch = pool.submit(_fetch_batched)
+                    fut_ui = pool.submit(_fetch_ui_prefetch)
+                    initial, batched_win_raw, batched_disp_raw = fut_batch.result()
+                    prefetched_native, prefetched_native_err, prefetched_native_elapsed = fut_ui.result()
+            else:
+                initial, batched_win_raw, batched_disp_raw = _fetch_batched()
         except ControllerError as err:
             if err.code in {'LOCKED_SCREEN', 'LOCK_STATE_UNKNOWN', 'SENSITIVE_SCREEN', 'DEVICE_NOT_CONNECTED'}:
                 controller.stop_frames()
@@ -557,7 +927,19 @@ def observe(controller, serial, include_screenshot=False, additional=None, allow
             batched_win_raw, batched_disp_raw, details=True, windows_out=system_windows
         )
         try:
-            native = controller._device_bridge(serial, 'ui_snapshot', {'observationId': observation_id, 'expectedPackage': initial, 'maxNodes': 600}, 2)
+            if (
+                prefetched_native is not None
+                and prefetched_native_err is None
+                and (not prefetched_native.get('package') or prefetched_native.get('package') == initial)
+            ):
+                native = prefetched_native
+            else:
+                native = controller._device_bridge(
+                    serial,
+                    'ui_snapshot',
+                    {'observationId': observation_id, 'expectedPackage': initial, 'maxNodes': 600},
+                    2,
+                )
             ui = native_nodes(native, observation_id, initial, allow_password=free_roam)
             if ui is not None:
                 source = 'accessibility' if all(k in native for k in ('width', 'height', 'rotation', 'displayId', 'windowFingerprint')) else 'none'
@@ -690,9 +1072,22 @@ def observe(controller, serial, include_screenshot=False, additional=None, allow
             diagnostics.append(dict(source='screenshot', status='unavailable', code=error.code, elapsedMs=round((time.monotonic()-image_started)*1000, 3)))
         capture_ms = (time.perf_counter()-capture_started)*1000
         # The final foreground/unlock check below covers both capture and metadata.
-        # When freeRoam reads an instant frame (<50ms) from the non-secure hardware timeline
-        # right after batched system_protection already succeeded, skip the redundant second dumpsys.
-        if free_roam and image_source == 'adb-hw-stream' and capture_ms < 50.0 and secure_known and not secure:
+        # When freeRoam reads from the live, non-secure hardware timeline right after batched
+        # system_protection already succeeded, skip the redundant second dumpsys window windows.
+        active_hw_stream = getattr(controller, '_frame_stream', None)
+        hw_stream_alive = (
+            active_hw_stream is not None
+            and not getattr(active_hw_stream, 'stopped', False)
+            and getattr(active_hw_stream, 'latest', None) is not None
+        )
+        if (
+            free_roam
+            and image_source == 'adb-hw-stream'
+            and capture_ms < 1200.0
+            and secure_known
+            and not secure
+            and hw_stream_alive
+        ):
             after_secure, after_known, after_fingerprint = False, True, system_fingerprint
         elif free_roam:
             after_secure, after_known = system_protection(controller, serial, details=False)
@@ -716,52 +1111,13 @@ def observe(controller, serial, include_screenshot=False, additional=None, allow
             controller._senses_cache = senses_cache
         now_mono = time.monotonic()
         cached_senses = senses_cache.get(serial)
-        if production_adb and cached_senses and now_mono - cached_senses[0] < 25.0:
-            device_senses = cached_senses[1]
-        elif production_adb:
-            try:
-                raw_senses = controller._device_bridge(serial, 'device_senses', {}, 1.5)
-                if isinstance(raw_senses, dict) and raw_senses.get('status') == 'completed':
-                    active_media_pkgs = []
-                    if raw_senses.get('musicActive') is True:
-                        ms_cache = getattr(controller, '_media_session_cache', None)
-                        if ms_cache is None:
-                            ms_cache = {}
-                            controller._media_session_cache = ms_cache
-                        cached_ms = ms_cache.get(serial)
-                        if cached_ms and now_mono - cached_ms[0] < 20.0:
-                            active_media_pkgs = cached_ms[1]
-                        else:
-                            try:
-                                ms_out = controller.adb.text(serial, ['shell', 'dumpsys', 'media_session'], timeout=2.0)
-                                cur_pkg = None
-                                for line in ms_out.splitlines():
-                                    m_pkg = re.search(r'package=([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)', line)
-                                    if m_pkg:
-                                        cur_pkg = m_pkg.group(1)
-                                    if cur_pkg and ('state=3' in line or 'PLAYING' in line) and 'PlaybackState' in line:
-                                        if cur_pkg not in active_media_pkgs:
-                                            active_media_pkgs.append(cur_pkg)
-                            except Exception:
-                                pass
-                            ms_cache[serial] = (now_mono, active_media_pkgs[:4])
-                    device_senses = dict(
-                        mediaVolume=raw_senses.get('mediaVolume'),
-                        mediaMaxVolume=raw_senses.get('mediaMaxVolume'),
-                        mediaMuted=raw_senses.get('mediaMuted'),
-                        musicActive=raw_senses.get('musicActive'),
-                        audioOutput=raw_senses.get('audioOutput'),
-                        orientation=raw_senses.get('orientation'),
-                        rotation=raw_senses.get('rotation'),
-                        charging=raw_senses.get('charging'),
-                        plugType=raw_senses.get('plugType'),
-                        activeMediaPackages=active_media_pkgs[:4],
-                        battery=raw_senses.get('battery'),
-                        temperature=raw_senses.get('temperature'),
-                    )
-                    senses_cache[serial] = (now_mono, device_senses)
-            except Exception:
-                device_senses = None
+        if production_adb:
+            if cached_senses is not None:
+                device_senses = cached_senses[1]
+                if now_mono - cached_senses[0] >= 45.0:
+                    _schedule_device_senses_refresh(controller, serial)
+            else:
+                _schedule_device_senses_refresh(controller, serial)
         if device_senses and device_senses.get('battery') is not None:
             bat_level = device_senses.get('battery')
             bat_temp = device_senses.get('temperature')
@@ -786,6 +1142,11 @@ def observe(controller, serial, include_screenshot=False, additional=None, allow
             state = controller.status(serial)
     else:
         state = controller.status(serial)
+    vpn_active = _cached_vpn_active(
+        controller, serial, state.get('package') or initial, production_adb, non_blocking=True
+    )
+    if vpn_active is not None:
+        state['deviceSenses'] = {**(state.get('deviceSenses') or {}), 'vpnActive': vpn_active}
     metadata_ms = (time.perf_counter()-metadata_started)*1000
     if not free_roam and (state['package'] != initial or activity_changed() or foreground_changed()):
         raise ControllerError('SCREEN_CHANGED', 'Foreground changed during metadata')
@@ -798,10 +1159,19 @@ def observe(controller, serial, include_screenshot=False, additional=None, allow
     state['fingerprint'] = state['uiFingerprint'] = digest({'package': initial, 'sensitive': True} if sensitive else {'package': initial, 'ui': stable_ui})
     encoding_ms = 0
     full_png = png
+    wire_image_dims = None
     if png is not None:
         encoding_started = time.perf_counter()
         if production_adb:
-            png = _downscale_png_if_large(png, 540)
+            wire_png = _downscale_png_if_large(png, 540, as_jpeg=bool(free_roam))
+            if free_roam and wire_png[:2] == b'\xff\xd8':
+                from text_targets import png_size, InspectError
+                try:
+                    fw, fh = png_size(full_png)
+                    wire_image_dims = (min(fw, 540), max(1, round(fh * min(fw, 540) / fw))) if fw > 540 else (fw, fh)
+                except InspectError:
+                    wire_image_dims = None
+            png = wire_png
         state['screenshot'] = base64.b64encode(png).decode('ascii')
         state['visualFingerprint'] = hashlib.sha256(png).hexdigest()
         encoding_ms = (time.perf_counter()-encoding_started)*1000
@@ -856,11 +1226,14 @@ def observe(controller, serial, include_screenshot=False, additional=None, allow
     if source == 'accessibility':
         screen['tree'].update({k: native[k] for k in ('snapshotId', 'serviceSessionId', 'generation', 'capturedElapsedMs') if k in native})
     if png is not None:
-        from text_targets import png_size, InspectError
-        try:
-            pw, ph = png_size(png)
-        except InspectError:
-            pw, ph = 0, 0
+        if wire_image_dims is not None:
+            pw, ph = wire_image_dims
+        else:
+            from text_targets import png_size, InspectError
+            try:
+                pw, ph = png_size(png)
+            except InspectError:
+                pw, ph = 0, 0
         if 0 < pw <= 16384 and 0 < ph <= 16384 and pw*ph <= 32*1024*1024:
             screen['image'] = dict(id='img-'+uuid.uuid4().hex, observationId=observation_id, capturedAt=captured, source=image_source,
                                    width=pw, height=ph, sha256=state['visualFingerprint'], phoneActionable=True,
@@ -879,6 +1252,31 @@ def observe(controller, serial, include_screenshot=False, additional=None, allow
     active_stream = getattr(controller, '_frame_stream', None)
     if active_stream and not active_stream.stopped and not sensitive:
         state['timing']['timeline'] = active_stream.stats()
+    blocked_notice_pkgs = (controller.sensitive | (additional or set())) - (permitted or set())
+    transient_notices = _extract_native_transient_notices(
+        native,
+        sensitive=bool(sensitive),
+        free_roam=bool(free_roam),
+        blocked_packages=blocked_notice_pkgs,
+    )
+    if post_action and flash_scan_since_ms is not None and not sensitive and not secure:
+        flash_notices = _scan_timeline_flash_notices(
+            active_stream,
+            flash_scan_since_ms=flash_scan_since_ms,
+            width=int(width or 0),
+            height=int(height or 0),
+            package=initial,
+            ui_nodes=ui,
+            existing_notices=transient_notices,
+            config=config,
+        )
+        if flash_notices:
+            seen_pairs = {(n['package'], n['text'].lower()) for n in transient_notices}
+            for fn in flash_notices:
+                if (fn['package'], fn['text'].lower()) not in seen_pairs:
+                    transient_notices.append(fn)
+    if transient_notices:
+        state['transientNotices'] = transient_notices[-8:]
     # Copies prevent caller mutation from turning a returned snapshot into authority.
     cached = copy.deepcopy(dict(serial=serial, state=state, native=native if source == 'accessibility' else {}, config=config,
                                 allowed=permitted, additional=additional, png=png, fullPng=full_png, created=time.monotonic(), imageStarted=image_started,
@@ -931,16 +1329,27 @@ def screen_ocr(controller, serial, params):
         entry = cached_observation(controller, serial, params.get('observationId'), params.get('screenshotId'))
         screen = entry['state']['screen']
         result['capturedAt'] = screen.get('image', {}).get('capturedAt', result['capturedAt'])
-        if not entry['config']['ocrEnabled'] or not entry['png'] or screen['protection']['secureWindow'] or (not entry.get('freeRoam') and screen['protection']['passwordEvidence'] == 'positive'):
+        raw_image = entry.get('fullPng') or entry.get('png')
+        if not entry['config']['ocrEnabled'] or not raw_image or screen['protection']['secureWindow'] or (not entry.get('freeRoam') and screen['protection']['passwordEvidence'] == 'positive'):
             result['reason'] = 'OCR_DISABLED_OR_PROTECTED'
             return result
         if not isinstance(params.get('screenshotId'), str) or not params['screenshotId']:
             raise ControllerError('INVALID_PARAMS', 'screenshotId is required')
+        if not raw_image.startswith(b"\x89PNG\r\n\x1a\n"):
+            try:
+                import io
+                from PIL import Image
+                with Image.open(io.BytesIO(raw_image)) as img:
+                    buf = io.BytesIO()
+                    img.convert('RGB').save(buf, format='PNG', compress_level=1)
+                    raw_image = buf.getvalue()
+            except Exception:
+                pass
         # OCR describes these immutable pixels; it does not validate the live phone.
         geometry = screen['geometry']
         if params.get('region') is not None and not rect(params['region'], geometry['width'], geometry['height']):
             raise ControllerError('INVALID_PARAMS', 'Invalid OCR region')
-        output = text_targets(entry['png'], geometry['width'], geometry['height'], *ocr_paths(),
+        output = text_targets(raw_image, geometry['width'], geometry['height'], *ocr_paths(),
                               timeout=entry['config']['groundingTimeoutMs']/1000,
                               region=params.get('region'), transform=screen['image']['transform'])
         result.update(status='ok', textTargets=output['textTargets'])
